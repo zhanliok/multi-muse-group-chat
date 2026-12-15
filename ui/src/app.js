@@ -1,13 +1,22 @@
-/* 多 Muse 群聊界面 bundle v4 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v5 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 4;
+  var BUNDLE_VERSION = 5;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
-  if (/Android/i.test(navigator.userAgent || '')) root.classList.add('gc-android');
+  var isAndroid = /Android/i.test(navigator.userAgent || '');
+  if (isAndroid) {
+    root.classList.add('gc-android');
+    /* 安卓薄壳/宿主在挂载点上方留的空白不在 bundle padding 里（标题行仅 10px，
+       safe-area-inset-top 在安卓为 0）：量挂载点实际偏移并上移抵消，上限 64px。 */
+    try {
+      var topGap = root.getBoundingClientRect().top;
+      if (topGap > 4) { var shift = Math.min(topGap, 64); root.style.top = (-shift) + 'px'; root.style.height = 'calc(100dvh + ' + shift + 'px)'; }
+    } catch (e) {}
+  }
 
   function call(action, args) {
     if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
@@ -83,6 +92,7 @@
   var css = [
     '#gc-root{--gc-bottom-inset:env(safe-area-inset-bottom,0px);position:fixed;inset:0;height:100dvh;display:flex;flex-direction:column;background:#ededed;color:#111;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;overscroll-behavior:none}',
     '#gc-root.gc-android{--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)}',
+    '#gc-root.gc-android .gc-bar{padding-top:4px;padding-bottom:6px}',
     '#gc-root *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
     '.gc-bar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#f7f7f7;border-bottom:1px solid #ddd}',
     '.gc-bar h1{flex:1;margin:0;font-size:17px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
@@ -783,6 +793,9 @@
       fileId: S.pendingFile ? S.pendingFile.fileId : null, file_id: S.pendingFile ? S.pendingFile.fileId : null
     };
     args.client_msg_id = args.clientMsgId;
+    /* 安卓点发送键盘会收起但焦点还在输入框，focus-within 使底部留白保持收起、
+       输入栏沉到导航键下；发送时主动 blur 恢复 52px 留白。iOS 保持键盘不改。 */
+    if (isAndroid) ta.blur();
     S.sending = true;
     call('sendmessage', args).then(function (m) {
       S.sending = false;

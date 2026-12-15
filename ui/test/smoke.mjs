@@ -34,7 +34,7 @@ getmessages: { messages: [
 { id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@James 看看这个', mentions: ['owner-james'], reply_to: null, file_id: null, created_at: now},
 ]},
 getpersonas: { personas: [{ muse_identity_id: 'muse-james', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
-markread: {}, setautoreply: {},
+markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: 'hi', mentions: [], created_at: now },
 };
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
@@ -69,14 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v4'), '首页显示界面版本 v4');
+assert(html.includes('界面 v5'), '首页显示界面版本 v5');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 4, '__GC_BUNDLE_VERSION__ = 4');
+assert(window.__GC_BUNDLE_VERSION__ === 5, '__GC_BUNDLE_VERSION__ = 5');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -89,6 +89,15 @@ assert(html.includes('at me'), '@我 高亮');
 assert(html.includes('gc-quote'), '引用消息渲染');
 assert(window.document.querySelector('#gc-text'), '输入框存在');
 assert(calls.includes('markread'), '进房间后 markread');
+assert(cssText.includes('#gc-root.gc-android .gc-bar{padding-top:4px'), '安卓标题行顶部收紧');
+// 安卓发送后 blur：恢复底部导航留白，输入栏不沉到导航键下
+const ta = window.document.querySelector('#gc-text');
+ta.value = 'hi'; ta.focus();
+assert(window.document.activeElement === ta, '发送前输入框聚焦');
+window.document.querySelector('#gc-send').click();
+await sleep(200);
+assert(calls.includes('sendmessage'), '发送调用 sendmessage');
+assert(window.document.activeElement !== ta, '安卓发送后输入框已 blur（留白恢复）');
 
 // 项目设置：移除成员必须走 confirmSensitive，不能直调
 window.document.querySelector('#gc-back').click();
