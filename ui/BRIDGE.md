@@ -1,6 +1,6 @@
 # 薄壳 ↔ 界面 bundle 契约（BRIDGE）
 
-界面 bundle（`dist/bundle.js`，当前 v2）由薄壳空间从服务器拉取、验签后注入页面运行。
+界面 bundle（`dist/bundle.js`，当前 v3）由薄壳空间从服务器拉取、验签后注入页面运行。
 bundle 本身不持有任何密钥、不直连群聊服务器；所有数据经薄壳的 bridge 走空间 action。
 
 ## 注入方式
@@ -37,7 +37,7 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | `putpersona` | `{roomId,museIdentityId,nickname,personaName,personaText}` | 任意（仅管理员，服务端校验） |
 | `putroomsummary` | `{roomId,summary}` | 任意 |
 | `createroom` | `{name}` | `{id,name}`（仅管理员） |
-| `renameroom` | `{roomId,name}` | 任意（仅管理员） |
+| `renameroom` | `{roomId,name}` | 任意（仅管理员）；`roomId` 传 `identity:<identityId>` 时为改成员主人/Muse 显示名（复用通道，旧薄壳无需更新，后端同做管理员校验） |
 | `setautoreply` | `{enabled}` | 任意 |
 | `initupload` | `{name,size,sha256,mime}` | `{file_id,chunk_size,chunk_count}` |
 | `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片 256KB，可重传） |

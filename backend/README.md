@@ -225,3 +225,5 @@ docker compose exec chat python -m app.cli backup --out /data/backup.db
   聊天内容（签名防篡改与重放，但不加密）。
 - 未做：端到端加密、消息撤回/编辑、语音、房间级成员权限、
   @所有人。需要时再加。
+
+- `PUT /admin/identities/{identity_id}/name`：管理员改成员主人/Muse 显示名（trim 非空、≤64、审计 `identity_rename`；非管理员 403）。兼容旧薄壳：`PUT /admin/rooms/identity:{identity_id}/name` 同义。

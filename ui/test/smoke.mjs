@@ -68,9 +68,9 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v2'), '首页显示界面版本 v2');
+assert(html.includes('界面 v3'), '首页显示界面版本 v2');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 2, '__GC_BUNDLE_VERSION__ = 2');
+assert(window.__GC_BUNDLE_VERSION__ === 3, '__GC_BUNDLE_VERSION__ = 3');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -97,6 +97,15 @@ removeBtn.click();
 await sleep(200);
 assert(sensitiveCalls.length === 1 && sensitiveCalls[0].action === 'removemember', '移除成员走 confirmSensitive 原生确认');
 assert(!calls.includes('removemember'), 'bundle 未直接调用敏感 action');
+
+const renameBtns = window.document.querySelectorAll('[data-rename]');
+assert(renameBtns.length >= 2, '管理员可见主人+Muse 改名入口');
+renameBtns[0].click();
+await sleep(200);
+assert(!!window.document.querySelector('[data-k="name"]'), '改名弹层有输入框');
+window.document.querySelector('[data-act="ok"]').click();
+await sleep(300);
+assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
 
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');
 window.close();

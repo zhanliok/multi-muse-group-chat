@@ -66,6 +66,10 @@ class RenameRoom(BaseModel):
     name: str = Field(min_length=1, max_length=64)
 
 
+class RenameIdentity(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
 class SendMessage(BaseModel):
     client_msg_id: str = Field(min_length=1, max_length=128)
     text: str = Field(default="", max_length=MAX_TEXT_CHARS)
@@ -460,6 +464,46 @@ def create_app(data_dir: str) -> FastAPI:
             conn.commit()
         return {"removed": member_id}
 
+    def rename_identity(identity: dict, identity_id: str, raw_name: str) -> dict:
+        name = raw_name.strip()
+        if not name:
+            raise ApiError(422, "display name must not be blank")
+        target = store.query_one(
+            "SELECT i.* FROM identities i JOIN members m ON m.id = i.member_id"
+            " WHERE i.id = ? AND i.active = 1 AND m.active = 1",
+            (identity_id,),
+        )
+        if target is None:
+            raise ApiError(404, "identity not found")
+        old_name = target["display_name"]
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                "UPDATE identities SET display_name = ? WHERE id = ?",
+                (name, identity_id))
+            if target["kind"] == "owner":
+                conn.execute(
+                    "UPDATE members SET display_name = ? WHERE id = ?",
+                    (name, target["member_id"]))
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+                " action, detail, created_at)"
+                " VALUES (?, ?, 'identity_rename', ?, ?)",
+                (identity["id"], identity_id,
+                 f"{target['kind']} {identity_id}: {old_name!r} -> {name!r}",
+                 time.time()),
+            )
+            conn.commit()
+        return {"id": identity_id, "kind": target["kind"],
+                "display_name": name, "previous_name": old_name}
+
+    @app.put("/admin/identities/{identity_id}/name")
+    async def rename_member_identity(request: Request, identity_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, RenameIdentity)
+        return rename_identity(identity, identity_id, body.name)
+
     @app.post("/admin/transfer")
     async def transfer_admin(request: Request):
         """Transfer the single admin role to another member's owner identity."""
@@ -598,6 +642,12 @@ def create_app(data_dir: str) -> FastAPI:
     async def rename_room(request: Request, room_id: str):
         identity = await authenticate(request)
         require_admin(identity)  # only the admin owner identity; 403 otherwise
+        # Compat: existing thin shells only expose the renameroom action, so
+        # bundle v3+ renames a member identity via room_id="identity:<id>".
+        # Same admin check; canonical API is PUT /admin/identities/{id}/name.
+        if room_id.startswith("identity:"):
+            body = parse_body(request, RenameIdentity)
+            return rename_identity(identity, room_id[len("identity:"):], body.name)
         room = get_room(room_id)
         body = parse_body(request, RenameRoom)
         name = body.name.strip()

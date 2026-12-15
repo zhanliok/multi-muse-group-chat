@@ -621,3 +621,48 @@ def test_bootstrap_recent_capped_at_30_ascending(env):
     assert len(recent) == 30
     assert [m["id"] for m in recent] == ids[-30:]  # latest 30, id ascending
     assert [m["text"] for m in recent] == [f"msg {i}" for i in range(5, 35)]
+
+
+def test_admin_rename_identity_owner_and_muse(env):
+    client, admin = env["client"], env["admin"]
+    r = call(client, admin, "PUT",
+             f"/admin/identities/{env['member'].id}/name",
+             {"name": "  新主人名  "})
+    assert r.status_code == 200, r.text
+    assert r.json()["display_name"] == "新主人名"
+    assert r.json()["previous_name"] == "Friend"
+    r = call(client, admin, "PUT",
+             f"/admin/identities/{env['member_muse'].id}/name",
+             {"name": "新 Muse 名"})
+    assert r.status_code == 200, r.text
+    members = call(client, admin, "GET", "/members").json()["members"]
+    friend = [m for m in members if m["id"] == env["member_id"]][0]
+    assert friend["display_name"] == "新主人名"
+    names = {i["kind"]: i["display_name"] for i in friend["identities"]}
+    assert names == {"owner": "新主人名", "muse": "新 Muse 名"}
+    rows = Store(env["data_dir"]).query(
+        "SELECT * FROM audit_log WHERE action = 'identity_rename'")
+    assert len(rows) == 2
+
+
+def test_rename_identity_guards_and_compat_channel(env):
+    client, admin = env["client"], env["admin"]
+    path = f"/admin/identities/{env['member'].id}/name"
+    assert call(client, env["member"], "PUT", path,
+                {"name": "x"}).status_code == 403
+    assert call(client, env["admin_muse"], "PUT", path,
+                {"name": "x"}).status_code == 403
+    assert call(client, admin, "PUT", path, {"name": "   "}).status_code == 422
+    assert call(client, admin, "PUT", path,
+                {"name": "x" * 65}).status_code == 422
+    assert call(client, admin, "PUT", "/admin/identities/nope/name",
+                {"name": "x"}).status_code == 404
+    # compat: renameroom channel with identity:<id> (old thin shells)
+    r = call(client, admin, "PUT",
+             f"/admin/rooms/identity:{env['member'].id}/name",
+             {"name": "兼容改名"})
+    assert r.status_code == 200, r.text
+    assert r.json()["display_name"] == "兼容改名"
+    assert call(client, env["member"], "PUT",
+                f"/admin/rooms/identity:{env['member'].id}/name",
+                {"name": "y"}).status_code == 403

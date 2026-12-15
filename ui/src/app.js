@@ -3,7 +3,7 @@
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 2;
+  var BUNDLE_VERSION = 3;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -326,10 +326,18 @@
       var owner = ids.filter(function (i) { return i.kind === 'owner'; })[0] || (mem.kind === 'owner' ? mem : null);
       var muse = ids.filter(function (i) { return i.kind === 'muse'; })[0] || (mem.kind === 'muse' ? mem : null);
       var name = mem.display_name || mem.displayName || mem.name || (owner && (owner.display_name || owner.name)) || mem.id;
+      var canRename = showActions && isAdmin();
+      var ownerNameHtml = canRename && owner
+        ? '<button class="gc-btn ghost" data-rename="' + esc(owner.id) + '" data-name="' + esc(name) + '" data-kind="主人" style="padding:2px 8px">' + esc(name) + ' ✎</button>'
+        : esc(name);
+      var museName = muse ? (muse.display_name || muse.name || 'Muse') : '';
+      var museNameHtml = canRename && muse
+        ? '<button class="gc-btn ghost" data-rename="' + esc(muse.id) + '" data-name="' + esc(museName) + '" data-kind="Muse" style="padding:2px 8px">' + esc(museName) + ' ✎</button>'
+        : esc(museName);
       html += '<div class="gc-row"><div class="gc-ava owner" style="width:40px;height:40px;font-size:16px">' + esc(String(name).slice(0, 1)) + '</div><div class="gc-row-main">' +
-        '<div>' + esc(name) + (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
+        '<div>' + ownerNameHtml + (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
         '<div class="gc-sub"><span class="gc-dot' + (owner && owner.online ? ' on' : '') + '"></span>主人' +
-        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + esc(muse.display_name || muse.name || 'Muse') + '<span class="gc-tag">Muse</span>' : '') + '</div></div>';
+        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + museNameHtml + '<span class="gc-tag">Muse</span>' : '') + '</div></div>';
       if (showActions && isAdmin() && owner && owner.id !== myId()) {
         html += '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
           '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button>';
@@ -391,6 +399,22 @@
         confirmSensitive('transferadmin', '确认转让管理员', '把管理员转让给「' + name + '」？转让后你将失去建房、加人、改人设等管理员权限，对方成为唯一管理员。', 'transferadmin', { targetIdentityId: b.getAttribute('data-transfer'), target_identity_id: b.getAttribute('data-transfer'), confirm: true })
           .then(function (r) { if (r && r.cancelled) return; toast('管理员已转让'); return loadStatus().then(function () { return loadMembers(); }).then(renderProject); })
           .catch(function (e) { toast(errText(e)); });
+      };
+    });
+    root.querySelectorAll('[data-rename]').forEach(function (b) {
+      b.onclick = function () {
+        var cur = b.getAttribute('data-name'), kind = b.getAttribute('data-kind');
+        formSheet('改' + kind + '名字', '管理员可改主人与 Muse 的显示名，保存后成员列表、@列表和消息发送者名同步。房间里的人设昵称不受影响。',
+          [{ key: 'name', label: kind + '显示名', value: cur }], '保存').then(function (v) {
+          if (!v || !v.name) return;
+          /* 复用现有 renameroom action 通道（旧薄壳无需更新）：
+             roomId 传 identity:<id>，后端按改成员显示名处理。 */
+          var target = 'identity:' + b.getAttribute('data-rename');
+          call('renameroom', { roomId: target, room_id: target, name: v.name }).then(function () {
+            toast('名字已保存');
+            return loadMembers().then(renderProject);
+          }).catch(function (e) { toast(errText(e)); });
+        });
       };
     });
     root.querySelector('#gc-setconfig').onclick = function () {
