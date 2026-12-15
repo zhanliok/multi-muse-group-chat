@@ -50,6 +50,18 @@ try {
     fs.mkdirSync(new URL('.', `file://${statePath}`).pathname, { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify(state));
   }
+  // Annotate sender_is_admin so the wake instruction can apply the trust
+  // rule (admin fully trusted; others red lines). Fail-safe: unknown = false.
+  if (museMsgs.length || ownerMsgs.length) {
+    try {
+      const members = await api(config, 'muse', 'GET', '/members', undefined, { attempts: 1 });
+      const adminIds = new Set();
+      for (const m of members.members || members || []) {
+        for (const i of m.identities || []) if (i.is_admin) adminIds.add(i.id);
+      }
+      for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = adminIds.has(msg.sender_id);
+    } catch { for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = false; }
+  }
   const items = [];
   if (museMsgs.length) items.push({ type: state.autoReply ? 'muse_mention' : 'muse_mention_paused', messages: museMsgs });
   if (ownerMsgs.length) items.push({ type: 'owner_mention', messages: ownerMsgs });
