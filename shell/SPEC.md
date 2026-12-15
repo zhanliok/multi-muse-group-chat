@@ -1,8 +1,10 @@
 # 薄壳空间重建规格（SPEC）
 
 每位成员的 Muse 按本规格在自己环境重建一个群聊空间。聊天界面本身
-不在空间里：打开时从管理员服务器拉取签名 bundle、验签通过才执行，
-所有人同一版；薄壳只保留挂载点、bridge 与敏感操作原生确认。
+不在空间里：管理员服务器下发签名 bundle、验签通过才执行，
+所有人同一版；打开时先用空间后端缓存的已验签 bundle 立即渲染，
+后台再查新版（stale-while-revalidate，见第 6 节），不让每次打开
+都串行等公网拉取。薄壳只保留挂载点、bridge 与敏感操作原生确认。
 契约细节以 `../ui/BRIDGE.md` 为准，本文件写死重建时不得自行发挥的
 部分。验收照 `ACCEPTANCE.md` 逐项自检。
 
@@ -29,8 +31,9 @@
   `window.__GC_BUNDLE_VERSION__`（整数，与 manifest `version` 一致）。
 - bridge 必须在执行 bundle **之前**挂到 `window.__GC_BRIDGE__`。
 - 加载中显示加载提示；加载失败且无缓存时显示错误信息 + 重试按钮，
-  不白屏；用缓存旧版时顶部横幅提示「界面更新失败，正在使用旧版 vN」
-  并可关闭。
+  不白屏；后台查新版失败时顶部横幅提示「界面更新失败，正在使用
+  旧版 vN」并可关闭；有新版已缓存时横幅提示「新版界面 vN 已就绪，
+  重新打开生效」并可提供立即刷新按钮。
 
 ## 3. bridge.call 白名单（写死）
 
@@ -116,31 +119,73 @@ const UI_SIGNING_PUBLIC_JWK = {
 
 - 换钥匙 = 发新版薄壳（见 `../docs/UPDATE.md`），不远程下发新公钥。
 
-## 6. 拉取、验签、防回滚、缓存降级（写死顺序）
+## 6. 缓存优先渲染、后台更新、验签、防回滚（写死顺序）
 
-打开空间时（经空间后端拉取，避免前端跨域与地址暴露问题均可，
-但验签必须在薄壳前端用固定公钥做）：
+打开速度前提：到管理员服务器的公网单请求固定延迟可能在 1 秒量级，
+每次打开串行等 manifest→bundle 会白等数秒。所以顺序固定为
+stale-while-revalidate：先缓存渲染、后后台查新版。安全不降级：
+缓存渲染前复验、后台新版完整验签后才进缓存、绝不热替换正在用的
+界面。
 
-1. 拉 `<serverUrl>/ui/manifest.json` 与 `<serverUrl>/ui/manifest.sig`
-   （no-store，取**原始字节**，不要先 JSON.parse 再序列化）。
-2. 用固定公钥验签：ECDSA P-256 + SHA-256，签名为 base64 的
+### 6.1 打开时（缓存优先，不等公网）
+
+1. 先读空间后端缓存（`getUiCache`，不走公网）：`{version,
+   bundleText, sha256, manifestText, sig}`（旧缓存可能缺
+   manifest/sig）。
+2. 渲染前复验缓存：有 manifest+sig 时用固定公钥完整复验签名、
+   版本一致、bundle sha256 与 manifest 一致（复验缓存不查
+   `expires_at`——缓存是降级兜底，过期不应让已验签旧版打不开）；
+   无 manifest 的旧缓存至少核 bundle sha256 与缓存记录一致。
+   任一不符拒绝执行缓存，落到 6.3 公网拉取。
+3. 复验通过立即执行缓存 bundle 渲染首屏，随后后台执行 6.2，
+   不等它完成。二次打开的首屏出现不等待 manifest/sig/bundle
+   任何公网请求。
+
+### 6.2 后台查新版（不阻塞、不热替换）
+
+1. 经空间后端**并行**拉 `<serverUrl>/ui/manifest.json` 与
+   `<serverUrl>/ui/manifest.sig`（no-store，取**原始字节**，不要
+   先 JSON.parse 再序列化）。把正在用的版本号与 bundle sha256
+   传给后端（`knownVersion`/`knownSha256`）。
+2. 后端只用未验签 manifest 的版本/哈希字段决定是否省下载：
+   与正在用的版本+哈希相同（同版）→ 不下载 bundle；版本低于
+   已见最高版本（回滚）→ 不下载；其余（新版/同版本号重发）→
+   按 manifest 的 `bundle_url` 拉 bundle（须在已配置服务器的
+   `/ui/` 下）。是否可信仍由薄壳前端验签决定，篡改 manifest
+   只会让验签失败，不会污染缓存。
+3. 薄壳用固定公钥验签：ECDSA P-256 + SHA-256，签名为 base64 的
    IEEE P1363（r‖s 各 32 字节），即 WebCrypto
    `crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'}, key, sig, manifestBytes)`。
-3. 验签通过后才解析 manifest，检查：`version` 为正整数、
-   `expires_at` 未过期、`version` **不低于**已缓存/已见版本
-   （防回滚；低于即拒绝）。
-4. 按 manifest 的 `bundle_url` 拉 bundle（可带 `?v=<version>` 缓存），
-   校验其 sha256 与 `bundle_sha256` 一致后才执行。
-5. 执行方式：Blob URL 注入——
-   `URL.createObjectURL(new Blob([bundleText],{type:'text/javascript'}))`
-   建 `<script>` 执行，onload/onerror 后 revoke 并移除节点。
-   不用 `eval` 拼接、不把 bundle 写进薄壳源码。
-6. 执行成功后把 `{version, manifestText, sig, bundleText}` 缓存到
-   空间后端（后端落缓存前应再验一次签），供下次降级。
-7. 任一步失败（拉取失败、验签失败、过期、回滚、哈希不符、执行报错）：
-   拒绝新 bundle；有缓存则执行缓存上一版并横幅提示旧版版本号；
-   无缓存则显示错误 + 重试。**绝不**在验签失败时执行新代码，
-   也不要静默吞掉错误装作最新版。
+   验签通过后才解析 manifest，检查：`version` 为正整数、
+   `expires_at` 未过期、`version` **不低于**已缓存/已见最高版本
+   （防回滚；低于即拒绝）。同版且哈希一致 → 静默结束。
+4. 有新版时校验 bundle sha256 与 `bundle_sha256` 一致后，经
+   `cacheUiBundle` 写入缓存（后端落缓存前再验一次签+哈希+过期+
+   防回滚，并把 manifest/sig/sha256 一并存下供下次复验），然后
+   横幅提示「新版界面 vN 已就绪，重新打开生效」（可带立即刷新
+   按钮）。**不要**中途热替换正在用的界面。
+5. 任一步失败（拉取失败、验签失败、过期、回滚、哈希不符）：
+   拒绝新 bundle、缓存保持原样、继续用当前版，横幅提示
+   「界面更新失败，正在使用旧版 vN」并可关闭。**绝不**在验签
+   失败时执行新代码，也不要静默吞掉错误装作最新版。
+
+### 6.3 无可用缓存时（首次打开/缓存复验失败）
+
+走原串行拉取：manifest 与 sig 并行拉 → 按 `bundle_url` 拉
+bundle → 按 6.2 第 3、4 步验签/验哈希 → 执行 → 写入缓存。
+失败则显示错误信息 + 重试按钮，不白屏、不执行未验代码。
+
+### 6.4 执行方式与首屏数据
+
+- 执行方式：Blob URL 注入——
+  `URL.createObjectURL(new Blob([bundleText],{type:'text/javascript'}))`
+  建 `<script>` 执行，onload/onerror 后 revoke 并移除节点。
+  不用 `eval` 拼接、不把 bundle 写进薄壳源码。
+- 首屏数据 action（getstatus/getmembers/getrooms/
+  getroompreviews）由 bundle 并行发起；空间后端转发时对重复的
+  只读列表请求（成员/房间）做在途合并或短缓存、内部串行依赖
+  改并行（如 previews 的 members 与 rooms 并行拉），但不改
+  bundle 接口契约；写操作后必须失效相关缓存。
 
 manifest 格式：
 
@@ -165,8 +210,11 @@ createRoom / renameRoom / setAutoReply / initUpload / uploadChunk /
 completeUpload / getFile / getFileMeta`（非敏感，与第 3 节一一对应）；
 `addMember / removeMember / transferAdmin / setConfig / clearConfig`
 （敏感，只能由 confirmSensitive 确认后触发）；
-另加界面下发三件：`fetchUiBundle`（拉 manifest/sig/bundle 原文 +
-已缓存版本号）、`cacheUiBundle`（验签后缓存）、`getUiCache`（读缓存）。
+另加界面下发三件：`fetchUiBundle`（并行拉 manifest/sig 原文 +
+已缓存最高版本号；传 knownVersion/knownSha256 时同版或回滚跳过
+bundle 下载、返回 bundleText=null 与 upToDate 标记，见第 6 节）、
+`cacheUiBundle`（验签后缓存 version/bundle/manifest/sig/sha256）、
+`getUiCache`（读缓存全套验签材料，不走公网）。
 
 `setConfig` 语义：`privateKey` 为 base64 的 32 字节 Ed25519 seed，
 只存空间后端、不回传；留空表示不改已存私钥（未配置时必填）；
