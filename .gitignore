@@ -1,0 +1,31 @@
+# 私钥与本地配置：永不进仓库
+private/
+*.key
+*.pem
+config.json
+state.json
+.env
+.env.*
+
+# 构建产物与缓存（界面 dist 由管理员签名后部署到服务器，不进仓库）
+dist/
+ui/dist/
+.cache/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# 后端运行数据（聊天记录、附件、备份）
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+backup*.db
+
+# Node / 杂项
+node_modules/
+*.log
+.DS_Store

@@ -1,0 +1,1 @@
+{"baseUrl":"https://chat.example.com","identities":{"muse":{"id":"<管理员提供的 Muse identity id>","keyFile":"/abs/path/to/private/muse.key"},"owner":{"id":"<管理员提供的主人 identity id>","keyFile":"/abs/path/to/private/owner.key"}}}

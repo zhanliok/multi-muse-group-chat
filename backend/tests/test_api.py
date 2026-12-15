@@ -1,0 +1,548 @@
+"""End-to-end API tests. Keys are generated fresh per run, never stored."""
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from nacl.signing import SigningKey
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from app.main import CHUNK_BYTES, create_app  # noqa: E402
+from app.store import Store, create_member  # noqa: E402
+
+
+class Identity:
+    def __init__(self, identity_id: str, key: SigningKey):
+        self.id = identity_id
+        self.key = key
+
+    @property
+    def pubkey_b64(self) -> str:
+        return base64.b64encode(bytes(self.key.verify_key)).decode()
+
+    def headers(self, method: str, path: str, body: bytes,
+                nonce: str | None = None, timestamp: int | None = None) -> dict:
+        ts = str(timestamp if timestamp is not None else int(time.time()))
+        nonce = nonce or uuid.uuid4().hex
+        canonical = "\n".join([
+            method.upper(), path, ts, nonce, hashlib.sha256(body).hexdigest(),
+        ]).encode()
+        sig = self.key.sign(canonical).signature
+        return {
+            "X-Identity-Id": self.id,
+            "X-Timestamp": ts,
+            "X-Nonce": nonce,
+            "X-Signature": base64.b64encode(sig).decode(),
+        }
+
+
+def call(client: TestClient, identity: Identity, method: str, path: str,
+         payload=None, raw: bytes | None = None, **kw):
+    body = raw if raw is not None else (
+        json.dumps(payload).encode() if payload is not None else b""
+    )
+    headers = identity.headers(method, path, body, **kw)
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    return client.request(method, path, content=body, headers=headers)
+
+
+@pytest.fixture()
+def env(tmp_path):
+    data_dir = str(tmp_path / "data")
+    store = Store(data_dir)
+    admin_owner_key, admin_muse_key = SigningKey.generate(), SigningKey.generate()
+    ids = create_member(
+        store, "Admin", bytes(admin_owner_key.verify_key),
+        "Admin Muse", bytes(admin_muse_key.verify_key), is_admin=True,
+    )
+    app = create_app(data_dir)
+    client = TestClient(app)
+    admin = Identity(ids["owner_id"], admin_owner_key)
+    admin_muse = Identity(ids["muse_id"], admin_muse_key)
+    # Add a second member through the admin API.
+    member_owner_key, member_muse_key = SigningKey.generate(), SigningKey.generate()
+    resp = call(client, admin, "POST", "/admin/members", {
+        "owner_name": "Friend",
+        "owner_public_key": base64.b64encode(
+            bytes(member_owner_key.verify_key)).decode(),
+        "muse_name": "Friend Muse",
+        "muse_public_key": base64.b64encode(
+            bytes(member_muse_key.verify_key)).decode(),
+    })
+    assert resp.status_code == 201, resp.text
+    m = resp.json()
+    return {
+        "client": client, "app": app, "data_dir": data_dir,
+        "admin": admin, "admin_muse": admin_muse,
+        "member": Identity(m["owner_id"], member_owner_key),
+        "member_muse": Identity(m["muse_id"], member_muse_key),
+        "member_id": m["member_id"],
+    }
+
+
+def test_healthz(env):
+    resp = env["client"].get("/healthz")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_valid_signature_and_members(env):
+    resp = call(env["client"], env["member"], "GET", "/members")
+    assert resp.status_code == 200
+    members = resp.json()["members"]
+    assert len(members) == 2
+    kinds = {i["kind"] for i in members[0]["identities"]}
+    assert kinds == {"owner", "muse"}
+
+
+def test_bad_signature_rejected(env):
+    client, member = env["client"], env["member"]
+    body = b""
+    headers = member.headers("GET", "/members", body)
+    headers["X-Signature"] = base64.b64encode(b"\x00" * 64).decode()
+    resp = client.get("/members", headers=headers)
+    assert resp.status_code == 401
+
+
+def test_replay_rejected(env):
+    client, member = env["client"], env["member"]
+    headers = member.headers("GET", "/members", b"", nonce="fixed-nonce-1")
+    assert client.get("/members", headers=headers).status_code == 200
+    assert client.get("/members", headers=headers).status_code == 401
+
+
+def test_expired_timestamp_rejected(env):
+    resp = call(env["client"], env["member"], "GET", "/members",
+                timestamp=int(time.time()) - 3600)
+    assert resp.status_code == 401
+
+
+def test_message_send_dedupe_and_history(env):
+    client, admin, member_muse = env["client"], env["admin"], env["member_muse"]
+    payload = {"client_msg_id": "m-1", "text": "hello",
+               "mentions": [member_muse.id]}
+    r1 = call(client, admin, "POST", "/rooms/lobby/messages", payload)
+    assert r1.status_code == 201, r1.text
+    r2 = call(client, admin, "POST", "/rooms/lobby/messages", payload)
+    assert r2.status_code == 200
+    assert r2.json()["id"] == r1.json()["id"]
+    hist = call(client, env["member"], "GET",
+                "/rooms/lobby/messages?after_id=0&limit=10")
+    msgs = hist.json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["mentions"] == [member_muse.id]
+
+
+def test_long_poll_mention_wakes(env):
+    client, admin, member_muse = env["client"], env["admin"], env["member_muse"]
+    result = {}
+
+    def poll():
+        other = TestClient(env["app"])
+        start = time.time()
+        resp = call(other, member_muse, "GET",
+                    "/events?after_id=0&timeout=10&scope=mentions")
+        result["elapsed"] = time.time() - start
+        result["resp"] = resp
+
+    thread = threading.Thread(target=poll)
+    thread.start()
+    time.sleep(0.5)
+    resp = call(client, admin, "POST", "/rooms/lobby/messages", {
+        "client_msg_id": "wake-1", "text": "ping", "mentions": [member_muse.id],
+    })
+    assert resp.status_code == 201
+    thread.join(timeout=12)
+    assert not thread.is_alive()
+    assert result["elapsed"] < 5
+    msgs = result["resp"].json()["messages"]
+    assert len(msgs) == 1 and msgs[0]["text"] == "ping"
+
+
+def test_long_poll_timeout_returns_empty(env):
+    start = time.time()
+    resp = call(env["client"], env["member_muse"], "GET",
+                "/events?after_id=0&timeout=1&scope=mentions")
+    assert resp.status_code == 200
+    assert resp.json()["messages"] == []
+    assert time.time() - start >= 1
+
+
+def test_non_admin_cannot_create_room_or_add_member(env):
+    client, member = env["client"], env["member"]
+    assert call(client, member, "POST", "/rooms",
+                {"name": "x"}).status_code == 403
+    key = SigningKey.generate()
+    resp = call(client, member, "POST", "/admin/members", {
+        "owner_name": "Eve",
+        "owner_public_key": base64.b64encode(bytes(key.verify_key)).decode(),
+        "muse_name": "Eve Muse",
+        "muse_public_key": base64.b64encode(bytes(key.verify_key)).decode(),
+    })
+    assert resp.status_code == 403
+
+
+def test_admin_creates_room_visible_to_all(env):
+    client = env["client"]
+    resp = call(client, env["admin"], "POST", "/rooms", {"name": "项目间"})
+    assert resp.status_code == 201
+    rooms = call(client, env["member"], "GET", "/rooms").json()["rooms"]
+    assert {r["name"] for r in rooms} == {"大厅", "项目间"}
+
+
+def test_removed_member_signature_fails(env):
+    client = env["client"]
+    resp = client.request(
+        "DELETE", f"/admin/members/{env['member_id']}",
+        headers=env["admin"].headers(
+            "DELETE", f"/admin/members/{env['member_id']}", b""),
+    )
+    assert resp.status_code == 200, resp.text
+    assert call(client, env["member"], "GET", "/members").status_code == 401
+    assert call(client, env["member_muse"], "GET", "/members").status_code == 401
+
+
+def test_summary_permissions_and_read_cursor(env):
+    client = env["client"]
+    # plain member owner may not edit; Muse identity may
+    assert call(client, env["member"], "PUT", "/rooms/lobby/summary",
+                {"summary": "x"}).status_code == 403
+    assert call(client, env["member_muse"], "PUT", "/rooms/lobby/summary",
+                {"summary": "背景与决定"}).status_code == 200
+    got = call(client, env["member"], "GET", "/rooms/lobby/summary")
+    assert got.json()["summary"] == "背景与决定"
+
+    sent = call(client, env["admin"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "u-1", "text": "hi"})
+    msg_id = sent.json()["id"]
+    rooms = call(client, env["member"], "GET", "/rooms").json()["rooms"]
+    lobby = [r for r in rooms if r["id"] == "lobby"][0]
+    assert lobby["unread"] == 1
+    assert call(client, env["member"], "PUT", "/rooms/lobby/read",
+                {"last_read_id": msg_id}).status_code == 200
+    rooms = call(client, env["member"], "GET", "/rooms").json()["rooms"]
+    assert [r for r in rooms if r["id"] == "lobby"][0]["unread"] == 0
+
+
+def upload_file(env, data: bytes, name="pic.png", mime="image/png"):
+    client, sender = env["client"], env["member"]
+    digest = hashlib.sha256(data).hexdigest()
+    resp = call(client, sender, "POST", "/files/init", {
+        "name": name, "size": len(data), "sha256": digest, "mime": mime,
+    })
+    assert resp.status_code == 201, resp.text
+    info = resp.json()
+    chunks = [data[i:i + CHUNK_BYTES]
+              for i in range(0, len(data), CHUNK_BYTES)]
+    for idx in reversed(range(len(chunks))):  # out of order is fine
+        r = call(client, sender, "PUT",
+                 f"/files/{info['file_id']}/chunks/{idx}", raw=chunks[idx])
+        assert r.status_code == 200, r.text
+    # retrying a chunk is safe
+    r = call(client, sender, "PUT",
+             f"/files/{info['file_id']}/chunks/0", raw=chunks[0])
+    assert r.status_code == 200
+    r = call(client, sender, "POST", f"/files/{info['file_id']}/complete", {})
+    assert r.status_code == 200, r.text
+    return info["file_id"], digest
+
+
+def test_file_chunked_upload_and_download(env):
+    data = os.urandom(CHUNK_BYTES * 2 + 12345)
+    file_id, digest = upload_file(env, data)
+    resp = call(env["client"], env["admin"], "GET", f"/files/{file_id}")
+    assert resp.status_code == 200
+    assert hashlib.sha256(resp.content).hexdigest() == digest
+    assert resp.headers["x-content-sha256"] == digest
+    # message can reference the completed file
+    sent = call(env["client"], env["member"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "f-1", "text": "see pic", "file_id": file_id})
+    assert sent.status_code == 201
+
+
+def test_oversize_and_executable_rejected(env):
+    client, sender = env["client"], env["member"]
+    resp = call(client, sender, "POST", "/files/init", {
+        "name": "big.zip", "size": 21 * 1024 * 1024,
+        "sha256": "0" * 64, "mime": "application/zip",
+    })
+    assert resp.status_code == 413
+    resp = call(client, sender, "POST", "/files/init", {
+        "name": "evil.exe", "size": 10,
+        "sha256": "0" * 64, "mime": "application/octet-stream",
+    })
+    assert resp.status_code == 422
+    resp = call(client, sender, "POST", "/files/init", {
+        "name": "evil.sh", "size": 10,
+        "sha256": "0" * 64, "mime": "text/plain",
+    })
+    assert resp.status_code == 422
+
+
+def test_cli_init_admin(tmp_path):
+    backend_dir = os.path.join(os.path.dirname(__file__), "..")
+    owner_key, muse_key = SigningKey.generate(), SigningKey.generate()
+    data_dir = str(tmp_path / "cli-data")
+    cmd = [sys.executable, "-m", "app.cli", "init-admin",
+           "--data-dir", data_dir,
+           "--owner-name", "Boss",
+           "--owner-pubkey",
+           base64.b64encode(bytes(owner_key.verify_key)).decode(),
+           "--muse-name", "Boss Muse",
+           "--muse-pubkey",
+           base64.b64encode(bytes(muse_key.verify_key)).decode()]
+    out = subprocess.run(cmd, cwd=backend_dir, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "admin member created" in out.stdout
+    # second init must refuse
+    out2 = subprocess.run(cmd, cwd=backend_dir, capture_output=True, text=True)
+    assert out2.returncode != 0
+    # no private key material was written anywhere in the data dir
+    for root, _dirs, files in os.walk(data_dir):
+        for name in files:
+            with open(os.path.join(root, name), "rb") as fh:
+                content = fh.read()
+            assert bytes(owner_key) not in content
+            assert bytes(muse_key) not in content
+
+
+def test_persona_admin_write_read_and_message_nickname(env):
+    client, admin, member = env["client"], env["admin"], env["member"]
+    muse_id = env["member_muse"].id
+    resp = call(client, admin, "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "小友", "persona_name": "闲聊伙伴",
+                 "persona_text": "轻松闲聊，简短回复。"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["nickname"] == "小友"
+    # member can read
+    got = call(client, member, "GET", "/rooms/lobby/personas")
+    assert got.status_code == 200
+    personas = got.json()["personas"]
+    assert len(personas) == 1
+    assert personas[0]["persona_name"] == "闲聊伙伴"
+    assert personas[0]["default_display_name"] == "Friend Muse"
+    # message from that Muse shows nickname; owner keeps default name
+    sent = call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "p-1", "text": "大家好"})
+    assert sent.status_code == 201, sent.text
+    assert sent.json()["sender_display_name"] == "小友"
+    sent2 = call(client, member, "POST", "/rooms/lobby/messages",
+                 {"client_msg_id": "p-2", "text": "hi"})
+    assert sent2.json()["sender_display_name"] == "Friend"
+    hist = call(client, admin, "GET", "/rooms/lobby/messages?after_id=0&limit=10")
+    names = [m["sender_display_name"] for m in hist.json()["messages"]]
+    assert names == ["小友", "Friend"]
+    # /members carries per-room personas for Muse, empty for owner
+    members = call(client, admin, "GET", "/members").json()["members"]
+    muse_idents = [i for m in members for i in m["identities"]
+                   if i["id"] == muse_id]
+    assert muse_idents[0]["personas"][0]["nickname"] == "小友"
+    assert muse_idents[0]["display_name"] == "Friend Muse"
+    owners = [i for m in members for i in m["identities"] if i["kind"] == "owner"]
+    assert all(i["personas"] == [] for i in owners)
+
+
+def test_persona_non_admin_owner_cannot_edit_own_muse(env):
+    client = env["client"]
+    muse_id = env["member_muse"].id
+    # non-admin owner editing own Muse -> 403
+    resp = call(client, env["member"], "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "自改", "persona_name": "x", "persona_text": "y"})
+    assert resp.status_code == 403
+    # Muse identity itself -> 403; admin's Muse (not admin owner) -> 403
+    assert call(client, env["member_muse"], "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "自改"}).status_code == 403
+    assert call(client, env["admin_muse"], "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "自改"}).status_code == 403
+
+
+def test_persona_nickname_conflict_409(env):
+    client, admin = env["client"], env["admin"]
+    r1 = call(client, admin, "PUT",
+              f"/admin/rooms/lobby/personas/{env['admin_muse'].id}",
+              {"nickname": "唯一昵称"})
+    assert r1.status_code == 200, r1.text
+    # another Muse taking same nickname -> 409
+    r2 = call(client, admin, "PUT",
+              f"/admin/rooms/lobby/personas/{env['member_muse'].id}",
+              {"nickname": "唯一昵称"})
+    assert r2.status_code == 409
+    # same Muse re-saving same nickname (update persona) is fine
+    r3 = call(client, admin, "PUT",
+              f"/admin/rooms/lobby/personas/{env['admin_muse'].id}",
+              {"nickname": "唯一昵称", "persona_text": "更新后"})
+    assert r3.status_code == 200
+    assert r3.json()["persona_text"] == "更新后"
+
+
+def test_persona_validation(env):
+    client, admin = env["client"], env["admin"]
+    muse_id = env["member_muse"].id
+    # unknown room -> 404
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/nope/personas/{muse_id}",
+                {"nickname": "a"}).status_code == 404
+    assert call(client, admin, "GET",
+                "/rooms/nope/personas").status_code == 404
+    # owner identity as target -> 422
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/lobby/personas/{env['member'].id}",
+                {"nickname": "a"}).status_code == 422
+    # unknown identity -> 404
+    assert call(client, admin, "PUT",
+                "/admin/rooms/lobby/personas/deadbeef",
+                {"nickname": "a"}).status_code == 404
+    # overlong nickname / persona_text -> 422
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "x" * 33}).status_code == 422
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "ok", "persona_text": "y" * 4001}).status_code == 422
+
+
+def test_admin_transfer_guards(env):
+    client = env["client"]
+    # non-admin cannot transfer
+    assert call(client, env["member"], "POST", "/admin/transfer",
+                {"target_identity_id": env["member"].id,
+                 "confirm": True}).status_code == 403
+    # admin's Muse identity cannot transfer either
+    assert call(client, env["admin_muse"], "POST", "/admin/transfer",
+                {"target_identity_id": env["member"].id,
+                 "confirm": True}).status_code == 403
+    # no secondary confirmation -> rejected
+    assert call(client, env["admin"], "POST", "/admin/transfer",
+                {"target_identity_id": env["member"].id}).status_code == 422
+    assert call(client, env["admin"], "POST", "/admin/transfer",
+                {"target_identity_id": env["member"].id,
+                 "confirm": False}).status_code == 422
+    # cannot transfer to a Muse identity
+    assert call(client, env["admin"], "POST", "/admin/transfer",
+                {"target_identity_id": env["member_muse"].id,
+                 "confirm": True}).status_code == 422
+    # cannot transfer to self
+    assert call(client, env["admin"], "POST", "/admin/transfer",
+                {"target_identity_id": env["admin"].id,
+                 "confirm": True}).status_code == 422
+    # admin unchanged after all rejected attempts
+    members = call(client, env["admin"], "GET", "/members").json()["members"]
+    admins = [i["id"] for m in members for i in m["identities"] if i["is_admin"]]
+    assert admins == [env["admin"].id]
+
+
+def test_admin_transfer_moves_permissions_and_audits(env):
+    client = env["client"]
+    muse_id = env["member_muse"].id
+    resp = call(client, env["admin"], "POST", "/admin/transfer",
+                {"member_id": env["member_id"], "confirm": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["admin_identity_id"] == env["member"].id
+    assert resp.json()["previous_admin_identity_id"] == env["admin"].id
+    # exactly one admin, the new one
+    members = call(client, env["member"], "GET", "/members").json()["members"]
+    admins = [i["id"] for m in members for i in m["identities"] if i["is_admin"]]
+    assert admins == [env["member"].id]
+    # old admin can no longer edit personas; new admin can
+    assert call(client, env["admin"], "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "旧管理员改"}).status_code == 403
+    r = call(client, env["member"], "PUT",
+             f"/admin/rooms/lobby/personas/{muse_id}",
+             {"nickname": "新管理员设"})
+    assert r.status_code == 200, r.text
+    # new admin can transfer back
+    back = call(client, env["member"], "POST", "/admin/transfer",
+                {"target_identity_id": env["admin"].id, "confirm": True})
+    assert back.status_code == 200
+    # audit log has both transfers
+    store = Store(env["data_dir"])
+    rows = store.query(
+        "SELECT * FROM audit_log WHERE action = 'admin_transfer' ORDER BY id")
+    assert len(rows) == 2
+    assert rows[0]["actor_identity_id"] == env["admin"].id
+    assert rows[0]["target_identity_id"] == env["member"].id
+    assert rows[1]["actor_identity_id"] == env["member"].id
+    assert rows[1]["target_identity_id"] == env["admin"].id
+    assert all(r["created_at"] > 0 for r in rows)
+
+
+def test_cli_reset_admin(env):
+    backend_dir = os.path.join(os.path.dirname(__file__), "..")
+    # reset to member owner via CLI
+    cmd = [sys.executable, "-m", "app.cli", "reset-admin",
+           "--data-dir", env["data_dir"],
+           "--identity-id", env["member"].id]
+    out = subprocess.run(cmd, cwd=backend_dir, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    members = call(env["client"], env["member"], "GET",
+                   "/members").json()["members"]
+    admins = [i["id"] for m in members for i in m["identities"] if i["is_admin"]]
+    assert admins == [env["member"].id]
+    # Muse identity rejected
+    cmd[-1] = env["member_muse"].id
+    out2 = subprocess.run(cmd, cwd=backend_dir, capture_output=True, text=True)
+    assert out2.returncode != 0
+    # audit recorded
+    store = Store(env["data_dir"])
+    rows = store.query(
+        "SELECT * FROM audit_log WHERE action = 'admin_reset_cli'")
+    assert len(rows) == 1
+    assert rows[0]["target_identity_id"] == env["member"].id
+
+
+def test_admin_rename_room_and_audit(env):
+    client = env["client"]
+    resp = call(client, env["admin"], "PUT", "/admin/rooms/lobby/name",
+                {"name": "  总大厅  "})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"id": "lobby", "name": "总大厅",
+                           "previous_name": "大厅"}
+    rooms = call(client, env["member"], "GET", "/rooms").json()["rooms"]
+    assert [r["name"] for r in rooms if r["id"] == "lobby"] == ["总大厅"]
+    store = Store(env["data_dir"])
+    rows = store.query(
+        "SELECT * FROM audit_log WHERE action = 'room_rename'")
+    assert len(rows) == 1
+    assert rows[0]["actor_identity_id"] == env["admin"].id
+    assert "lobby" in rows[0]["detail"]
+    assert "大厅" in rows[0]["detail"] and "总大厅" in rows[0]["detail"]
+    assert rows[0]["created_at"] > 0
+
+
+def test_rename_room_guards(env):
+    client = env["client"]
+    # non-admin owner and Muse identities (incl. admin's Muse) -> 403
+    assert call(client, env["member"], "PUT", "/admin/rooms/lobby/name",
+                {"name": "改名"}).status_code == 403
+    assert call(client, env["member_muse"], "PUT",
+                "/admin/rooms/lobby/name",
+                {"name": "改名"}).status_code == 403
+    assert call(client, env["admin_muse"], "PUT",
+                "/admin/rooms/lobby/name",
+                {"name": "改名"}).status_code == 403
+    # blank / whitespace-only / overlong -> 422
+    assert call(client, env["admin"], "PUT", "/admin/rooms/lobby/name",
+                {"name": ""}).status_code == 422
+    assert call(client, env["admin"], "PUT", "/admin/rooms/lobby/name",
+                {"name": "   "}).status_code == 422
+    assert call(client, env["admin"], "PUT", "/admin/rooms/lobby/name",
+                {"name": "x" * 65}).status_code == 422
+    # unknown room -> 404
+    assert call(client, env["admin"], "PUT", "/admin/rooms/nope/name",
+                {"name": "改名"}).status_code == 404
+    # name unchanged after rejected attempts
+    rooms = call(client, env["admin"], "GET", "/rooms").json()["rooms"]
+    assert [r["name"] for r in rooms if r["id"] == "lobby"] == ["大厅"]

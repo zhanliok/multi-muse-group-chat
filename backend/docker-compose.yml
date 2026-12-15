@@ -1,0 +1,30 @@
+# Multi-Muse group chat backend.
+# Only bound to localhost: put the host reverse proxy (HTTPS, real cert)
+# in front of 127.0.0.1:18000. Never expose this port directly.
+services:
+  chat:
+    build: .
+    image: multi-muse-chat:0.1.0
+    container_name: multi-muse-chat
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /data
+    ports:
+      - "127.0.0.1:18000:8000"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

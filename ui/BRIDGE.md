@@ -1,0 +1,102 @@
+# 薄壳 ↔ 界面 bundle 契约（BRIDGE）
+
+界面 bundle（`dist/bundle.js`，当前 v1）由薄壳空间从服务器拉取、验签后注入页面运行。
+bundle 本身不持有任何密钥、不直连群聊服务器；所有数据经薄壳的 bridge 走空间 action。
+
+## 注入方式
+
+薄壳页面须提供挂载点与 bridge，然后执行 bundle：
+
+```html
+<div id="gc-root"></div>
+<script>window.__GC_BRIDGE__ = { call, confirmSensitive };</script>
+<!-- 验签通过后注入 bundle.js 内容 -->
+```
+
+bundle 启动后在 `#gc-root` 内渲染全部界面（自带 CSS），并设置
+`window.__GC_BUNDLE_VERSION__`（整数，与 manifest 的 `version` 一致）。
+
+## bridge.call(action, args) → Promise<result>
+
+调用空间 action。bundle 只会调用以下非敏感 action（参数同时带 camelCase 与
+snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防御式归一化，
+下列为期望形状，与后端 API 响应一致）：
+
+| action | args | 期望返回 |
+| --- | --- | --- |
+| `getstatus` | `{}` | `{configured, identityId, isAdmin, autoReply, serverUrl}` |
+| `getrooms` | `{}` | `{rooms:[{id,name,summary,unread,last_message_id}]}` |
+| `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
+| `getmembers` | `{}` | `{members:[{id,display_name,identities:[{id,kind:owner\|muse,display_name,is_admin,online,personas}]}]}` |
+| `getmessages` | `{roomId, limit}` 初载最新；`{roomId, afterId, limit}` 增量；`{roomId, beforeId, limit}` 上滑历史 | `{messages:[{id,room_id,sender_id,sender_display_name,text,mentions:[identityId],reply_to,file_id,created_at,auto_reply?}]}` 按 id 升序 |
+| `sendmessage` | `{roomId,text,mentions:[identityId],clientMsgId,replyTo,fileId}` | 新消息对象（含 id）；clientMsgId 重试去重 |
+| `markread` | `{roomId,lastReadId}` | 任意 |
+| `getpersonas` | `{roomId}` | `{personas:[{muse_identity_id,nickname,persona_name,persona_text}]}` |
+| `putpersona` | `{roomId,museIdentityId,nickname,personaName,personaText}` | 任意（仅管理员，服务端校验） |
+| `putroomsummary` | `{roomId,summary}` | 任意 |
+| `createroom` | `{name}` | `{id,name}`（仅管理员） |
+| `renameroom` | `{roomId,name}` | 任意（仅管理员） |
+| `setautoreply` | `{enabled}` | 任意 |
+| `initupload` | `{name,size,sha256,mime}` | `{file_id,chunk_size,chunk_count}` |
+| `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片 256KB，可重传） |
+| `completeupload` | `{fileId}` | 任意（服务端校验哈希） |
+| `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}` |
+| `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}` |
+
+失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
+
+## bridge.confirmSensitive({type,title,detail,action,args}) → Promise<result>
+
+敏感操作**只能**走这里，bundle 绝不直接 `call` 以下 action（构建脚本强制检查）：
+
+- `addmember`：args `{displayName,ownerName,ownerPubkey,museName,musePubkey}`
+- `removemember`：args `{memberId}`
+- `transferadmin`：args `{targetIdentityId,confirm:true}`
+- `setconfig`：args `{serverUrl,identityId,privateKey}`（privateKey 可空=不改）
+- `clearconfig`：args `{}`
+
+薄壳职责：用**原生界面**（不经 bundle 渲染）向主人展示 `title`/`detail` 并取得
+明确确认；确认后才以 `args` 执行空间 action `action`，把结果 resolve 回 bundle；
+主人取消则 resolve `{cancelled:true}`（不要 reject，bundle 据此静默返回）。
+这样即使 bundle 被篡改，也无法绕过主人确认执行敏感操作。
+
+## 下发与验签（薄壳拉取 bundle 时）
+
+端点（`<serverUrl>` 为管理员加入时提供的服务器地址配置项，下例用 example 占位）：
+
+- `GET <serverUrl>/ui/manifest.json`（no-store）
+- `GET <serverUrl>/ui/manifest.sig`（no-store）
+- `GET <serverUrl>/ui/bundle.js?v=<version>`（可缓存，带版本查询）
+
+manifest 格式：
+
+```json
+{
+  "version": 1,
+  "bundle_sha256": "<bundle.js 字节的 sha256 hex>",
+  "bundle_url": "<serverUrl>/ui/bundle.js?v=1",
+  "issued_at": "2026-12-16T00:00:00.000Z",
+  "expires_at": "2027-03-16T00:00:00.000Z"
+}
+```
+
+签名：`manifest.sig` 是对 **manifest.json 原始字节**的 ECDSA P-256 + SHA-256 签名，
+base64 编码，签名格式为 IEEE P1363（r‖s 各 32 字节），即 WebCrypto
+`crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'}, key, sig, manifestBytes)` 的原生格式。
+
+薄壳验签步骤（任一失败都拒绝加载新 bundle，回退到内置/上一版界面并提示）：
+
+1. 拉 manifest.json 与 manifest.sig（原始字节，不要先 JSON.parse 再序列化）。
+2. 用薄壳内固定的公钥（`ui/signing-public-key.json` 的 JWK，EC P-256）验签。
+3. 检查 `expires_at` 未过期、`version` 不低于已加载版本（防回滚，按薄壳策略）。
+4. 按 `bundle_url` 拉 bundle，校验 sha256 与 `bundle_sha256` 一致后才执行。
+
+签名私钥只存在管理员本机 `private/ui-signing.key`（600），不进仓库、不上服务器；
+服务器只下发已签名的 manifest 与 bundle，服务器被攻陷也无法伪造新界面
+（除非拿到私钥）。换钥匙须发新版薄壳（公钥固定在薄壳里）。
+
+## 版本规则
+
+- `version` 为单调递增整数；每次改界面递增 `src/app.js` 的 `BUNDLE_VERSION`，
+  重新 `node build.mjs && node sign.mjs` 后部署 dist 三个文件。
+- 界面首页底部与设置页显示「界面 vN」，方便主人核对当前版本。

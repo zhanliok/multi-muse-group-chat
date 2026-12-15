@@ -1,0 +1,81 @@
+// One long-poll cycle for the wake hook. Prints one JSON line:
+// {"decision":"silent"|"wake","reason":...,"payload":{...}}
+// State: GROUP_CHAT_STATE file {museAfter, ownerAfter, autoReply}
+import fs from 'node:fs';
+import { api, loadConfig } from './signed-client.mjs';
+
+const statePath = process.env.GROUP_CHAT_STATE;
+const config = loadConfig();
+let state = { museAfter: 0, ownerAfter: 0, autoReply: true };
+try { state = { ...state, ...JSON.parse(fs.readFileSync(statePath, 'utf8')) }; } catch {}
+const dry = process.env.HATCH_HOOK_DRY_RUN === '1';
+
+function poll(who, after, signal) {
+  const path = `/events?after_id=${after}&timeout=${dry ? 0 : 20}&scope=mentions`;
+  return api(config, who, 'GET', path, undefined, { timeoutMs: 35000, attempts: 1, signal })
+    .then(ev => ({ who, ev }));
+}
+
+try {
+  // Race the two long polls: whichever returns mentions first wins and
+  // aborts the other, instead of waiting out its full 20s timeout.
+  // A short grace lets a simultaneous mention of the other identity
+  // (same message @ both) land in the same wake.
+  const controllers = { muse: new AbortController(), owner: new AbortController() };
+  const pending = new Map([
+    ['muse', poll('muse', state.museAfter, controllers.muse.signal)],
+    ['owner', poll('owner', state.ownerAfter, controllers.owner.signal)],
+  ]);
+  const results = {};
+  while (pending.size) {
+    const first = await Promise.race(pending.values());
+    results[first.who] = first.ev;
+    pending.delete(first.who);
+    const hasMsgs = (first.ev.messages || []).length > 0;
+    if (hasMsgs && pending.size) {
+      const grace = new Promise(r => setTimeout(() => r(null), 400));
+      const second = await Promise.race([...pending.values(), grace]);
+      if (second) { results[second.who] = second.ev; pending.delete(second.who); }
+      for (const who of pending.keys()) controllers[who].abort();
+      await Promise.allSettled(pending.values());
+      break;
+    }
+  }
+  const museEv = results.muse, ownerEv = results.owner;
+  const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
+  const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
+  if (!dry) {
+    if (museEv) state.museAfter = museEv.next_after_id ?? state.museAfter;
+    if (ownerEv) state.ownerAfter = ownerEv.next_after_id ?? state.ownerAfter;
+    fs.mkdirSync(new URL('.', `file://${statePath}`).pathname, { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state));
+  }
+  const items = [];
+  if (museMsgs.length) items.push({ type: state.autoReply ? 'muse_mention' : 'muse_mention_paused', messages: museMsgs });
+  if (ownerMsgs.length) items.push({ type: 'owner_mention', messages: ownerMsgs });
+  if (!items.length) {
+    console.log(JSON.stringify({ decision: 'silent', reason: 'no mentions' }));
+  } else {
+    // enrich with personas + summary per room (parallel, trimmed context)
+    for (const item of items) {
+      const rooms = [...new Set(item.messages.map(m => m.room_id))];
+      item.context = {};
+      for (const room of rooms) {
+        try {
+          const [personas, summary, history] = await Promise.all([
+            api(config, 'muse', 'GET', `/rooms/${room}/personas`, undefined, { attempts: 1 }),
+            api(config, 'muse', 'GET', `/rooms/${room}/summary`, undefined, { attempts: 1 }),
+            api(config, 'muse', 'GET', `/rooms/${room}/messages?after_id=${Math.max(0, Math.min(...item.messages.map(m => m.id)) - 11)}&limit=30`, undefined, { attempts: 1 }),
+          ]);
+          item.context[room] = {
+            personas: (personas.personas || personas || []).filter?.(p => p.muse_identity_id === config.identities.muse.id) ?? personas,
+            summary, recent: (history.messages || []).slice(-10),
+          };
+        } catch (e) { item.context[room] = { error: String(e.message || e) }; }
+      }
+    }
+    console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention', payload: { items } }));
+  }
+} catch (e) {
+  console.log(JSON.stringify({ decision: 'silent', reason: `poll error: ${String(e.message || e).slice(0, 200)}` }));
+}

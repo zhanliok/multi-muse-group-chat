@@ -1,0 +1,715 @@
+/* 多 Muse 群聊界面 bundle v1 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+   敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
+(function () {
+  'use strict';
+  var BUNDLE_VERSION = 1;
+  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
+  var bridge = window.__GC_BRIDGE__;
+  var root = document.getElementById('gc-root') || document.body;
+
+  function call(action, args) {
+    if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
+    if (!bridge || !bridge.call) return Promise.reject(new Error('bridge 未就绪'));
+    return Promise.resolve(bridge.call(action, args || {}));
+  }
+  function confirmSensitive(type, title, detail, action, args) {
+    if (!bridge || !bridge.confirmSensitive) return Promise.reject(new Error('bridge 未就绪'));
+    return Promise.resolve(bridge.confirmSensitive({ type: type, title: title, detail: detail, action: action, args: args || {} }));
+  }
+
+  /* ---------- 工具 ---------- */
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function pick(o, keys, dflt) { if (!o) return dflt; for (var i = 0; i < keys.length; i++) if (o[keys[i]] !== undefined && o[keys[i]] !== null) return o[keys[i]]; return dflt; }
+  function arr(o, keys) { var v = pick(o, keys, null); if (Array.isArray(v)) return v; if (Array.isArray(o)) return o; return []; }
+  function fmtTime(t) {
+    if (!t) return '';
+    var d = new Date(t); if (isNaN(d)) return String(t).slice(0, 16);
+    var now = new Date(), hm = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    if (d.toDateString() === now.toDateString()) return hm;
+    var y = new Date(now - 864e5);
+    if (d.toDateString() === y.toDateString()) return '昨天 ' + hm;
+    return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+  }
+  function fmtSize(n) { n = +n || 0; if (n < 1024) return n + ' B'; if (n < 1048576) return (n / 1024).toFixed(1) + ' KB'; return (n / 1048576).toFixed(1) + ' MB'; }
+  function uid() { return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+  function toast(msg) {
+    var el = document.createElement('div'); el.className = 'gc-toast'; el.textContent = msg;
+    root.appendChild(el); setTimeout(function () { el.classList.add('show'); }, 10);
+    setTimeout(function () { el.remove(); }, 2600);
+  }
+  function errText(e) { return (e && (e.message || e.detail || e.error)) || String(e || '出错了'); }
+
+  /* ---------- 状态 ---------- */
+  var S = {
+    view: 'home', status: null, rooms: [], previews: {}, members: [],
+    roomId: null, messages: [], personas: [], replyTo: null,
+    mentions: {}, /* identityId -> displayName */
+    pendingFile: null, /* {fileId,name,mime,size} 已上传待发送 */
+    upload: null, /* {name,percent,failed,file} */
+    newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false
+  };
+  var drafts = {};
+  try { drafts = JSON.parse(localStorage.getItem('gc_drafts') || '{}'); } catch (e) { drafts = {}; }
+  function saveDraft(roomId, text) {
+    if (text) drafts[roomId] = text; else delete drafts[roomId];
+    try { localStorage.setItem('gc_drafts', JSON.stringify(drafts)); } catch (e) {}
+  }
+  function myId() { return pick(S.status, ['identityId', 'identity_id', 'myId', 'my_id', 'ownerId', 'id'], null); }
+  function isAdmin() { return !!pick(S.status, ['isAdmin', 'is_admin', 'admin'], false); }
+  function configured() { return !!pick(S.status, ['configured', 'connected', 'ready'], false); }
+  function identityMap() {
+    var m = {};
+    S.members.forEach(function (mem) {
+      arr(mem, ['identities']).forEach(function (i) { m[i.id] = { id: i.id, kind: i.kind, name: i.display_name || i.displayName || i.name || i.id, memberId: mem.id, online: i.online, isAdmin: i.is_admin || i.isAdmin, personas: i.personas || [] }; });
+      if (mem.kind) m[mem.id] = { id: mem.id, kind: mem.kind, name: mem.display_name || mem.displayName || mem.name || mem.id, memberId: mem.member_id || mem.memberId, online: mem.online, isAdmin: mem.is_admin || mem.isAdmin, personas: mem.personas || [] };
+    });
+    return m;
+  }
+  function personaNick(museId) {
+    var p = S.personas.filter(function (x) { return (x.muse_identity_id || x.museIdentityId) === museId; })[0];
+    return p && p.nickname;
+  }
+  function displayName(id, fallback) {
+    var nick = personaNick(id); if (nick) return nick;
+    var m = identityMap()[id]; return (m && m.name) || fallback || id || '未知';
+  }
+
+  /* ---------- 样式 ---------- */
+  var css = [
+    '#gc-root{position:fixed;inset:0;height:100dvh;display:flex;flex-direction:column;background:#ededed;color:#111;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;overscroll-behavior:none}',
+    '#gc-root *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
+    '.gc-bar{flex:none;display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 12px 10px;background:#f7f7f7;border-bottom:1px solid #ddd}',
+    '.gc-bar h1{flex:1;margin:0;font-size:17px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.gc-iconbtn{flex:none;width:36px;height:36px;border:0;background:none;font-size:20px;cursor:pointer;color:#111;border-radius:8px}',
+    '.gc-scroll{flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}',
+    '.gc-room{display:flex;gap:12px;align-items:center;padding:12px 14px;background:#fff;border-bottom:1px solid #eee;cursor:pointer}',
+    '.gc-ava{flex:none;width:46px;height:46px;border-radius:8px;background:#07c160;color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:600;position:relative}',
+    '.gc-ava.muse{background:#576b95}.gc-ava.owner{background:#fa9d3b}',
+    '.gc-badge{position:absolute;top:-6px;right:-6px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#fa5151;color:#fff;font-size:11px;line-height:18px;text-align:center;font-weight:400}',
+    '.gc-room-main{flex:1;min-width:0}.gc-room-name{font-size:16px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.gc-room-prev{color:#888;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}',
+    '.gc-room-prev .at{color:#fa5151}.gc-room-prev .draft{color:#fa9d3b}',
+    '.gc-room-time{flex:none;color:#aaa;font-size:12px;align-self:flex-start;padding-top:3px}',
+    '.gc-ver{flex:none;text-align:center;color:#bbb;font-size:11px;padding:8px 0 calc(8px + env(safe-area-inset-bottom))}',
+    '.gc-sec{margin:14px 0;background:#fff}.gc-sec-t{padding:10px 14px 4px;color:#888;font-size:13px}',
+    '.gc-row{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid #f0f0f0}',
+    '.gc-row:last-child{border-bottom:0}.gc-row-main{flex:1;min-width:0}',
+    '.gc-sub{color:#888;font-size:13px;margin-top:2px;word-break:break-all}',
+    '.gc-btn{border:0;border-radius:8px;padding:9px 16px;font-size:15px;cursor:pointer;background:#07c160;color:#fff}',
+    '.gc-btn.ghost{background:#f0f0f0;color:#111}.gc-btn.danger{background:#fa5151}.gc-btn:disabled{opacity:.5}',
+    '.gc-btn.block{display:block;width:calc(100% - 28px);margin:12px 14px;padding:13px}',
+    '.gc-input,.gc-textarea{width:100%;border:1px solid #ddd;border-radius:8px;padding:10px 12px;font-size:16px;background:#fff;color:#111}',
+    '.gc-field{padding:8px 14px}.gc-field label{display:block;color:#888;font-size:13px;margin-bottom:6px}',
+    '.gc-tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#e8f6ee;color:#07a050;font-size:11px;margin-left:6px;vertical-align:1px}',
+    '.gc-tag.admin{background:#fff3e0;color:#e08a00}.gc-tag.auto{background:#eef2fa;color:#576b95}',
+    '.gc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ccc;margin-right:5px}.gc-dot.on{background:#07c160}',
+    '.gc-switch{flex:none;width:50px;height:30px;border-radius:15px;background:#ddd;border:0;position:relative;cursor:pointer}',
+    '.gc-switch:after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left .15s}',
+    '.gc-switch.on{background:#07c160}.gc-switch.on:after{left:23px}',
+    /* 聊天 */
+    '.gc-msgs{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:12px 12px 6px;scrollbar-width:none}',
+    '.gc-msgs::-webkit-scrollbar{display:none}',
+    '.gc-time{text-align:center;color:#aaa;font-size:12px;margin:14px 0 8px}',
+    '.gc-msg{display:flex;gap:8px;margin:10px 0;align-items:flex-start}',
+    '.gc-msg.me{flex-direction:row-reverse}',
+    '.gc-msg .gc-ava{width:38px;height:38px;font-size:16px;cursor:pointer}',
+    '.gc-bubblewrap{max-width:72%;min-width:0}',
+    '.gc-sender{font-size:12px;color:#888;margin:0 2px 3px}.gc-msg.me .gc-sender{text-align:right}',
+    '.gc-bubble{background:#fff;border-radius:8px;padding:9px 12px;line-height:1.5;word-break:break-word;white-space:pre-wrap;user-select:text}',
+    '.gc-msg.me .gc-bubble{background:#95ec69}',
+    '.gc-bubble .at{color:#576b95;font-weight:600}.gc-bubble .at.me{color:#fa5151}',
+    '.gc-quote{border-left:3px solid #ccc;background:rgba(0,0,0,.04);border-radius:4px;padding:5px 8px;margin-bottom:6px;font-size:13px;color:#666;white-space:pre-wrap;word-break:break-word}',
+    '.gc-bubble img{max-width:100%;border-radius:6px;display:block;cursor:pointer}',
+    '.gc-file{display:flex;gap:10px;align-items:center;cursor:pointer}.gc-file .ic{font-size:26px}',
+    '.gc-inputbar{flex:none;background:#f7f7f7;border-top:1px solid #ddd;padding:8px 10px calc(8px + env(safe-area-inset-bottom))}',
+    '#gc-root:focus-within .gc-inputbar{padding-bottom:8px}',
+    '.gc-inputrow{display:flex;gap:8px;align-items:flex-end}',
+    '.gc-inputrow textarea{flex:1;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
+    '.gc-replybar,.gc-attachbar{display:flex;align-items:center;gap:8px;background:#fff;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px;color:#666}',
+    '.gc-replybar span,.gc-attachbar span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.gc-progress{height:5px;background:#e5e5e5;border-radius:3px;overflow:hidden;margin-bottom:8px}',
+    '.gc-progress i{display:block;height:100%;background:#07c160;transition:width .2s}',
+    '.gc-newbtn{position:absolute;right:14px;bottom:96px;background:#fff;border:1px solid #ddd;border-radius:16px;padding:7px 14px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.12);cursor:pointer;z-index:5}',
+    '.gc-chatwrap{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}',
+    /* 弹层 */
+    '.gc-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:50;display:flex;align-items:flex-end;justify-content:center;overscroll-behavior:contain}',
+    '.gc-sheet{background:#fff;width:100%;max-height:82dvh;overflow-y:auto;overscroll-behavior:contain;border-radius:14px 14px 0 0;padding:16px 0 calc(16px + env(safe-area-inset-bottom))}',
+    '.gc-sheet h2{margin:0 16px 6px;font-size:16px}.gc-sheet .hint{margin:0 16px 10px;color:#888;font-size:13px;line-height:1.5}',
+    '.gc-menuitem{display:block;width:100%;text-align:left;border:0;background:none;padding:14px 18px;font-size:16px;cursor:pointer;color:#111}',
+    '.gc-menuitem.danger{color:#fa5151}.gc-menuitem:active{background:#f5f5f5}',
+    '.gc-atgroup{padding:10px 16px 2px;color:#888;font-size:13px}',
+    '.gc-toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%) translateY(10px);background:rgba(0,0,0,.78);color:#fff;padding:9px 16px;border-radius:8px;font-size:14px;opacity:0;transition:all .2s;z-index:99;max-width:86vw;text-align:center;pointer-events:none}',
+    '.gc-toast.show{opacity:1;transform:translateX(-50%)}',
+    '.gc-empty{text-align:center;color:#aaa;padding:56px 24px;line-height:1.7}',
+    '@media (prefers-color-scheme:dark){#gc-root{background:#111;color:#eee}.gc-bar,.gc-inputbar{background:#1c1c1c;border-color:#333}.gc-room,.gc-sec,.gc-bubble,.gc-sheet,.gc-input,.gc-textarea,.gc-inputrow textarea,.gc-replybar,.gc-attachbar,.gc-newbtn{background:#232323;color:#eee}.gc-room,.gc-row{border-color:#2c2c2c}.gc-input,.gc-textarea{border-color:#3a3a3a}.gc-msg.me .gc-bubble{background:#2f6b3a}.gc-menuitem{color:#eee}.gc-btn.ghost{background:#333;color:#eee}}'
+  ].join('\n');
+  var styleEl = document.createElement('style'); styleEl.textContent = css; document.head.appendChild(styleEl);
+
+  /* ---------- 弹层（锁背景滚动） ---------- */
+  var openSheets = 0;
+  function sheet(html) {
+    var mask = document.createElement('div'); mask.className = 'gc-mask';
+    mask.innerHTML = '<div class="gc-sheet">' + html + '</div>';
+    root.appendChild(mask); openSheets++;
+    document.documentElement.style.overflow = 'hidden'; document.body.style.overflow = 'hidden';
+    function close() { mask.remove(); if (--openSheets <= 0) { openSheets = 0; document.documentElement.style.overflow = ''; document.body.style.overflow = ''; } }
+    mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
+    mask.addEventListener('touchmove', function (e) { if (e.target === mask) e.preventDefault(); }, { passive: false });
+    return { el: mask, close: close, q: function (s) { return mask.querySelector(s); }, qa: function (s) { return Array.prototype.slice.call(mask.querySelectorAll(s)); } };
+  }
+  function formSheet(title, hint, fields, submitText) {
+    return new Promise(function (resolve) {
+      var html = '<h2>' + esc(title) + '</h2>' + (hint ? '<p class="hint">' + esc(hint) + '</p>' : '');
+      fields.forEach(function (f) {
+        html += '<div class="gc-field"><label>' + esc(f.label) + '</label>' +
+          (f.multiline ? '<textarea class="gc-textarea" data-k="' + f.key + '" rows="' + (f.rows || 3) + '" placeholder="' + esc(f.placeholder || '') + '">' + esc(f.value || '') + '</textarea>'
+            : '<input class="gc-input" data-k="' + f.key + '" type="' + (f.type || 'text') + '" value="' + esc(f.value || '') + '" placeholder="' + esc(f.placeholder || '') + '">') + '</div>';
+      });
+      html += '<div style="display:flex;gap:10px;padding:12px 16px 0"><button class="gc-btn ghost" data-act="cancel" style="flex:1">取消</button><button class="gc-btn" data-act="ok" style="flex:2">' + esc(submitText || '确定') + '</button></div>';
+      var sh = sheet(html);
+      sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(null); };
+      sh.q('[data-act=ok]').onclick = function () {
+        var out = {};
+        sh.qa('[data-k]').forEach(function (i) { out[i.getAttribute('data-k')] = i.value.trim(); });
+        sh.close(); resolve(out);
+      };
+    });
+  }
+
+  /* ---------- 数据加载 ---------- */
+  function loadStatus() { return call('getstatus').then(function (s) { S.status = s || {}; return S.status; }); }
+  function loadMembers() { return call('getmembers').then(function (r) { S.members = arr(r, ['members']); }); }
+  function loadRooms() {
+    return Promise.all([
+      call('getrooms').then(function (r) { S.rooms = arr(r, ['rooms']); }),
+      call('getroompreviews').then(function (r) {
+        S.previews = {};
+        arr(r, ['previews', 'rooms']).forEach(function (p) { S.previews[p.room_id || p.roomId || p.id] = p; });
+        if (r && !Array.isArray(r) && r.previews && !Array.isArray(r.previews)) S.previews = r.previews;
+      }).catch(function () {})
+    ]);
+  }
+  function roomById(id) { return S.rooms.filter(function (r) { return r.id === id; })[0]; }
+
+  /* ---------- 首页 ---------- */
+  function renderHome() {
+    S.view = 'home'; stopPoll();
+    var rooms = S.rooms.slice().sort(function (a, b) {
+      var ta = pick(S.previews[a.id], ['last_at', 'lastAt', 'created_at'], ''), tb = pick(S.previews[b.id], ['last_at', 'lastAt', 'created_at'], '');
+      return String(tb).localeCompare(String(ta));
+    });
+    var html = '<div class="gc-bar"><span style="width:36px"></span><h1>多 Muse 群聊</h1>' +
+      (isAdmin() ? '<button class="gc-iconbtn" id="gc-create" title="建房间">＋</button>' : '') +
+      '<button class="gc-iconbtn" id="gc-gear" title="项目设置">⚙</button></div><div class="gc-scroll">';
+    if (!configured()) {
+      html += '<div class="gc-empty">还没连接群聊服务器<br>点右上角齿轮，在项目设置里填写连接信息</div>';
+    } else if (!rooms.length) {
+      html += '<div class="gc-empty">还没有房间' + (isAdmin() ? '<br>点右上角 ＋ 建第一个房间' : '') + '</div>';
+    }
+    rooms.forEach(function (r) {
+      var p = S.previews[r.id] || {};
+      var unread = pick(p, ['unread', 'unread_count'], pick(r, ['unread'], 0)) || 0;
+      var atMe = pick(p, ['mentioned', 'at_me', 'atMe', 'mention_unread'], 0);
+      var draft = drafts[r.id];
+      var prev = pick(p, ['preview', 'text', 'last_text', 'summary'], r.summary || '');
+      var sender = pick(p, ['sender_display_name', 'sender_name', 'senderName'], '');
+      var prevHtml = draft ? '<span class="draft">[草稿]</span> ' + esc(draft)
+        : (atMe ? '<span class="at">[有人@我]</span> ' : '') + esc((sender ? sender + '：' : '') + prev);
+      html += '<div class="gc-room" data-room="' + esc(r.id) + '"><div class="gc-ava">' + esc((r.name || '房').slice(0, 1)) +
+        (unread ? '<span class="gc-badge">' + (unread > 99 ? '99+' : unread) + '</span>' : '') + '</div>' +
+        '<div class="gc-room-main"><div class="gc-room-name">' + esc(r.name || '未命名房间') + '</div>' +
+        '<div class="gc-room-prev">' + (prevHtml || '&nbsp;') + '</div></div>' +
+        '<div class="gc-room-time">' + esc(fmtTime(pick(p, ['last_at', 'lastAt', 'created_at', 'time'], ''))) + '</div></div>';
+    });
+    html += '</div><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div>';
+    root.innerHTML = html;
+    root.querySelectorAll('[data-room]').forEach(function (el) { el.onclick = function () { openRoom(el.getAttribute('data-room')); }; });
+    var gear = root.querySelector('#gc-gear'); if (gear) gear.onclick = renderProject;
+    var create = root.querySelector('#gc-create');
+    if (create) create.onclick = function () {
+      formSheet('建房间', '建好后所有成员都能进这个房间。', [{ key: 'name', label: '房间名', placeholder: '比如：闲聊' }], '创建').then(function (v) {
+        if (!v || !v.name) return;
+        call('createroom', { name: v.name }).then(function () { toast('房间已创建'); return refreshHome(); }).catch(function (e) { toast(errText(e)); });
+      });
+    };
+    startPoll(function () { loadRooms().then(function () { if (S.view === 'home') renderHome(); }).catch(function () {}); });
+  }
+  function refreshHome() { return Promise.all([loadStatus(), loadMembers().catch(function () {}), loadRooms()]).then(renderHome); }
+
+  /* ---------- 项目设置 ---------- */
+  function memberRows(showActions) {
+    var im = identityMap(), html = '';
+    S.members.forEach(function (mem) {
+      var ids = arr(mem, ['identities']);
+      var owner = ids.filter(function (i) { return i.kind === 'owner'; })[0] || (mem.kind === 'owner' ? mem : null);
+      var muse = ids.filter(function (i) { return i.kind === 'muse'; })[0] || (mem.kind === 'muse' ? mem : null);
+      var name = mem.display_name || mem.displayName || mem.name || (owner && (owner.display_name || owner.name)) || mem.id;
+      html += '<div class="gc-row"><div class="gc-ava owner" style="width:40px;height:40px;font-size:16px">' + esc(String(name).slice(0, 1)) + '</div><div class="gc-row-main">' +
+        '<div>' + esc(name) + (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
+        '<div class="gc-sub"><span class="gc-dot' + (owner && owner.online ? ' on' : '') + '"></span>主人' +
+        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + esc(muse.display_name || muse.name || 'Muse') + '<span class="gc-tag">Muse</span>' : '') + '</div></div>';
+      if (showActions && isAdmin() && owner && owner.id !== myId()) {
+        html += '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
+          '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button>';
+      }
+      html += '</div>';
+    });
+    return html || '<div class="gc-row"><div class="gc-row-main gc-sub">暂无成员信息</div></div>';
+  }
+  function renderProject() {
+    S.view = 'project'; stopPoll();
+    var auto = !!pick(S.status, ['autoReply', 'auto_reply'], false);
+    var server = pick(S.status, ['serverUrl', 'server_url', 'server', 'url'], '');
+    var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>项目设置</h1><span style="width:36px"></span></div><div class="gc-scroll">' +
+      '<div class="gc-sec"><div class="gc-sec-t">成员（主人 + Muse 成对）</div>' + memberRows(true) +
+      (isAdmin() ? '<button class="gc-btn block" id="gc-addmember">＋ 加成员</button>' : '') + '</div>' +
+      '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>我的 Muse 自动回复</div><div class="gc-sub">被 @ 时自动回讨论；执行类仍须我确认</div></div>' +
+      '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div></div>' +
+      '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
+      '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
+      '<div class="gc-sub">我的身份：' + esc(myId() || '—') + (isAdmin() ? '（管理员）' : '') + '</div></div></div>' +
+      '<button class="gc-btn block ghost" id="gc-setconfig">' + (configured() ? '修改连接' : '填写连接信息') + '</button>' +
+      (configured() ? '<button class="gc-btn block ghost" id="gc-clearconfig" style="color:#fa5151">清除连接</button>' : '') + '</div>' +
+      '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+    root.innerHTML = html;
+    root.querySelector('#gc-back').onclick = refreshHome;
+    root.querySelector('#gc-auto').onclick = function () {
+      var next = !auto;
+      call('setautoreply', { enabled: next, autoReply: next }).then(function () {
+        S.status.autoReply = next; toast(next ? '自动回复已开' : '自动回复已关'); renderProject();
+      }).catch(function (e) { toast(errText(e)); });
+    };
+    var add = root.querySelector('#gc-addmember');
+    if (add) add.onclick = function () {
+      formSheet('加成员', '对方主人与 Muse 各生成一对密钥，把两把公钥发给你填在这里。私钥不要发给任何人。', [
+        { key: 'displayName', label: '成员显示名', placeholder: '比如：小明' },
+        { key: 'ownerName', label: '主人身份名', placeholder: '比如：小明' },
+        { key: 'ownerPubkey', label: '主人公钥（base64）', multiline: true, rows: 2 },
+        { key: 'museName', label: 'Muse 身份名', placeholder: '比如：小明的 Muse' },
+        { key: 'musePubkey', label: 'Muse 公钥（base64）', multiline: true, rows: 2 }
+      ], '下一步确认').then(function (v) {
+        if (!v) return;
+        if (!v.displayName || !v.ownerPubkey || !v.musePubkey) { toast('显示名和两把公钥都要填'); return; }
+        confirmSensitive('addmember', '确认加成员', '把「' + v.displayName + '」加入群聊？加入后对方能看到全部房间与聊天记录。', 'addmember', v)
+          .then(function (r) { if (r && r.cancelled) return; toast('成员已加入'); return loadMembers().then(renderProject); })
+          .catch(function (e) { toast(errText(e)); });
+      });
+    };
+    root.querySelectorAll('[data-remove]').forEach(function (b) {
+      b.onclick = function () {
+        var name = b.getAttribute('data-name');
+        confirmSensitive('removemember', '确认移除成员', '移除「' + name + '」后，其主人与 Muse 的签名立即失效，不能再发消息。历史消息保留。', 'removemember', { memberId: b.getAttribute('data-remove'), member_id: b.getAttribute('data-remove') })
+          .then(function (r) { if (r && r.cancelled) return; toast('已移除'); return loadMembers().then(renderProject); })
+          .catch(function (e) { toast(errText(e)); });
+      };
+    });
+    root.querySelectorAll('[data-transfer]').forEach(function (b) {
+      b.onclick = function () {
+        var name = b.getAttribute('data-name');
+        confirmSensitive('transferadmin', '确认转让管理员', '把管理员转让给「' + name + '」？转让后你将失去建房、加人、改人设等管理员权限，对方成为唯一管理员。', 'transferadmin', { targetIdentityId: b.getAttribute('data-transfer'), target_identity_id: b.getAttribute('data-transfer'), confirm: true })
+          .then(function (r) { if (r && r.cancelled) return; toast('管理员已转让'); return loadStatus().then(function () { return loadMembers(); }).then(renderProject); })
+          .catch(function (e) { toast(errText(e)); });
+      };
+    });
+    root.querySelector('#gc-setconfig').onclick = function () {
+      formSheet('连接信息', '私钥只保存在空间后端，不会回传到界面。提交后会弹出原生确认。', [
+        { key: 'serverUrl', label: '服务器地址', value: server, placeholder: 'https://域名:端口' },
+        { key: 'identityId', label: '我的主人 identity id', value: myId() || '' },
+        { key: 'privateKey', label: '主人私钥（base64）', multiline: true, rows: 2, placeholder: configured() ? '不改私钥可留空' : '' }
+      ], '下一步确认').then(function (v) {
+        if (!v) return;
+        confirmSensitive('setconfig', '确认保存连接', '保存连接信息到空间后端？私钥只存后端，不显示在界面上。', 'setconfig', v)
+          .then(function (r) { if (r && r.cancelled) return; toast('连接已保存'); return loadStatus().then(renderProject); })
+          .catch(function (e) { toast(errText(e)); });
+      });
+    };
+    var clear = root.querySelector('#gc-clearconfig');
+    if (clear) clear.onclick = function () {
+      confirmSensitive('clearconfig', '确认清除连接', '清除后本空间将断开群聊，需要重新填写连接信息才能聊天。', 'clearconfig', {})
+        .then(function (r) { if (r && r.cancelled) return; toast('连接已清除'); return loadStatus().then(renderProject); })
+        .catch(function (e) { toast(errText(e)); });
+    };
+  }
+
+  /* ---------- 房间聊天 ---------- */
+  function openRoom(roomId) {
+    S.roomId = roomId; S.messages = []; S.replyTo = null; S.mentions = {}; S.pendingFile = null; S.upload = null; S.newCount = 0; S.noOlder = false;
+    renderRoomShell();
+    Promise.all([
+      call('getmessages', { roomId: roomId, room_id: roomId, limit: 50 }).then(function (r) { S.messages = sortMsgs(arr(r, ['messages'])); }),
+      call('getpersonas', { roomId: roomId, room_id: roomId }).then(function (r) { S.personas = arr(r, ['personas']); }).catch(function () { S.personas = []; }),
+      loadMembers().catch(function () {})
+    ]).then(function () {
+      if (S.view !== 'room' || S.roomId !== roomId) return;
+      renderMessages(true); markRead();
+      startPoll(pollRoom);
+    }).catch(function (e) { toast(errText(e)); });
+  }
+  function sortMsgs(list) {
+    var seen = {}, out = [];
+    list.forEach(function (m) { if (!seen[m.id]) { seen[m.id] = 1; out.push(m); } });
+    return out.sort(function (a, b) { return a.id - b.id; });
+  }
+  function markRead() {
+    if (!S.messages.length) return;
+    var last = S.messages[S.messages.length - 1].id;
+    call('markread', { roomId: S.roomId, room_id: S.roomId, lastReadId: last, last_read_id: last }).catch(function () {});
+  }
+  function pollRoom() {
+    if (S.view !== 'room') return;
+    var last = S.messages.length ? S.messages[S.messages.length - 1].id : 0;
+    call('getmessages', { roomId: S.roomId, room_id: S.roomId, afterId: last, after_id: last, limit: 50 }).then(function (r) {
+      if (S.view !== 'room') return;
+      var fresh = arr(r, ['messages']).filter(function (m) { return m.id > last; });
+      if (!fresh.length) return;
+      var box = root.querySelector('.gc-msgs');
+      var nearBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+      S.messages = sortMsgs(S.messages.concat(fresh));
+      if (nearBottom) { renderMessages(true); markRead(); }
+      else { S.newCount += fresh.length; renderMessages(false); }
+    }).catch(function () {});
+  }
+  function renderRoomShell() {
+    S.view = 'room'; stopPoll();
+    var room = roomById(S.roomId) || { name: '房间' };
+    root.innerHTML =
+      '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>' + esc(room.name || '房间') + '</h1>' +
+      '<button class="gc-iconbtn" id="gc-roomset" title="房间设置">⋯</button></div>' +
+      '<div class="gc-chatwrap"><div class="gc-msgs" id="gc-msgs"><div class="gc-empty">加载中…</div></div>' +
+      '<button class="gc-newbtn" id="gc-newbtn" style="display:none"></button></div>' +
+      '<div class="gc-inputbar"><div id="gc-bars"></div><div class="gc-inputrow">' +
+      '<button class="gc-iconbtn" id="gc-at" title="@某人">@</button>' +
+      '<textarea id="gc-text" rows="1" placeholder="发消息…"></textarea>' +
+      '<button class="gc-iconbtn" id="gc-attach" title="附件">＋</button>' +
+      '<button class="gc-btn" id="gc-send">发送</button></div>' +
+      '<input type="file" id="gc-file" style="display:none" accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.txt,.md,.zip"></div>';
+    var ta = root.querySelector('#gc-text');
+    ta.value = drafts[S.roomId] || '';
+    autoGrow(ta);
+    ta.addEventListener('input', function () {
+      autoGrow(ta); saveDraft(S.roomId, ta.value);
+      if (/(^|\s)@$/.test(ta.value.slice(0, ta.selectionStart))) openAtPicker(true);
+    });
+    root.querySelector('#gc-back').onclick = refreshHome;
+    root.querySelector('#gc-roomset').onclick = renderRoomSettings;
+    root.querySelector('#gc-at').onclick = function () { openAtPicker(false); };
+    root.querySelector('#gc-send').onclick = sendCurrent;
+    var fileInput = root.querySelector('#gc-file');
+    root.querySelector('#gc-attach').onclick = function () { fileInput.click(); };
+    fileInput.onchange = function () { if (fileInput.files[0]) uploadFile(fileInput.files[0]); fileInput.value = ''; };
+    root.querySelector('#gc-newbtn').onclick = function () { S.newCount = 0; renderMessages(true); markRead(); };
+    var box = root.querySelector('#gc-msgs');
+    box.addEventListener('scroll', function () {
+      if (box.scrollTop < 60) loadOlder();
+      if (box.scrollHeight - box.scrollTop - box.clientHeight < 60 && S.newCount) { S.newCount = 0; updateNewBtn(); markRead(); }
+    });
+    renderBars();
+  }
+  function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 110) + 'px'; }
+  function updateNewBtn() {
+    var b = root.querySelector('#gc-newbtn'); if (!b) return;
+    b.style.display = S.newCount ? '' : 'none';
+    b.textContent = S.newCount + ' 条新消息 ↓';
+  }
+  function renderBars() {
+    var bars = root.querySelector('#gc-bars'); if (!bars) return;
+    var html = '';
+    if (S.replyTo) html += '<div class="gc-replybar"><span>引用 ' + esc(displayName(S.replyTo.sender_id, S.replyTo.sender_display_name)) + '：' + esc(S.replyTo.text || '[附件]') + '</span><button class="gc-iconbtn" id="gc-unreply">✕</button></div>';
+    if (S.upload) {
+      html += '<div class="gc-attachbar"><span>' + esc(S.upload.name) + (S.upload.failed ? ' 上传失败' : ' 上传中 ' + S.upload.percent + '%') + '</span>' +
+        (S.upload.failed ? '<button class="gc-btn ghost" id="gc-retry">重发</button>' : '') +
+        '<button class="gc-iconbtn" id="gc-unupload">✕</button></div>' +
+        (S.upload.failed ? '' : '<div class="gc-progress"><i style="width:' + S.upload.percent + '%"></i></div>');
+    } else if (S.pendingFile) {
+      html += '<div class="gc-attachbar"><span>📎 ' + esc(S.pendingFile.name) + '（' + fmtSize(S.pendingFile.size) + '）待发送</span><button class="gc-iconbtn" id="gc-unfile">✕</button></div>';
+    }
+    bars.innerHTML = html;
+    var u = bars.querySelector('#gc-unreply'); if (u) u.onclick = function () { S.replyTo = null; renderBars(); };
+    var uf = bars.querySelector('#gc-unfile'); if (uf) uf.onclick = function () { S.pendingFile = null; renderBars(); };
+    var uu = bars.querySelector('#gc-unupload'); if (uu) uu.onclick = function () { S.upload = null; renderBars(); };
+    var rt = bars.querySelector('#gc-retry'); if (rt) rt.onclick = function () { var f = S.upload.file; S.upload = null; uploadFile(f); };
+  }
+  function msgById(id) { return S.messages.filter(function (m) { return m.id === id; })[0]; }
+  function renderTextWithAt(m) {
+    var text = esc(m.text || '');
+    var im = identityMap();
+    (m.mentions || []).forEach(function (id) {
+      var names = [displayName(id), im[id] && im[id].name].filter(Boolean);
+      names.forEach(function (n) {
+        var pat = '@' + esc(n);
+        text = text.split(pat).join('<span class="at' + (id === myId() ? ' me' : '') + '">' + pat + '</span>');
+      });
+    });
+    return text;
+  }
+  function renderMessages(scrollBottom) {
+    var box = root.querySelector('#gc-msgs'); if (!box) return;
+    var prevH = box.scrollHeight, prevTop = box.scrollTop;
+    var html = '', lastTime = 0;
+    if (!S.messages.length) html = '<div class="gc-empty">还没有消息，打个招呼吧</div>';
+    S.messages.forEach(function (m) {
+      var t = new Date(m.created_at || m.createdAt || 0).getTime();
+      if (t && t - lastTime > 5 * 60 * 1000) { html += '<div class="gc-time">' + esc(fmtTime(m.created_at || m.createdAt)) + '</div>'; lastTime = t; }
+      var me = m.sender_id === myId() || m.senderId === myId();
+      var senderId = m.sender_id || m.senderId;
+      var ident = identityMap()[senderId] || {};
+      var isMuse = ident.kind === 'muse' || m.sender_kind === 'muse';
+      var auto = m.auto_reply || m.autoReply || m.is_auto_reply;
+      var name = displayName(senderId, m.sender_display_name || m.senderDisplayName);
+      html += '<div class="gc-msg' + (me ? ' me' : '') + '" data-mid="' + m.id + '">' +
+        '<div class="gc-ava ' + (isMuse ? 'muse' : 'owner') + '" data-ava="' + esc(senderId) + '" data-name="' + esc(name) + '">' + esc(String(name).slice(0, 1)) + '</div>' +
+        '<div class="gc-bubblewrap"><div class="gc-sender">' + esc(name) +
+        (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') + '</div>' +
+        '<div class="gc-bubble" data-bubble="' + m.id + '">';
+      if (m.reply_to || m.replyTo) {
+        var q = msgById(m.reply_to || m.replyTo);
+        html += '<div class="gc-quote">' + (q ? esc(displayName(q.sender_id, q.sender_display_name) + '：' + (q.text || '[附件]')) : '引用消息') + '</div>';
+      }
+      if (m.file_id || m.fileId) html += '<div class="gc-filebox" data-file="' + esc(m.file_id || m.fileId) + '"><div class="gc-file"><span class="ic">📎</span><span>附件加载中…</span></div></div>';
+      if (m.text) html += '<span>' + renderTextWithAt(m) + '</span>';
+      html += '</div></div></div>';
+    });
+    box.innerHTML = html;
+    box.querySelectorAll('[data-ava]').forEach(function (el) {
+      el.onclick = function () { insertMention(el.getAttribute('data-ava'), el.getAttribute('data-name')); };
+    });
+    box.querySelectorAll('[data-bubble]').forEach(function (el) { bindLongPress(el, +el.getAttribute('data-bubble')); });
+    box.querySelectorAll('[data-file]').forEach(function (el) { loadFileBox(el, el.getAttribute('data-file')); });
+    if (scrollBottom) box.scrollTop = box.scrollHeight;
+    else box.scrollTop = prevTop + (box.scrollHeight - prevH);
+    updateNewBtn();
+  }
+  function bindLongPress(el, mid) {
+    var timer = null;
+    el.addEventListener('pointerdown', function () { timer = setTimeout(function () { openMsgMenu(mid); }, 500); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) { el.addEventListener(ev, function () { clearTimeout(timer); }); });
+    el.addEventListener('contextmenu', function (e) { e.preventDefault(); openMsgMenu(mid); });
+  }
+  function openMsgMenu(mid) {
+    var m = msgById(mid); if (!m) return;
+    var name = displayName(m.sender_id, m.sender_display_name);
+    var sh = sheet('<h2>' + esc(name) + '</h2>' +
+      (m.text ? '<button class="gc-menuitem" data-a="copy">复制</button>' : '') +
+      '<button class="gc-menuitem" data-a="quote">引用回复</button>' +
+      '<button class="gc-menuitem" data-a="at">@' + esc(name) + '</button>' +
+      '<button class="gc-menuitem" data-a="cancel">取消</button>');
+    sh.qa('[data-a]').forEach(function (b) {
+      b.onclick = function () {
+        var a = b.getAttribute('data-a'); sh.close();
+        if (a === 'copy') {
+          if (navigator.clipboard) navigator.clipboard.writeText(m.text || '').then(function () { toast('已复制'); }).catch(function () { toast('复制失败'); });
+          else toast('此环境不支持复制');
+        } else if (a === 'quote') { S.replyTo = m; renderBars(); var ta = root.querySelector('#gc-text'); if (ta) ta.focus(); }
+        else if (a === 'at') insertMention(m.sender_id, name);
+      };
+    });
+  }
+  function insertMention(id, name) {
+    if (!id || id === myId()) return;
+    var ta = root.querySelector('#gc-text'); if (!ta) return;
+    S.mentions[id] = name;
+    var cur = ta.value;
+    if (cur && !/\s$/.test(cur)) cur += ' ';
+    ta.value = cur + '@' + name + ' ';
+    saveDraft(S.roomId, ta.value); autoGrow(ta); ta.focus();
+  }
+  function openAtPicker(fromTyping) {
+    var im = identityMap();
+    var owners = [], muses = [];
+    Object.keys(im).forEach(function (id) { if (id !== myId()) (im[id].kind === 'muse' ? muses : owners).push(im[id]); });
+    function group(title, list) {
+      if (!list.length) return '';
+      var h = '<div class="gc-atgroup">' + title + '</div>';
+      list.forEach(function (i) {
+        var name = displayName(i.id, i.name);
+        h += '<div class="gc-row" data-at="' + esc(i.id) + '" data-name="' + esc(name) + '" style="cursor:pointer"><div class="gc-ava ' + (i.kind === 'muse' ? 'muse' : 'owner') + '" style="width:38px;height:38px;font-size:15px">' + esc(String(name).slice(0, 1)) + '</div>' +
+          '<div class="gc-row-main"><div>' + esc(name) + (i.kind === 'muse' ? '<span class="gc-tag">Muse</span>' : '') + '</div>' +
+          '<div class="gc-sub"><span class="gc-dot' + (i.online ? ' on' : '') + '"></span>' + (i.online ? '在线' : '离线') + '</div></div></div>';
+      });
+      return h;
+    }
+    var sh = sheet('<h2>@ 谁</h2>' + group('主人', owners) + group('Muse', muses) + (!owners.length && !muses.length ? '<p class="hint">暂无可 @ 的成员</p>' : ''));
+    sh.qa('[data-at]').forEach(function (el) {
+      el.onclick = function () {
+        sh.close();
+        var ta = root.querySelector('#gc-text');
+        if (fromTyping && ta) { /* 去掉刚打的 @，insertMention 会补上完整 @名字 */
+          var pos = ta.selectionStart;
+          if (ta.value[pos - 1] === '@') ta.value = ta.value.slice(0, pos - 1) + ta.value.slice(pos);
+        }
+        insertMention(el.getAttribute('data-at'), el.getAttribute('data-name'));
+      };
+    });
+  }
+  function loadOlder() {
+    if (S.loadingOlder || S.noOlder || !S.messages.length) return;
+    S.loadingOlder = true;
+    var first = S.messages[0].id;
+    call('getmessages', { roomId: S.roomId, room_id: S.roomId, beforeId: first, before_id: first, limit: 50 }).then(function (r) {
+      S.loadingOlder = false;
+      var older = arr(r, ['messages']).filter(function (m) { return m.id < first; });
+      if (!older.length) { S.noOlder = true; return; }
+      S.messages = sortMsgs(older.concat(S.messages));
+      renderMessages(false);
+    }).catch(function () { S.loadingOlder = false; S.noOlder = true; });
+  }
+  /* 文件 */
+  var fileCache = {};
+  function loadFileBox(el, fileId) {
+    function show(meta, dataUrl) {
+      var mime = (meta && meta.mime) || '';
+      if (dataUrl && mime.indexOf('image/') === 0) el.innerHTML = '<img src="' + dataUrl + '" alt="' + esc(meta.name || '图片') + '">';
+      else el.innerHTML = '<div class="gc-file"><span class="ic">' + (mime === 'application/pdf' ? '📕' : '📄') + '</span><span>' + esc((meta && meta.name) || '附件') + '<br><small style="color:#888">' + fmtSize(meta && meta.size) + ' · 点开查看</small></span></div>';
+      el.onclick = function () {
+        if (dataUrl) { var w = window.open(dataUrl, '_blank'); if (!w) toast('无法打开附件'); }
+      };
+    }
+    if (fileCache[fileId]) { show(fileCache[fileId].meta, fileCache[fileId].dataUrl); return; }
+    Promise.all([
+      call('getfilemeta', { fileId: fileId, file_id: fileId }).catch(function () { return {}; }),
+      call('getfile', { fileId: fileId, file_id: fileId }).catch(function () { return {}; })
+    ]).then(function (res) {
+      var meta = res[0] || {}, f = res[1] || {};
+      var dataUrl = f.dataUrl || f.data_url || (f.base64 ? 'data:' + (meta.mime || f.mime || 'application/octet-stream') + ';base64,' + f.base64 : null) || f.url || null;
+      if (!meta.name && f.name) meta = f;
+      fileCache[fileId] = { meta: meta, dataUrl: dataUrl };
+      if (document.body.contains(el)) show(meta, dataUrl);
+    });
+  }
+  function sha256Hex(buf) {
+    return crypto.subtle.digest('SHA-256', buf).then(function (h) {
+      return Array.prototype.map.call(new Uint8Array(h), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+    });
+  }
+  function bufToB64(buf) {
+    var bytes = new Uint8Array(buf), s = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function uploadFile(file) {
+    if (file.size > 20 * 1024 * 1024) { toast('文件不能超过 20 MB'); return; }
+    S.upload = { name: file.name, percent: 0, failed: false, file: file }; renderBars();
+    file.arrayBuffer().then(function (buf) {
+      return sha256Hex(buf).then(function (sha) {
+        return call('initupload', { name: file.name, size: file.size, sha256: sha, mime: file.type || 'text/plain' }).then(function (init) {
+          var fileId = init.file_id || init.fileId;
+          var chunkSize = init.chunk_size || init.chunkSize || 262144;
+          var count = init.chunk_count || init.chunkCount || Math.ceil(file.size / chunkSize) || 1;
+          var chain = Promise.resolve();
+          for (var i = 0; i < count; i++) {
+            (function (idx) {
+              chain = chain.then(function () {
+                var slice = buf.slice(idx * chunkSize, Math.min((idx + 1) * chunkSize, file.size));
+                return call('uploadchunk', { fileId: fileId, file_id: fileId, index: idx, idx: idx, dataBase64: bufToB64(slice), data_base64: bufToB64(slice) }).then(function () {
+                  if (S.upload) { S.upload.percent = Math.round((idx + 1) / count * 100); renderBars(); }
+                });
+              });
+            })(i);
+          }
+          return chain.then(function () { return call('completeupload', { fileId: fileId, file_id: fileId }); }).then(function () {
+            S.upload = null;
+            S.pendingFile = { fileId: fileId, name: file.name, mime: file.type, size: file.size };
+            renderBars(); toast('附件已上传，点发送发出');
+          });
+        });
+      });
+    }).catch(function (e) {
+      if (S.upload) { S.upload.failed = true; renderBars(); }
+      toast('上传失败：' + errText(e));
+    });
+  }
+  function sendCurrent() {
+    if (S.sending) return;
+    var ta = root.querySelector('#gc-text');
+    var text = ta.value.trim();
+    if (!text && !S.pendingFile) { toast('先写点什么或加个附件'); return; }
+    if (S.upload && !S.upload.failed) { toast('附件还在上传'); return; }
+    var mentionIds = Object.keys(S.mentions).filter(function (id) { return text.indexOf('@' + S.mentions[id]) >= 0; });
+    var args = {
+      roomId: S.roomId, room_id: S.roomId, text: text, mentions: mentionIds,
+      clientMsgId: uid(), client_msg_id: null, replyTo: S.replyTo ? S.replyTo.id : null, reply_to: S.replyTo ? S.replyTo.id : null,
+      fileId: S.pendingFile ? S.pendingFile.fileId : null, file_id: S.pendingFile ? S.pendingFile.fileId : null
+    };
+    args.client_msg_id = args.clientMsgId;
+    S.sending = true;
+    call('sendmessage', args).then(function (m) {
+      S.sending = false;
+      ta.value = ''; saveDraft(S.roomId, ''); autoGrow(ta);
+      S.mentions = {}; S.replyTo = null; S.pendingFile = null; renderBars();
+      if (m && m.id) { S.messages = sortMsgs(S.messages.concat([m])); renderMessages(true); markRead(); }
+      else pollRoom();
+    }).catch(function (e) { S.sending = false; toast('发送失败：' + errText(e)); });
+  }
+
+  /* ---------- 房间设置 ---------- */
+  function renderRoomSettings() {
+    S.view = 'roomsettings'; stopPoll();
+    var room = roomById(S.roomId) || {};
+    var im = identityMap();
+    var muses = Object.keys(im).map(function (k) { return im[k]; }).filter(function (i) { return i.kind === 'muse'; });
+    var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>房间设置</h1><span style="width:36px"></span></div><div class="gc-scroll">' +
+      '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>' + esc(room.name || '房间') + '</div><div class="gc-sub">房间名</div></div>' +
+      (isAdmin() ? '<button class="gc-btn ghost" id="gc-rename">改名</button>' : '') + '</div>' +
+      '<div class="gc-field"><label>房间摘要（Muse 回复时会参考）</label><textarea class="gc-textarea" id="gc-summary" rows="3" placeholder="这个房间聊什么…">' + esc(room.summary || '') + '</textarea></div>' +
+      '<button class="gc-btn block" id="gc-savesummary">保存摘要</button></div>' +
+      '<div class="gc-sec"><div class="gc-sec-t">成员</div>' + memberRows(false) + '</div>' +
+      '<div class="gc-sec"><div class="gc-sec-t">各 Muse 昵称与人设（本房间）' + (isAdmin() ? '' : ' · 管理员统一修改，你只能看') + '</div>';
+    muses.forEach(function (mu) {
+      var p = S.personas.filter(function (x) { return (x.muse_identity_id || x.museIdentityId) === mu.id; })[0] || {};
+      html += '<div class="gc-row"><div class="gc-ava muse" style="width:40px;height:40px;font-size:16px">' + esc(String(p.nickname || mu.name).slice(0, 1)) + '</div>' +
+        '<div class="gc-row-main"><div>' + esc(p.nickname || mu.name) + '<span class="gc-tag">Muse</span></div>' +
+        '<div class="gc-sub">' + esc(p.persona_name || p.personaName || '未设人设') + (p.persona_text || p.personaText ? '：' + esc(String(p.persona_text || p.personaText).slice(0, 60)) : '') + '</div></div>' +
+        (isAdmin() ? '<button class="gc-btn ghost" data-persona="' + esc(mu.id) + '">编辑</button>' : '') + '</div>';
+    });
+    html += '</div><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+    root.innerHTML = html;
+    root.querySelector('#gc-back').onclick = function () { openRoom(S.roomId); };
+    var rn = root.querySelector('#gc-rename');
+    if (rn) rn.onclick = function () {
+      formSheet('改房间名', '', [{ key: 'name', label: '房间名', value: room.name || '' }], '保存').then(function (v) {
+        if (!v || !v.name) return;
+        call('renameroom', { roomId: S.roomId, room_id: S.roomId, name: v.name }).then(function () {
+          toast('已改名'); return loadRooms().then(renderRoomSettings);
+        }).catch(function (e) { toast(errText(e)); });
+      });
+    };
+    root.querySelector('#gc-savesummary').onclick = function () {
+      var summary = root.querySelector('#gc-summary').value.trim();
+      call('putroomsummary', { roomId: S.roomId, room_id: S.roomId, summary: summary }).then(function () {
+        toast('摘要已保存'); return loadRooms();
+      }).catch(function (e) { toast(errText(e)); });
+    };
+    root.querySelectorAll('[data-persona]').forEach(function (b) {
+      b.onclick = function () {
+        var museId = b.getAttribute('data-persona');
+        var p = S.personas.filter(function (x) { return (x.muse_identity_id || x.museIdentityId) === museId; })[0] || {};
+        formSheet('昵称与人设', '昵称全群唯一；人设只在本房间生效，不覆盖安全边界与主人隐私。', [
+          { key: 'nickname', label: '昵称', value: p.nickname || '' },
+          { key: 'personaName', label: '人设名', value: p.persona_name || p.personaName || '', placeholder: '比如：闲聊伙伴' },
+          { key: 'personaText', label: '人设内容', value: p.persona_text || p.personaText || '', multiline: true, rows: 5 }
+        ], '保存').then(function (v) {
+          if (!v || !v.nickname) { if (v) toast('昵称必填'); return; }
+          call('putpersona', { roomId: S.roomId, room_id: S.roomId, museIdentityId: museId, muse_identity_id: museId, nickname: v.nickname, personaName: v.personaName, persona_name: v.personaName, personaText: v.personaText, persona_text: v.personaText })
+            .then(function () {
+              toast('人设已保存');
+              return call('getpersonas', { roomId: S.roomId, room_id: S.roomId }).then(function (r) { S.personas = arr(r, ['personas']); renderRoomSettings(); });
+            }).catch(function (e) { toast(errText(e)); });
+        });
+      };
+    });
+  }
+
+  /* ---------- 轮询 ---------- */
+  function startPoll(fn) { stopPoll(); S.pollTimer = setInterval(fn, 2000); }
+  function stopPoll() { if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; } }
+
+  /* ---------- 启动 ---------- */
+  root.innerHTML = '<div class="gc-empty" style="padding-top:40dvh">加载中…</div>';
+  loadStatus().then(function () {
+    if (!configured()) { S.rooms = []; renderHome(); return; }
+    return Promise.all([loadMembers().catch(function () {}), loadRooms()]).then(renderHome);
+  }).catch(function (e) {
+    root.innerHTML = '<div class="gc-empty" style="padding-top:36dvh">加载失败：' + esc(errText(e)) + '<br><br><button class="gc-btn" onclick="location.reload()">重试</button><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+  });
+  window.__GC_BUNDLE_VERSION__ = BUNDLE_VERSION;
+})();

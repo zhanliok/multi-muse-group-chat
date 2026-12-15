@@ -1,0 +1,814 @@
+"""Multi-Muse group chat backend (minimal version).
+
+Private small-group chat API. Every request except /healthz must carry an
+Ed25519 signature from a whitelisted identity (owner or Muse). See README
+for the signing protocol.
+
+Design notes:
+- One process, one SQLite database (WAL), files on disk under the data dir.
+- Long polling via asyncio.Event: waiters sleep, they do not busy-poll.
+- All writes are retry-safe: messages dedupe on (sender, client_msg_id),
+  file chunks can be re-uploaded, nonces make replays fail.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import time
+from collections import defaultdict, deque
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from nacl.exceptions import BadSignatureError
+from nacl.signing import VerifyKey
+from pydantic import BaseModel, Field, ValidationError
+
+from .store import Store, create_member, new_id
+
+# ---- limits -------------------------------------------------------------
+MAX_BODY_BYTES = 1024 * 1024          # any single request body
+MAX_FILE_BYTES = 20 * 1024 * 1024     # single uploaded file
+CHUNK_BYTES = 256 * 1024              # upload chunk size
+MAX_TEXT_CHARS = 8000
+MAX_NICKNAME_CHARS = 32
+MAX_PERSONA_NAME_CHARS = 64
+MAX_PERSONA_TEXT_CHARS = 4000
+TIMESTAMP_WINDOW = 300                # seconds, signature freshness
+ONLINE_WINDOW = 40                    # seconds since last_seen => online
+RATE_LIMIT = 240                      # requests per identity per minute
+ALLOWED_MIME = {
+    "image/png", "image/jpeg", "image/gif", "image/webp",
+    "application/pdf", "text/plain", "text/markdown", "application/zip",
+}
+BLOCKED_EXT = {
+    ".exe", ".dll", ".so", ".dylib", ".sh", ".bat", ".cmd", ".ps1",
+    ".msi", ".apk", ".com", ".scr", ".jar", ".elf", ".bin",
+}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, detail: str):
+        self.status = status
+        self.detail = detail
+
+
+# ---- request bodies ------------------------------------------------------
+class CreateRoom(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class RenameRoom(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class SendMessage(BaseModel):
+    client_msg_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(default="", max_length=MAX_TEXT_CHARS)
+    mentions: list[str] = Field(default_factory=list, max_length=32)
+    reply_to: int | None = None
+    file_id: str | None = None
+
+
+class FileInit(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    size: int = Field(ge=1)
+    sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    mime: str = Field(max_length=128)
+
+
+class AddMember(BaseModel):
+    owner_name: str = Field(min_length=1, max_length=64)
+    owner_public_key: str
+    muse_name: str = Field(min_length=1, max_length=64)
+    muse_public_key: str
+
+
+class SummaryBody(BaseModel):
+    summary: str = Field(max_length=20000)
+
+
+class ReadBody(BaseModel):
+    last_read_id: int = Field(ge=0)
+
+
+class TransferAdminBody(BaseModel):
+    target_identity_id: str | None = None
+    member_id: str | None = None
+    confirm: bool = False
+
+
+class PersonaBody(BaseModel):
+    nickname: str = Field(min_length=1, max_length=MAX_NICKNAME_CHARS)
+    persona_name: str = Field(default="", max_length=MAX_PERSONA_NAME_CHARS)
+    persona_text: str = Field(default="", max_length=MAX_PERSONA_TEXT_CHARS)
+
+
+def decode_public_key(b64: str) -> bytes:
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError(422, "public key is not valid base64")
+    if len(raw) != 32:
+        raise ApiError(422, "public key must be 32 bytes (Ed25519)")
+    return raw
+
+
+def iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def create_app(data_dir: str) -> FastAPI:
+    store = Store(data_dir)
+    app = FastAPI(title="multi-muse group chat", docs_url=None, redoc_url=None)
+    app.state.store = store
+    # Long-poll waiters register a future here and sleep on it (no busy
+    # polling). Notification is thread/loop safe via call_soon_threadsafe.
+    waiters: set[asyncio.Future] = set()
+
+    def notify_new_message() -> None:
+        for fut in list(waiters):
+            if not fut.done():
+                fut.get_loop().call_soon_threadsafe(
+                    lambda f=fut: None if f.done() else f.set_result(True)
+                )
+    rate: dict[str, deque] = defaultdict(deque)
+
+    @app.exception_handler(ApiError)
+    async def api_error_handler(_req: Request, exc: ApiError):
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+
+    # ---- auth -----------------------------------------------------------
+    async def authenticate(request: Request) -> dict:
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            raise ApiError(413, "request body too large")
+        identity_id = request.headers.get("x-identity-id", "")
+        timestamp = request.headers.get("x-timestamp", "")
+        nonce = request.headers.get("x-nonce", "")
+        signature_b64 = request.headers.get("x-signature", "")
+        if not (identity_id and timestamp and nonce and signature_b64):
+            raise ApiError(401, "missing signature headers")
+        if len(nonce) > 128:
+            raise ApiError(401, "nonce too long")
+        try:
+            ts = int(timestamp)
+        except ValueError:
+            raise ApiError(401, "bad timestamp")
+        now = time.time()
+        if abs(now - ts) > TIMESTAMP_WINDOW:
+            raise ApiError(401, "timestamp outside allowed window")
+        row = store.query_one(
+            "SELECT i.*, m.active AS member_active FROM identities i"
+            " JOIN members m ON m.id = i.member_id WHERE i.id = ?",
+            (identity_id,),
+        )
+        if row is None or not row["active"] or not row["member_active"]:
+            raise ApiError(401, "unknown or revoked identity")
+        path = request.url.path
+        if request.url.query:
+            path = f"{path}?{request.url.query}"
+        canonical = "\n".join([
+            request.method.upper(),
+            path,
+            timestamp,
+            nonce,
+            hashlib.sha256(body).hexdigest(),
+        ]).encode()
+        try:
+            signature = base64.b64decode(signature_b64, validate=True)
+            VerifyKey(bytes(row["public_key"])).verify(canonical, signature)
+        except (binascii.Error, ValueError, BadSignatureError):
+            raise ApiError(401, "bad signature")
+        # Replay protection: nonce is single-use per identity.
+        try:
+            store.execute(
+                "INSERT INTO nonces (identity_id, nonce, expires_at)"
+                " VALUES (?, ?, ?)",
+                (identity_id, nonce, now + TIMESTAMP_WINDOW * 2),
+            )
+        except Exception:
+            raise ApiError(401, "nonce replay")
+        if int(now) % 64 == 0:  # occasional cleanup of expired nonces
+            store.execute("DELETE FROM nonces WHERE expires_at < ?", (now,))
+        # Rate limit (sliding window, per identity).
+        window = rate[identity_id]
+        while window and window[0] < now - 60:
+            window.popleft()
+        if len(window) >= RATE_LIMIT:
+            raise ApiError(429, "rate limit exceeded")
+        window.append(now)
+        store.execute(
+            "UPDATE identities SET last_seen = ? WHERE id = ?", (now, identity_id)
+        )
+        request.state.body = body
+        return {
+            "id": row["id"], "member_id": row["member_id"], "kind": row["kind"],
+            "display_name": row["display_name"],
+            "is_admin": bool(row["is_admin"]),
+        }
+
+    def parse_body(request: Request, model: type[BaseModel]):
+        try:
+            return model.model_validate_json(request.state.body or b"{}")
+        except ValidationError as exc:
+            raise ApiError(422, f"invalid body: {exc.errors()[0]['msg']}")
+
+    def require_admin(identity: dict) -> None:
+        if not (identity["is_admin"] and identity["kind"] == "owner"):
+            raise ApiError(403, "admin only")
+
+    def get_room(room_id: str):
+        room = store.query_one("SELECT * FROM rooms WHERE id = ?", (room_id,))
+        if room is None:
+            raise ApiError(404, "room not found")
+        return room
+
+    def persona_dict(row) -> dict:
+        return {
+            "room_id": row["room_id"],
+            "muse_identity_id": row["muse_identity_id"],
+            "nickname": row["nickname"],
+            "persona_name": row["persona_name"],
+            "persona_text": row["persona_text"],
+            "updated_at": iso(row["updated_at"]),
+        }
+
+    def display_name_for(room_id: str, identity_id: str) -> str:
+        persona = store.query_one(
+            "SELECT nickname FROM personas"
+            " WHERE room_id = ? AND muse_identity_id = ?",
+            (room_id, identity_id),
+        )
+        if persona is not None:
+            return persona["nickname"]
+        ident = store.query_one(
+            "SELECT display_name FROM identities WHERE id = ?", (identity_id,)
+        )
+        return ident["display_name"] if ident is not None else identity_id
+
+    def message_dict(row) -> dict:
+        mentions = store.query(
+            "SELECT identity_id FROM mentions WHERE message_id = ?", (row["id"],)
+        )
+        return {
+            "id": row["id"], "room_id": row["room_id"],
+            "sender_id": row["sender_id"],
+            "sender_display_name": display_name_for(row["room_id"], row["sender_id"]),
+            "client_msg_id": row["client_msg_id"],
+            "text": row["text"], "reply_to": row["reply_to"],
+            "file_id": row["file_id"],
+            "mentions": [m["identity_id"] for m in mentions],
+            "created_at": iso(row["created_at"]),
+        }
+
+    # ---- health ---------------------------------------------------------
+    @app.get("/healthz")
+    async def healthz():
+        return {"status": "ok"}
+
+    # ---- members --------------------------------------------------------
+    @app.get("/members")
+    async def list_members(request: Request):
+        await authenticate(request)
+        now = time.time()
+        members = []
+        for m in store.query(
+            "SELECT * FROM members WHERE active = 1 ORDER BY created_at"
+        ):
+            identities = []
+            for i in store.query(
+                "SELECT * FROM identities WHERE member_id = ? AND active = 1"
+                " ORDER BY kind DESC",  # owner before muse
+                (m["id"],),
+            ):
+                personas = []
+                if i["kind"] == "muse":
+                    personas = [persona_dict(p) for p in store.query(
+                        "SELECT * FROM personas WHERE muse_identity_id = ?"
+                        " ORDER BY room_id", (i["id"],),
+                    )]
+                identities.append({
+                    "id": i["id"], "kind": i["kind"],
+                    "display_name": i["display_name"],
+                    "personas": personas,
+                    "is_admin": bool(i["is_admin"]),
+                    "online": bool(i["last_seen"]
+                                   and now - i["last_seen"] < ONLINE_WINDOW),
+                    "last_seen": iso(i["last_seen"]),
+                })
+            members.append({"id": m["id"], "display_name": m["display_name"],
+                            "identities": identities})
+        return {"members": members}
+
+    @app.post("/admin/members", status_code=201)
+    async def add_member(request: Request):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, AddMember)
+        result = create_member(
+            store, body.owner_name, decode_public_key(body.owner_public_key),
+            body.muse_name, decode_public_key(body.muse_public_key),
+        )
+        return result
+
+    @app.delete("/admin/members/{member_id}")
+    async def remove_member(request: Request, member_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        if member_id == identity["member_id"]:
+            raise ApiError(400, "admin cannot remove themselves")
+        target = store.query_one(
+            "SELECT * FROM members WHERE id = ? AND active = 1", (member_id,)
+        )
+        if target is None:
+            raise ApiError(404, "member not found")
+        with store.lock:
+            conn = store.conn()
+            conn.execute("UPDATE members SET active = 0 WHERE id = ?", (member_id,))
+            conn.execute(
+                "UPDATE identities SET active = 0 WHERE member_id = ?", (member_id,)
+            )
+            conn.commit()
+        return {"removed": member_id}
+
+    @app.post("/admin/transfer")
+    async def transfer_admin(request: Request):
+        """Transfer the single admin role to another member's owner identity."""
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, TransferAdminBody)
+        if body.confirm is not True:
+            raise ApiError(422, "transfer requires confirm=true")
+        if bool(body.target_identity_id) == bool(body.member_id):
+            raise ApiError(
+                422, "give exactly one of target_identity_id or member_id")
+        if body.target_identity_id:
+            target = store.query_one(
+                "SELECT i.* FROM identities i JOIN members m ON m.id = i.member_id"
+                " WHERE i.id = ? AND i.active = 1 AND m.active = 1",
+                (body.target_identity_id,),
+            )
+            if target is None:
+                raise ApiError(404, "target identity not found")
+        else:
+            target = store.query_one(
+                "SELECT i.* FROM identities i JOIN members m ON m.id = i.member_id"
+                " WHERE i.member_id = ? AND i.kind = 'owner'"
+                " AND i.active = 1 AND m.active = 1",
+                (body.member_id,),
+            )
+            if target is None:
+                raise ApiError(404, "target member not found")
+        if target["kind"] != "owner":
+            raise ApiError(422, "admin can only transfer to an owner identity")
+        if target["id"] == identity["id"]:
+            raise ApiError(422, "cannot transfer admin to yourself")
+        with store.lock:
+            conn = store.conn()
+            conn.execute("UPDATE identities SET is_admin = 0 WHERE is_admin = 1")
+            conn.execute(
+                "UPDATE identities SET is_admin = 1 WHERE id = ?", (target["id"],))
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+                " action, detail, created_at) VALUES (?, ?, 'admin_transfer', ?, ?)",
+                (identity["id"], target["id"],
+                 f"from {identity['id']} to {target['id']}", time.time()),
+            )
+            conn.commit()
+        return {
+            "admin_identity_id": target["id"],
+            "previous_admin_identity_id": identity["id"],
+        }
+
+    # ---- personas -------------------------------------------------------
+    @app.put("/admin/rooms/{room_id}/personas/{muse_identity_id}")
+    async def put_persona(request: Request, room_id: str, muse_identity_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)  # owners (incl. own Muse) may not edit; 403
+        get_room(room_id)
+        target = store.query_one(
+            "SELECT i.* FROM identities i JOIN members m ON m.id = i.member_id"
+            " WHERE i.id = ? AND i.active = 1 AND m.active = 1",
+            (muse_identity_id,),
+        )
+        if target is None:
+            raise ApiError(404, "identity not found")
+        if target["kind"] != "muse":
+            raise ApiError(422, "persona target must be a Muse identity")
+        body = parse_body(request, PersonaBody)
+        nickname = body.nickname.strip()
+        if not nickname:
+            raise ApiError(422, "nickname must not be blank")
+        # Nickname is unique across the whole group (all rooms/Muses).
+        clash = store.query_one(
+            "SELECT room_id, muse_identity_id FROM personas WHERE nickname = ?"
+            " AND NOT (room_id = ? AND muse_identity_id = ?)",
+            (nickname, room_id, muse_identity_id),
+        )
+        if clash is not None:
+            raise ApiError(409, "nickname already in use in this group")
+        now = time.time()
+        try:
+            store.execute(
+                "INSERT INTO personas (room_id, muse_identity_id, nickname,"
+                " persona_name, persona_text, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT (room_id, muse_identity_id) DO UPDATE SET"
+                " nickname = excluded.nickname,"
+                " persona_name = excluded.persona_name,"
+                " persona_text = excluded.persona_text,"
+                " updated_at = excluded.updated_at",
+                (room_id, muse_identity_id, nickname,
+                 body.persona_name.strip(), body.persona_text, now),
+            )
+        except Exception:
+            # UNIQUE(nickname) race backstop.
+            raise ApiError(409, "nickname already in use in this group")
+        row = store.query_one(
+            "SELECT * FROM personas WHERE room_id = ? AND muse_identity_id = ?",
+            (room_id, muse_identity_id),
+        )
+        return persona_dict(row)
+
+    @app.get("/rooms/{room_id}/personas")
+    async def list_personas(request: Request, room_id: str):
+        await authenticate(request)
+        get_room(room_id)
+        rows = store.query(
+            "SELECT p.*, i.display_name AS default_name FROM personas p"
+            " JOIN identities i ON i.id = p.muse_identity_id"
+            " WHERE p.room_id = ? ORDER BY p.nickname",
+            (room_id,),
+        )
+        personas = []
+        for r in rows:
+            d = persona_dict(r)
+            d["default_display_name"] = r["default_name"]
+            personas.append(d)
+        return {"room_id": room_id, "personas": personas}
+
+    # ---- rooms ----------------------------------------------------------
+    @app.get("/rooms")
+    async def list_rooms(request: Request):
+        identity = await authenticate(request)
+        rooms = []
+        for r in store.query("SELECT * FROM rooms ORDER BY created_at"):
+            last = store.query_one(
+                "SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE room_id = ?",
+                (r["id"],),
+            )["m"]
+            cursor = store.query_one(
+                "SELECT last_read_id FROM read_cursors"
+                " WHERE identity_id = ? AND room_id = ?",
+                (identity["id"], r["id"]),
+            )
+            last_read = cursor["last_read_id"] if cursor else 0
+            unread = store.query_one(
+                "SELECT COUNT(*) AS c FROM messages"
+                " WHERE room_id = ? AND id > ? AND sender_id != ?",
+                (r["id"], last_read, identity["id"]),
+            )["c"]
+            rooms.append({
+                "id": r["id"], "name": r["name"], "summary": r["summary"],
+                "last_message_id": last, "unread": unread,
+            })
+        return {"rooms": rooms}
+
+    @app.post("/rooms", status_code=201)
+    async def create_room(request: Request):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, CreateRoom)
+        room_id = new_id()
+        store.execute(
+            "INSERT INTO rooms (id, name, created_by, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (room_id, body.name.strip(), identity["id"], time.time()),
+        )
+        return {"id": room_id, "name": body.name.strip()}
+
+    @app.put("/admin/rooms/{room_id}/name")
+    async def rename_room(request: Request, room_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)  # only the admin owner identity; 403 otherwise
+        room = get_room(room_id)
+        body = parse_body(request, RenameRoom)
+        name = body.name.strip()
+        if not name:
+            raise ApiError(422, "room name must not be blank")
+        old_name = room["name"]
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                "UPDATE rooms SET name = ? WHERE id = ?", (name, room_id))
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+                " action, detail, created_at)"
+                " VALUES (?, NULL, 'room_rename', ?, ?)",
+                (identity["id"],
+                 f"room {room_id}: {old_name!r} -> {name!r}", time.time()),
+            )
+            conn.commit()
+        return {"id": room_id, "name": name, "previous_name": old_name}
+
+    @app.get("/rooms/{room_id}/summary")
+    async def get_summary(request: Request, room_id: str):
+        await authenticate(request)
+        room = get_room(room_id)
+        return {
+            "room_id": room_id, "summary": room["summary"],
+            "updated_by": room["summary_updated_by"],
+            "updated_at": iso(room["summary_updated_at"]),
+        }
+
+    @app.put("/rooms/{room_id}/summary")
+    async def put_summary(request: Request, room_id: str):
+        identity = await authenticate(request)
+        if not (identity["is_admin"] or identity["kind"] == "muse"):
+            raise ApiError(403, "only admin or a Muse identity may edit summary")
+        get_room(room_id)
+        body = parse_body(request, SummaryBody)
+        store.execute(
+            "UPDATE rooms SET summary = ?, summary_updated_by = ?,"
+            " summary_updated_at = ? WHERE id = ?",
+            (body.summary, identity["id"], time.time(), room_id),
+        )
+        return {"room_id": room_id, "summary": body.summary}
+
+    @app.put("/rooms/{room_id}/read")
+    async def put_read_cursor(request: Request, room_id: str):
+        identity = await authenticate(request)
+        get_room(room_id)
+        body = parse_body(request, ReadBody)
+        store.execute(
+            "INSERT INTO read_cursors (identity_id, room_id, last_read_id)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT (identity_id, room_id) DO UPDATE SET"
+            " last_read_id = MAX(last_read_id, excluded.last_read_id)",
+            (identity["id"], room_id, body.last_read_id),
+        )
+        return {"room_id": room_id, "last_read_id": body.last_read_id}
+
+    # ---- messages -------------------------------------------------------
+    @app.post("/rooms/{room_id}/messages", status_code=201)
+    async def send_message(request: Request, room_id: str):
+        identity = await authenticate(request)
+        get_room(room_id)
+        body = parse_body(request, SendMessage)
+        if not body.text.strip() and not body.file_id:
+            raise ApiError(422, "message needs text or a file")
+        if body.file_id:
+            f = store.query_one(
+                "SELECT status FROM files WHERE id = ?", (body.file_id,)
+            )
+            if f is None or f["status"] != "complete":
+                raise ApiError(422, "file not found or upload incomplete")
+        if body.reply_to is not None:
+            parent = store.query_one(
+                "SELECT id FROM messages WHERE id = ? AND room_id = ?",
+                (body.reply_to, room_id),
+            )
+            if parent is None:
+                raise ApiError(422, "reply_to not in this room")
+        mention_ids = list(dict.fromkeys(body.mentions))
+        for mid in mention_ids:
+            target = store.query_one(
+                "SELECT id FROM identities WHERE id = ? AND active = 1", (mid,)
+            )
+            if target is None:
+                raise ApiError(422, f"unknown mention identity: {mid}")
+        existing = store.query_one(
+            "SELECT * FROM messages WHERE sender_id = ? AND client_msg_id = ?",
+            (identity["id"], body.client_msg_id),
+        )
+        if existing is not None:  # retry of an already-stored message
+            return JSONResponse(message_dict(existing), status_code=200)
+        with store.lock:
+            conn = store.conn()
+            cur = conn.execute(
+                "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
+                " reply_to, file_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (room_id, identity["id"], body.client_msg_id, body.text,
+                 body.reply_to, body.file_id, time.time()),
+            )
+            message_id = cur.lastrowid
+            conn.executemany(
+                "INSERT INTO mentions (message_id, identity_id) VALUES (?, ?)",
+                [(message_id, mid) for mid in mention_ids],
+            )
+            conn.commit()
+        notify_new_message()
+        row = store.query_one("SELECT * FROM messages WHERE id = ?", (message_id,))
+        return message_dict(row)
+
+    @app.get("/rooms/{room_id}/messages")
+    async def list_messages(request: Request, room_id: str,
+                            after_id: int = 0, limit: int = 50):
+        await authenticate(request)
+        get_room(room_id)
+        limit = max(1, min(limit, 200))
+        rows = store.query(
+            "SELECT * FROM messages WHERE room_id = ? AND id > ?"
+            " ORDER BY id ASC LIMIT ?",
+            (room_id, after_id, limit),
+        )
+        return {"messages": [message_dict(r) for r in rows]}
+
+    # ---- long polling ---------------------------------------------------
+    @app.get("/events")
+    async def events(request: Request, after_id: int = 0,
+                     timeout: float = 20.0, scope: str = "mentions"):
+        identity = await authenticate(request)
+        if scope not in ("mentions", "all"):
+            raise ApiError(422, "scope must be mentions or all")
+        timeout = max(0.0, min(timeout, 25.0))
+        deadline = time.monotonic() + timeout
+
+        def fetch() -> tuple[list, int]:
+            max_id = store.query_one(
+                "SELECT COALESCE(MAX(id), 0) AS m FROM messages"
+            )["m"]
+            if scope == "mentions":
+                rows = store.query(
+                    "SELECT msg.* FROM messages msg"
+                    " JOIN mentions men ON men.message_id = msg.id"
+                    " WHERE men.identity_id = ? AND msg.id > ? AND msg.id <= ?"
+                    " AND msg.sender_id != ? ORDER BY msg.id ASC LIMIT 100",
+                    (identity["id"], after_id, max_id, identity["id"]),
+                )
+            else:
+                rows = store.query(
+                    "SELECT * FROM messages WHERE id > ? AND id <= ?"
+                    " ORDER BY id ASC LIMIT 100",
+                    (after_id, max_id),
+                )
+            # Safe to advance past everything we just checked.
+            next_after = rows[-1]["id"] if len(rows) == 100 else max(after_id, max_id)
+            return rows, next_after
+
+        while True:
+            # Register before fetching so a message landing mid-fetch
+            # still wakes us instead of being missed until timeout.
+            fut = asyncio.get_running_loop().create_future()
+            waiters.add(fut)
+            try:
+                rows, next_after = fetch()
+                if rows:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(fut, timeout=remaining)
+                except asyncio.TimeoutError:
+                    rows, next_after = fetch()
+                    break
+            finally:
+                waiters.discard(fut)
+        store.execute(
+            "UPDATE identities SET last_seen = ? WHERE id = ?",
+            (time.time(), identity["id"]),
+        )
+        return {
+            "messages": [message_dict(r) for r in rows],
+            "next_after_id": next_after,
+        }
+
+    # ---- files ----------------------------------------------------------
+    def file_dir(file_id: str) -> str:
+        return os.path.join(store.files_dir, file_id)
+
+    @app.post("/files/init", status_code=201)
+    async def file_init(request: Request):
+        identity = await authenticate(request)
+        body = parse_body(request, FileInit)
+        if body.size > MAX_FILE_BYTES:
+            raise ApiError(413, f"file exceeds {MAX_FILE_BYTES} bytes limit")
+        if body.mime not in ALLOWED_MIME:
+            raise ApiError(422, f"mime type not allowed: {body.mime}")
+        name = os.path.basename(body.name.strip())
+        if not name or name in (".", "..") or "\x00" in name:
+            raise ApiError(422, "bad file name")
+        if os.path.splitext(name)[1].lower() in BLOCKED_EXT:
+            raise ApiError(422, "executable file types are not allowed")
+        file_id = new_id()
+        store.execute(
+            "INSERT INTO files (id, uploader_id, name, size, sha256, mime,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (file_id, identity["id"], name, body.size,
+             body.sha256.lower(), body.mime, time.time()),
+        )
+        os.makedirs(file_dir(file_id), exist_ok=True)
+        chunk_count = (body.size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        return {"file_id": file_id, "chunk_size": CHUNK_BYTES,
+                "chunk_count": chunk_count}
+
+    def get_upload(file_id: str, identity: dict):
+        row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
+        if row is None:
+            raise ApiError(404, "file not found")
+        if row["uploader_id"] != identity["id"]:
+            raise ApiError(403, "only the uploader may modify this upload")
+        return row
+
+    @app.put("/files/{file_id}/chunks/{idx}")
+    async def file_chunk(request: Request, file_id: str, idx: int):
+        identity = await authenticate(request)
+        row = get_upload(file_id, identity)
+        if row["status"] == "complete":
+            raise ApiError(409, "upload already complete")
+        chunk_count = (row["size"] + CHUNK_BYTES - 1) // CHUNK_BYTES
+        if idx < 0 or idx >= chunk_count:
+            raise ApiError(422, "chunk index out of range")
+        expected = min(CHUNK_BYTES, row["size"] - idx * CHUNK_BYTES)
+        data = request.state.body
+        if len(data) != expected:
+            raise ApiError(422, f"chunk must be exactly {expected} bytes")
+        os.makedirs(file_dir(file_id), exist_ok=True)
+        tmp = os.path.join(file_dir(file_id), f"{idx}.part.tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, os.path.join(file_dir(file_id), f"{idx}.part"))
+        store.execute(
+            "INSERT INTO file_chunks (file_id, idx, size) VALUES (?, ?, ?)"
+            " ON CONFLICT (file_id, idx) DO UPDATE SET size = excluded.size",
+            (file_id, idx, len(data)),
+        )
+        return {"file_id": file_id, "idx": idx, "received": len(data)}
+
+    @app.post("/files/{file_id}/complete")
+    async def file_complete(request: Request, file_id: str):
+        identity = await authenticate(request)
+        row = get_upload(file_id, identity)
+        if row["status"] == "complete":
+            return {"file_id": file_id, "status": "complete"}
+        chunk_count = (row["size"] + CHUNK_BYTES - 1) // CHUNK_BYTES
+        have = {c["idx"] for c in store.query(
+            "SELECT idx FROM file_chunks WHERE file_id = ?", (file_id,)
+        )}
+        missing = [i for i in range(chunk_count) if i not in have]
+        if missing:
+            raise ApiError(409, f"missing chunks: {missing[:20]}")
+        digest = hashlib.sha256()
+        total = 0
+        blob_tmp = os.path.join(file_dir(file_id), "blob.tmp")
+        with open(blob_tmp, "wb") as out:
+            for i in range(chunk_count):
+                with open(os.path.join(file_dir(file_id), f"{i}.part"), "rb") as fh:
+                    while True:
+                        block = fh.read(64 * 1024)
+                        if not block:
+                            break
+                        digest.update(block)
+                        total += len(block)
+                        out.write(block)
+        if total != row["size"] or digest.hexdigest() != row["sha256"]:
+            os.unlink(blob_tmp)
+            raise ApiError(422, "size or sha256 mismatch")
+        os.replace(blob_tmp, os.path.join(file_dir(file_id), "blob"))
+        for i in range(chunk_count):
+            os.unlink(os.path.join(file_dir(file_id), f"{i}.part"))
+        store.execute(
+            "UPDATE files SET status = 'complete', completed_at = ? WHERE id = ?",
+            (time.time(), file_id),
+        )
+        store.execute("DELETE FROM file_chunks WHERE file_id = ?", (file_id,))
+        return {"file_id": file_id, "status": "complete",
+                "size": row["size"], "sha256": row["sha256"]}
+
+    @app.get("/files/{file_id}")
+    async def file_download(request: Request, file_id: str):
+        await authenticate(request)
+        row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
+        if row is None or row["status"] != "complete":
+            raise ApiError(404, "file not found")
+        safe_name = re.sub(r'[^A-Za-z0-9._\- ]', "_", row["name"])
+        return FileResponse(
+            os.path.join(file_dir(file_id), "blob"),
+            media_type=row["mime"],
+            filename=safe_name,
+            headers={"X-Content-Sha256": row["sha256"]},
+        )
+
+    @app.get("/files/{file_id}/meta")
+    async def file_meta(request: Request, file_id: str):
+        await authenticate(request)
+        row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
+        if row is None:
+            raise ApiError(404, "file not found")
+        return {
+            "file_id": row["id"], "name": row["name"], "size": row["size"],
+            "sha256": row["sha256"], "mime": row["mime"],
+            "status": row["status"], "uploader_id": row["uploader_id"],
+        }
+
+    return app
+
+
+app = create_app(os.environ.get("DATA_DIR", "./data"))

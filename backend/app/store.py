@@ -1,0 +1,187 @@
+"""SQLite storage layer for the multi-Muse group chat backend.
+
+Single-file database in WAL mode under the data directory, plus uploaded
+files on disk. All access is serialized through one lock: this serves a
+small private group, so simplicity beats concurrency here.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+import uuid
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS identities (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES members(id),
+    kind TEXT NOT NULL CHECK (kind IN ('owner', 'muse')),
+    display_name TEXT NOT NULL,
+    public_key BLOB NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    last_seen REAL,
+    created_at REAL NOT NULL,
+    UNIQUE (member_id, kind)
+);
+CREATE TABLE IF NOT EXISTS rooms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    summary_updated_by TEXT,
+    summary_updated_at REAL,
+    created_by TEXT,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    uploader_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'uploading'
+        CHECK (status IN ('uploading', 'complete')),
+    created_at REAL NOT NULL,
+    completed_at REAL
+);
+CREATE TABLE IF NOT EXISTS file_chunks (
+    file_id TEXT NOT NULL REFERENCES files(id),
+    idx INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (file_id, idx)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    sender_id TEXT NOT NULL,
+    client_msg_id TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    reply_to INTEGER,
+    file_id TEXT REFERENCES files(id),
+    created_at REAL NOT NULL,
+    UNIQUE (sender_id, client_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
+CREATE TABLE IF NOT EXISTS mentions (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    identity_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, identity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mentions_identity ON mentions(identity_id, message_id);
+CREATE TABLE IF NOT EXISTS read_cursors (
+    identity_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (identity_id, room_id)
+);
+CREATE TABLE IF NOT EXISTS nonces (
+    identity_id TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (identity_id, nonce)
+);
+CREATE TABLE IF NOT EXISTS personas (
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    muse_identity_id TEXT NOT NULL REFERENCES identities(id),
+    nickname TEXT NOT NULL UNIQUE,
+    persona_name TEXT NOT NULL DEFAULT '',
+    persona_text TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (room_id, muse_identity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_personas_muse ON personas(muse_identity_id);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_identity_id TEXT,
+    target_identity_id TEXT,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+"""
+
+LOBBY_ID = "lobby"
+
+
+class Store:
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+        self.db_path = os.path.join(data_dir, "chat.db")
+        self.files_dir = os.path.join(data_dir, "files")
+        self.lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            os.makedirs(self.files_dir, exist_ok=True)
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.executescript(SCHEMA)
+            conn.execute(
+                "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?, ?, ?)",
+                (LOBBY_ID, "大厅", time.time()),
+            )
+            conn.commit()
+            self._conn = conn
+        return self._conn
+
+    def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        with self.lock:
+            cur = self.conn().execute(sql, params)
+            self.conn().commit()
+            return cur
+
+    def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self.lock:
+            return self.conn().execute(sql, params).fetchall()
+
+    def query_one(self, sql: str, params: tuple = ()) -> sqlite3.Row | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def create_member(
+    store: Store,
+    owner_name: str,
+    owner_public_key: bytes,
+    muse_name: str,
+    muse_public_key: bytes,
+    is_admin: bool = False,
+) -> dict:
+    """Create a member with paired owner + Muse identities."""
+    now = time.time()
+    member_id, owner_id, muse_id = new_id(), new_id(), new_id()
+    with store.lock:
+        conn = store.conn()
+        conn.execute(
+            "INSERT INTO members (id, display_name, created_at) VALUES (?, ?, ?)",
+            (member_id, owner_name, now),
+        )
+        conn.execute(
+            "INSERT INTO identities (id, member_id, kind, display_name,"
+            " public_key, is_admin, created_at) VALUES (?, ?, 'owner', ?, ?, ?, ?)",
+            (owner_id, member_id, owner_name, owner_public_key,
+             1 if is_admin else 0, now),
+        )
+        conn.execute(
+            "INSERT INTO identities (id, member_id, kind, display_name,"
+            " public_key, is_admin, created_at) VALUES (?, ?, 'muse', ?, ?, 0, ?)",
+            (muse_id, member_id, muse_name, muse_public_key, now),
+        )
+        conn.commit()
+    return {"member_id": member_id, "owner_id": owner_id, "muse_id": muse_id}
