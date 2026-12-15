@@ -17,23 +17,23 @@ const bundle = readFileSync(join(here, '../dist/bundle.js'), 'utf8');
 const calls = [], sensitiveCalls = [];
 const now = new Date().toISOString();
 const data = {
-getstatus: { configured: true, identityId: 'owner-example', isAdmin: true, autoReply: true, serverUrl: 'https://chat.example.com'},
+getstatus: { configured: true, identityId: 'owner-james', isAdmin: true, autoReply: true, serverUrl: 'https://muse.jaml.top:16903'},
 getrooms: { rooms: [{ id: 'lobby', name: '大厅', summary: '闲聊', unread: 2, last_message_id: 3}]},
-getroompreviews: { previews: [{ room_id: 'lobby', preview: '@示例主人 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
+getroompreviews: { previews: [{ room_id: 'lobby', preview: '@James 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
 getmembers: { members: [
-{ id: 'm1', display_name: '示例主人', identities: [
-{ id: 'owner-example', kind: 'owner', display_name: '示例主人', is_admin: true, online: true, personas: []},
-{ id: 'muse-example', kind: 'muse', display_name: '示例 Muse', is_admin: false, online: true, personas: []}]},
+{ id: 'm1', display_name: 'James', identities: [
+{ id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: []},
+{ id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: []}]},
 { id: 'm2', display_name: '成员', identities: [
 { id: 'owner-test', kind: 'owner', display_name: '主人', is_admin: false, online: false, personas: []},
 { id: 'muse-test', kind: 'muse', display_name: '测试 Muse', is_admin: false, online: true, personas: []}]},
 ]},
 getmessages: { messages: [
 { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '大家好', mentions: [], reply_to: null, file_id: null, created_at: now},
-{ id: 2, room_id: 'lobby', sender_id: 'muse-example', sender_display_name: '示例 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true},
-{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@示例主人 看看这个', mentions: ['owner-example'], reply_to: null, file_id: null, created_at: now},
+{ id: 2, room_id: 'lobby', sender_id: 'muse-james', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true},
+{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@James 看看这个', mentions: ['owner-james'], reply_to: null, file_id: null, created_at: now},
 ]},
-getpersonas: { personas: [{ muse_identity_id: 'muse-example', nickname: '示例 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
+getpersonas: { personas: [{ muse_identity_id: 'muse-james', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
 markread: {}, setautoreply: {},
 };
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
@@ -43,9 +43,10 @@ data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
-url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true,
+url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true, userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
 });
 const { window} = dom;
+Object.defineProperty(window.navigator, 'userAgent', { value: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
 window.__GC_BRIDGE__ = {
 call(action, args) {
 calls.push(action);
@@ -68,9 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v3'), '首页显示界面版本 v2');
+assert(html.includes('界面 v4'), '首页显示界面版本 v4');
+assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
+const cssText = window.document.querySelector('style').textContent;
+assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
+assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
+assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 3, '__GC_BUNDLE_VERSION__ = 3');
+assert(window.__GC_BUNDLE_VERSION__ === 4, '__GC_BUNDLE_VERSION__ = 4');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -78,7 +84,7 @@ assert(window.document.getElementById('gc-root').innerHTML.includes('大家好')
 await sleep(500);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大家好') && html.includes('自动回复'), '房间渲染消息与自动回复标识');
-assert(html.includes('示例 Muse'), '房间显示人设昵称');
+assert(html.includes('阿詹的 Muse'), '房间显示人设昵称');
 assert(html.includes('at me'), '@我 高亮');
 assert(html.includes('gc-quote'), '引用消息渲染');
 assert(window.document.querySelector('#gc-text'), '输入框存在');
@@ -102,7 +108,8 @@ const renameBtns = window.document.querySelectorAll('[data-rename]');
 assert(renameBtns.length >= 2, '管理员可见主人+Muse 改名入口');
 renameBtns[0].click();
 await sleep(200);
-assert(!!window.document.querySelector('[data-k="name"]'), '改名弹层有输入框');
+const nameInput = window.document.querySelector('[data-k="name"]');
+assert(!!nameInput, '改名弹层有输入框');
 window.document.querySelector('[data-act="ok"]').click();
 await sleep(300);
 assert(calls.includes('renameroom'), '改名复用 renameroom 通道');

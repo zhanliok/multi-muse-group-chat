@@ -1,12 +1,13 @@
-/* 多 Muse 群聊界面 bundle v2 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v4 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 3;
+  var BUNDLE_VERSION = 4;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
+  if (/Android/i.test(navigator.userAgent || '')) root.classList.add('gc-android');
 
   function call(action, args) {
     if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
@@ -80,9 +81,10 @@
 
   /* ---------- 样式 ---------- */
   var css = [
-    '#gc-root{position:fixed;inset:0;height:100dvh;display:flex;flex-direction:column;background:#ededed;color:#111;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;overscroll-behavior:none}',
+    '#gc-root{--gc-bottom-inset:env(safe-area-inset-bottom,0px);position:fixed;inset:0;height:100dvh;display:flex;flex-direction:column;background:#ededed;color:#111;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;overscroll-behavior:none}',
+    '#gc-root.gc-android{--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)}',
     '#gc-root *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
-    '.gc-bar{flex:none;display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 12px 10px;background:#f7f7f7;border-bottom:1px solid #ddd}',
+    '.gc-bar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#f7f7f7;border-bottom:1px solid #ddd}',
     '.gc-bar h1{flex:1;margin:0;font-size:17px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.gc-iconbtn{flex:none;width:36px;height:36px;border:0;background:none;font-size:20px;cursor:pointer;color:#111;border-radius:8px}',
     '.gc-scroll{flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}',
@@ -94,7 +96,7 @@
     '.gc-room-prev{color:#888;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}',
     '.gc-room-prev .at{color:#fa5151}.gc-room-prev .draft{color:#fa9d3b}',
     '.gc-room-time{flex:none;color:#aaa;font-size:12px;align-self:flex-start;padding-top:3px}',
-    '.gc-ver{flex:none;text-align:center;color:#bbb;font-size:11px;padding:8px 0 calc(8px + env(safe-area-inset-bottom))}',
+    '.gc-ver{flex:none;text-align:center;color:#bbb;font-size:11px;padding:8px 0 calc(8px + var(--gc-bottom-inset))}',
     '.gc-sec{margin:14px 0;background:#fff}.gc-sec-t{padding:10px 14px 4px;color:#888;font-size:13px}',
     '.gc-row{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid #f0f0f0}',
     '.gc-row:last-child{border-bottom:0}.gc-row-main{flex:1;min-width:0}',
@@ -125,8 +127,9 @@
     '.gc-quote{border-left:3px solid #ccc;background:rgba(0,0,0,.04);border-radius:4px;padding:5px 8px;margin-bottom:6px;font-size:13px;color:#666;white-space:pre-wrap;word-break:break-word}',
     '.gc-bubble img{max-width:100%;border-radius:6px;display:block;cursor:pointer}',
     '.gc-file{display:flex;gap:10px;align-items:center;cursor:pointer}.gc-file .ic{font-size:26px}',
-    '.gc-inputbar{flex:none;background:#f7f7f7;border-top:1px solid #ddd;padding:8px 10px calc(8px + env(safe-area-inset-bottom))}',
+    '.gc-inputbar{flex:none;background:#f7f7f7;border-top:1px solid #ddd;padding:8px 10px calc(8px + var(--gc-bottom-inset))}',
     '#gc-root:focus-within .gc-inputbar{padding-bottom:8px}',
+    '#gc-root:focus-within .gc-sheet{padding-bottom:16px}',
     '.gc-inputrow{display:flex;gap:8px;align-items:flex-end}',
     '.gc-inputrow textarea{flex:1;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
     '.gc-replybar,.gc-attachbar{display:flex;align-items:center;gap:8px;background:#fff;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px;color:#666}',
@@ -137,7 +140,7 @@
     '.gc-chatwrap{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}',
     /* 弹层 */
     '.gc-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:50;display:flex;align-items:flex-end;justify-content:center;overscroll-behavior:contain}',
-    '.gc-sheet{background:#fff;width:100%;max-height:82dvh;overflow-y:auto;overscroll-behavior:contain;border-radius:14px 14px 0 0;padding:16px 0 calc(16px + env(safe-area-inset-bottom))}',
+    '.gc-sheet{background:#fff;width:100%;max-height:82dvh;overflow-y:auto;overscroll-behavior:contain;border-radius:14px 14px 0 0;padding:16px 0 calc(16px + var(--gc-bottom-inset))}',
     '.gc-sheet h2{margin:0 16px 6px;font-size:16px}.gc-sheet .hint{margin:0 16px 10px;color:#888;font-size:13px;line-height:1.5}',
     '.gc-menuitem{display:block;width:100%;text-align:left;border:0;background:none;padding:14px 18px;font-size:16px;cursor:pointer;color:#111}',
     '.gc-menuitem.danger{color:#fa5151}.gc-menuitem:active{background:#f5f5f5}',
