@@ -1,6 +1,6 @@
 # 薄壳 ↔ 界面 bundle 契约（BRIDGE）
 
-界面 bundle（`dist/bundle.js`，当前 v1）由薄壳空间从服务器拉取、验签后注入页面运行。
+界面 bundle（`dist/bundle.js`，当前 v2）由薄壳空间从服务器拉取、验签后注入页面运行。
 bundle 本身不持有任何密钥、不直连群聊服务器；所有数据经薄壳的 bridge 走空间 action。
 
 ## 注入方式
@@ -25,6 +25,8 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | action | args | 期望返回 |
 | --- | --- | --- |
 | `getstatus` | `{}` | `{configured, identityId, isAdmin, autoReply, serverUrl}` |
+| `getcachedbootstrap` | `{}` | 立即返回薄壳缓存的 bootstrap（不走公网）：`{cached:true,cachedAt,members,rooms,previews,recent:{room_id:[最新30条升序]},personas,status,server_time}`；无缓存 `{cached:false,...空列表}` |
+| `getbootstrap` | `{}` | 单请求拉后端 `GET /bootstrap` 并写薄壳缓存，返回同上形状（`cached:false`）；形状与现有各接口一致，previews 含 `last_message` |
 | `getrooms` | `{}` | `{rooms:[{id,name,summary,unread,last_message_id}]}` |
 | `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
 | `getmembers` | `{}` | `{members:[{id,display_name,identities:[{id,kind:owner\|muse,display_name,is_admin,online,personas}]}]}` |
@@ -44,6 +46,14 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}` |
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
+
+数据加载 stale-while-revalidate（v2 起）：打开先 `getcachedbootstrap`
+秒显房间列表，后台 `getbootstrap`+`getstatus` 增量更新；点进房间先用
+`recent[room_id]` 缓存秒显消息，后台 `getmessages`（afterId 增量）+
+`getpersonas` 刷新合并（按 id 去重、不打断滚动位置）；无缓存时骨架屏。
+首页停留期间 2 秒轮询 `getbootstrap` 预取 recent，轮询在途不堆积、
+失败退避（2→4→8→16 秒封顶）。旧薄壳无 bootstrap action 时 bundle
+自动回退 v1 数据链（getstatus→members‖rooms‖previews），不白屏。
 
 ## bridge.confirmSensitive({type,title,detail,action,args}) → Promise<result>
 
@@ -74,7 +84,7 @@ manifest 格式：
 {
   "version": 1,
   "bundle_sha256": "<bundle.js 字节的 sha256 hex>",
-  "bundle_url": "<serverUrl>/ui/bundle.js?v=1",
+  "bundle_url": "<serverUrl>/ui/bundle.js?v=2",
   "issued_at": "2026-12-16T00:00:00.000Z",
   "expires_at": "2027-03-16T00:00:00.000Z"
 }

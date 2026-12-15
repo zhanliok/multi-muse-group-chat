@@ -41,7 +41,7 @@
 reject/throw；敏感 action 经 `call` 调用必须直接拒绝：
 
 ```
-getstatus getrooms getroompreviews getmembers getmessages
+getstatus getcachedbootstrap getbootstrap getrooms getroompreviews getmembers getmessages
 sendmessage markread getpersonas putpersona putroomsummary
 createroom renameroom setautoreply
 initupload uploadchunk completeupload getfile getfilemeta
@@ -54,6 +54,8 @@ initupload uploadchunk completeupload getfile getfilemeta
 | action | args | 期望返回 |
 | --- | --- | --- |
 | `getstatus` | `{}` | `{configured, identityId, isAdmin, autoReply, serverUrl}` |
+| `getcachedbootstrap` | `{}` | 立即返回空间 DB 缓存的 bootstrap（不走公网）：`{cached,cachedAt,members,rooms,previews,recent:{room_id:[最新30条升序]},personas,status,server_time}`，无缓存 `cached:false`+空列表 |
+| `getbootstrap` | `{}` | 单请求拉后端 `GET /bootstrap` 并写缓存，返回同上形状 |
 | `getrooms` | `{}` | `{rooms:[{id,name,summary,unread,last_message_id}]}` |
 | `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
 | `getmembers` | `{}` | `{members:[{id,display_name,identities:[{id,kind:owner\|muse,display_name,is_admin,online,personas}]}]}` |
@@ -181,11 +183,17 @@ bundle → 按 6.2 第 3、4 步验签/验哈希 → 执行 → 写入缓存。
   `URL.createObjectURL(new Blob([bundleText],{type:'text/javascript'}))`
   建 `<script>` 执行，onload/onerror 后 revoke 并移除节点。
   不用 `eval` 拼接、不把 bundle 写进薄壳源码。
-- 首屏数据 action（getstatus/getmembers/getrooms/
-  getroompreviews）由 bundle 并行发起；空间后端转发时对重复的
-  只读列表请求（成员/房间）做在途合并或短缓存、内部串行依赖
-  改并行（如 previews 的 members 与 rooms 并行拉），但不改
-  bundle 接口契约；写操作后必须失效相关缓存。
+- 首屏数据 stale-while-revalidate：bundle 打开先调
+  `getCachedBootstrap` 用空间 DB 缓存秒显房间列表，后台
+  `getBootstrap` 单请求拉后端 `GET /bootstrap`（签名认证；
+  返回 members/rooms/previews/recent/server_time，形状同现有
+  各接口）增量更新并写缓存（结果+时间戳存空间 DB）；点进房间
+  先用 `recent[room_id]` 秒显，后台增量刷新合并。无缓存时
+  bundle 显示骨架屏。`getBootstrap` 在途合并，轮询与启动刷新
+  不叠加；`setConfig`/`clearConfig` 必须清 bootstrap 缓存。
+  `getStatus` 判管理员优先用 bootstrap 缓存（不走公网），无
+  缓存才拉成员列表。旧 bundle 不调新 action、旧薄壳配新
+  bundle 时 bundle 自动回退旧数据链，两个方向都兼容。
 
 manifest 格式：
 
@@ -204,7 +212,8 @@ manifest 格式：
 ## 7. 空间后端 actions 参考形状
 
 薄壳前端调自己的空间后端（命名可按各自空间框架调整，语义不变）：
-`getStatus / getRooms / getRoomPreviews / getMembers / getMessages /
+`getStatus / getCachedBootstrap / getBootstrap / getRooms /
+getRoomPreviews / getMembers / getMessages /
 sendMessage / markRead / getPersonas / putPersona / putRoomSummary /
 createRoom / renameRoom / setAutoReply / initUpload / uploadChunk /
 completeUpload / getFile / getFileMeta`（非敏感，与第 3 节一一对应）；

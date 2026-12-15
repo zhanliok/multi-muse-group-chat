@@ -36,6 +36,11 @@ getmessages: { messages: [
 getpersonas: { personas: [{ muse_identity_id: 'muse-example', nickname: '示例 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
 markread: {}, setautoreply: {},
 };
+data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
+  members: data.getmembers.members, rooms: data.getrooms.rooms,
+  previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages },
+  personas: { lobby: data.getpersonas.personas }, server_time: now };
+data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
 url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true,
@@ -47,7 +52,8 @@ calls.push(action);
 if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig'].includes(action)) {
 return Promise.reject(new Error('敏感 action 被直接调用: ' + action));
 }
-if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: []});
+if (action === 'getmessages' && args.afterId) return new Promise((r)=>setTimeout(()=>r({ messages: []}),400));
+if (action === 'getbootstrap') return new Promise((r)=>setTimeout(()=>r(structuredClone(data[action])),400));
 return Promise.resolve(structuredClone(data[action]?? {}));
 },
 confirmSensitive(req) { sensitiveCalls.push(req); return Promise.resolve({ cancelled: true});},
@@ -57,16 +63,19 @@ window.eval(bundle);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const assert = (cond, msg) => { if (!cond) { console.error('❌ ' + msg); process.exit(1);} console.log('✅ ' + msg);};
 
-await sleep(300);
+await sleep(120); // getbootstrap 尚在途（400ms），缓存应已秒显
 let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v1'), '首页显示界面版本 v1');
-assert(window.__GC_BUNDLE_VERSION__ === 1, '__GC_BUNDLE_VERSION__ = 1');
+assert(html.includes('界面 v2'), '首页显示界面版本 v2');
+assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
+assert(window.__GC_BUNDLE_VERSION__ === 2, '__GC_BUNDLE_VERSION__ = 2');
 
 window.document.querySelector('[data-room="lobby"]').click();
-await sleep(300);
+await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
+assert(window.document.getElementById('gc-root').innerHTML.includes('大家好'), '进房间 recent 缓存秒显（不等公网）');
+await sleep(500);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大家好') && html.includes('自动回复'), '房间渲染消息与自动回复标识');
 assert(html.includes('示例 Muse'), '房间显示人设昵称');

@@ -1,8 +1,9 @@
-/* 多 Muse 群聊界面 bundle v1 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v2 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+   数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 1;
+  var BUNDLE_VERSION = 2;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -46,6 +47,9 @@
     mentions: {}, /* identityId -> displayName */
     pendingFile: null, /* {fileId,name,mime,size} 已上传待发送 */
     upload: null, /* {name,percent,failed,file} */
+    recent: {}, /* roomId -> 最新约30条消息（bootstrap 预取，进房间秒显） */
+    personasByRoom: {}, /* roomId -> personas（bootstrap 附带时） */
+    bootstrapAt: null, noBootstrap: false, /* 旧薄壳无 bootstrap action 时回退旧链 */
     newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false
   };
   var drafts = {};
@@ -141,6 +145,9 @@
     '.gc-toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%) translateY(10px);background:rgba(0,0,0,.78);color:#fff;padding:9px 16px;border-radius:8px;font-size:14px;opacity:0;transition:all .2s;z-index:99;max-width:86vw;text-align:center;pointer-events:none}',
     '.gc-toast.show{opacity:1;transform:translateX(-50%)}',
     '.gc-empty{text-align:center;color:#aaa;padding:56px 24px;line-height:1.7}',
+    '.gc-skelrow{display:flex;gap:12px;align-items:center;padding:12px 14px;background:#fff;border-bottom:1px solid #eee}',
+    '.gc-skel{border-radius:6px;background:#e8e8e8;animation:gcpulse 1.2s ease-in-out infinite}',
+    '@keyframes gcpulse{0%,100%{opacity:1}50%{opacity:.45}}',
     '@media (prefers-color-scheme:dark){#gc-root{background:#111;color:#eee}.gc-bar,.gc-inputbar{background:#1c1c1c;border-color:#333}.gc-room,.gc-sec,.gc-bubble,.gc-sheet,.gc-input,.gc-textarea,.gc-inputrow textarea,.gc-replybar,.gc-attachbar,.gc-newbtn{background:#232323;color:#eee}.gc-room,.gc-row{border-color:#2c2c2c}.gc-input,.gc-textarea{border-color:#3a3a3a}.gc-msg.me .gc-bubble{background:#2f6b3a}.gc-menuitem{color:#eee}.gc-btn.ghost{background:#333;color:#eee}}'
   ].join('\n');
   var styleEl = document.createElement('style'); styleEl.textContent = css; document.head.appendChild(styleEl);
@@ -191,9 +198,66 @@
   }
   function roomById(id) { return S.rooms.filter(function (r) { return r.id === id; })[0]; }
 
+  /* bootstrap 聚合数据 {members,rooms,previews,recent,personas?,status?,server_time}：
+     薄壳 getcachedbootstrap 立即返回上次缓存（不走公网），getbootstrap 走公网
+     拉聚合（后端 /bootstrap 或薄壳并行聚合）并写缓存。旧薄壳无此 action 时
+     标记 noBootstrap 并回退 v1 的串行/并行旧链，保证新 bundle 配旧薄壳不白屏。 */
+  function isUnknownAction(e) { return /白名单|未知|unknown|not.*allowed/i.test(errText(e)); }
+  function applyBootstrap(d) {
+    if (!d) return false;
+    if (d.status) S.status = Object.assign({}, S.status || {}, d.status);
+    S.members = arr(d, ['members']);
+    S.rooms = arr(d, ['rooms']);
+    S.previews = {};
+    arr(d, ['previews']).forEach(function (pv) { S.previews[pv.room_id || pv.roomId || pv.id] = pv; });
+    if (d.recent && typeof d.recent === 'object') {
+      Object.keys(d.recent).forEach(function (rid) {
+        if (Array.isArray(d.recent[rid])) S.recent[rid] = sortMsgs(d.recent[rid].slice());
+      });
+    }
+    if (d.personas && typeof d.personas === 'object') {
+      Object.keys(d.personas).forEach(function (rid) {
+        if (Array.isArray(d.personas[rid])) S.personasByRoom[rid] = d.personas[rid];
+      });
+    }
+    S.bootstrapAt = d.cachedAt || d.cached_at || d.server_time || d.serverTime || null;
+    return true;
+  }
+  function loadCachedBootstrap() {
+    if (S.noBootstrap) return Promise.resolve(false);
+    return call('getcachedbootstrap').then(function (d) {
+      if (!d || !(d.cached || d.members || d.rooms)) return false;
+      return applyBootstrap(d);
+    }).catch(function (e) { if (isUnknownAction(e)) S.noBootstrap = true; return false; });
+  }
+  var bootstrapInflight = null;
+  function loadBootstrap() {
+    if (S.noBootstrap) return Promise.reject(new Error('旧薄壳无 bootstrap'));
+    if (bootstrapInflight) return bootstrapInflight; /* 在途合并：启动刷新与轮询不叠加 */
+    bootstrapInflight = call('getbootstrap').then(function (d) { applyBootstrap(d); return d; })
+      .catch(function (e) { if (isUnknownAction(e)) S.noBootstrap = true; throw e; })
+      .then(function (d) { bootstrapInflight = null; return d; },
+            function (e) { bootstrapInflight = null; throw e; });
+    return bootstrapInflight;
+  }
+  function syncRecent(roomId) {
+    if (roomId && S.messages.length) S.recent[roomId] = S.messages.slice(-30);
+  }
+  /* 后台刷新全量数据并在首页增量重渲染（保留滚动位置）；失败静默（轮询退避处理）。 */
+  function backgroundRefresh() {
+    var jobs = [loadStatus().catch(function () {})];
+    if (!S.noBootstrap) jobs.push(loadBootstrap().catch(function () { return null; }));
+    else jobs.push(Promise.all([loadMembers().catch(function () {}), loadRooms().catch(function () {})]));
+    return Promise.all(jobs).then(function () {
+      if (S.view === 'home') renderHome(true);
+    });
+  }
+
   /* ---------- 首页 ---------- */
-  function renderHome() {
-    S.view = 'home'; stopPoll();
+  function renderHome(keepScroll) {
+    var prevScroll = 0;
+    if (keepScroll) { var sc = root.querySelector('.gc-scroll'); if (sc) prevScroll = sc.scrollTop; }
+    S.view = 'home';
     var rooms = S.rooms.slice().sort(function (a, b) {
       var ta = pick(S.previews[a.id], ['last_at', 'lastAt', 'created_at'], ''), tb = pick(S.previews[b.id], ['last_at', 'lastAt', 'created_at'], '');
       return String(tb).localeCompare(String(ta));
@@ -223,6 +287,7 @@
     });
     html += '</div><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div>';
     root.innerHTML = html;
+    if (prevScroll) { var sc2 = root.querySelector('.gc-scroll'); if (sc2) sc2.scrollTop = prevScroll; }
     root.querySelectorAll('[data-room]').forEach(function (el) { el.onclick = function () { openRoom(el.getAttribute('data-room')); }; });
     var gear = root.querySelector('#gc-gear'); if (gear) gear.onclick = renderProject;
     var create = root.querySelector('#gc-create');
@@ -232,9 +297,26 @@
         call('createroom', { name: v.name }).then(function () { toast('房间已创建'); return refreshHome(); }).catch(function (e) { toast(errText(e)); });
       });
     };
-    startPoll(function () { loadRooms().then(function () { if (S.view === 'home') renderHome(); }).catch(function () {}); });
+    startPoll('home', pollHome);
   }
-  function refreshHome() { return Promise.all([loadStatus(), loadMembers().catch(function () {}), loadRooms()]).then(renderHome); }
+  function pollHome() {
+    var job = S.noBootstrap
+      ? Promise.all([loadRooms(), loadMembers().catch(function () {})])
+      : loadBootstrap();
+    return job.then(function () { if (S.view === 'home') renderHome(true); });
+  }
+  /* 返回首页：已有数据立即渲染（不等公网），后台增量刷新。 */
+  function refreshHome() {
+    renderHome();
+    return backgroundRefresh();
+  }
+  function renderSkeletonHome() {
+    S.view = 'home';
+    var rows = '';
+    for (var i = 0; i < 5; i++) rows += '<div class="gc-skelrow"><div class="gc-skel" style="width:46px;height:46px"></div><div style="flex:1"><div class="gc-skel" style="width:42%;height:15px"></div><div class="gc-skel" style="width:72%;height:12px;margin-top:8px"></div></div></div>';
+    root.innerHTML = '<div class="gc-bar"><span style="width:36px"></span><h1>多 Muse 群聊</h1><span style="width:36px"></span></div>' +
+      '<div class="gc-scroll">' + rows + '</div><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div>';
+  }
 
   /* ---------- 项目设置 ---------- */
   function memberRows(showActions) {
@@ -333,17 +415,54 @@
 
   /* ---------- 房间聊天 ---------- */
   function openRoom(roomId) {
-    S.roomId = roomId; S.messages = []; S.replyTo = null; S.mentions = {}; S.pendingFile = null; S.upload = null; S.newCount = 0; S.noOlder = false;
+    S.roomId = roomId; S.replyTo = null; S.mentions = {}; S.pendingFile = null; S.upload = null; S.newCount = 0; S.noOlder = false;
+    S.personas = S.personasByRoom[roomId] || [];
+    var cached = (S.recent[roomId] || []).slice();
+    S.messages = cached;
     renderRoomShell();
-    Promise.all([
-      call('getmessages', { roomId: roomId, room_id: roomId, limit: 50 }).then(function (r) { S.messages = sortMsgs(arr(r, ['messages'])); }),
-      call('getpersonas', { roomId: roomId, room_id: roomId }).then(function (r) { S.personas = arr(r, ['personas']); }).catch(function () { S.personas = []; }),
-      loadMembers().catch(function () {})
-    ]).then(function () {
+    if (cached.length) {
+      /* recent 缓存秒显，后台只拉增量合并，不打断阅读。 */
+      renderMessages(true);
+      markRead();
+    }
+    var lastCachedId = cached.length ? cached[cached.length - 1].id : 0;
+    var jobs = [
+      call('getpersonas', { roomId: roomId, room_id: roomId }).then(function (r) {
+        var list = arr(r, ['personas']);
+        var changed = JSON.stringify(list) !== JSON.stringify(S.personas);
+        S.personas = list; S.personasByRoom[roomId] = list;
+        if (changed && S.view === 'room' && S.roomId === roomId && S.messages.length) renderMessages(false);
+      }).catch(function () {}),
+    ];
+    if (!S.members.length) jobs.push(loadMembers().catch(function () {}));
+    var msgJob = cached.length
+      ? call('getmessages', { roomId: roomId, room_id: roomId, afterId: lastCachedId, after_id: lastCachedId, limit: 50 })
+      : call('getmessages', { roomId: roomId, room_id: roomId, limit: 50 });
+    jobs.push(msgJob.then(function (r) {
       if (S.view !== 'room' || S.roomId !== roomId) return;
-      renderMessages(true); markRead();
-      startPoll(pollRoom);
-    }).catch(function (e) { toast(errText(e)); });
+      var incoming = arr(r, ['messages']);
+      var known = {};
+      S.messages.forEach(function (m) { known[m.id] = 1; });
+      var fresh = incoming.filter(function (m) { return !known[m.id]; });
+      if (!cached.length) S.messages = sortMsgs(incoming);
+      else if (fresh.length) S.messages = sortMsgs(S.messages.concat(fresh));
+      syncRecent(roomId);
+      if (!cached.length || fresh.length) {
+        var box = root.querySelector('.gc-msgs');
+        var nearBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+        if (nearBottom) { renderMessages(true); markRead(); }
+        else { S.newCount += fresh.length; renderMessages(false); }
+      }
+    }));
+    Promise.all(jobs).then(function () {
+      if (S.view !== 'room' || S.roomId !== roomId) return;
+      startPoll('room:' + roomId, pollRoom);
+    }).catch(function (e) {
+      if (S.view === 'room' && S.roomId === roomId) {
+        if (!cached.length) toast(errText(e));
+        startPoll('room:' + roomId, pollRoom);
+      }
+    });
   }
   function sortMsgs(list) {
     var seen = {}, out = [];
@@ -351,23 +470,27 @@
     return out.sort(function (a, b) { return a.id - b.id; });
   }
   function markRead() {
+    if (S.previews[S.roomId]) { S.previews[S.roomId].unread = 0; S.previews[S.roomId].mentioned = 0; }
+    var rm = roomById(S.roomId); if (rm) rm.unread = 0;
     if (!S.messages.length) return;
     var last = S.messages[S.messages.length - 1].id;
     call('markread', { roomId: S.roomId, room_id: S.roomId, lastReadId: last, last_read_id: last }).catch(function () {});
   }
   function pollRoom() {
-    if (S.view !== 'room') return;
+    if (S.view !== 'room') return Promise.resolve();
+    var roomId = S.roomId;
     var last = S.messages.length ? S.messages[S.messages.length - 1].id : 0;
-    call('getmessages', { roomId: S.roomId, room_id: S.roomId, afterId: last, after_id: last, limit: 50 }).then(function (r) {
+    return call('getmessages', { roomId: roomId, room_id: roomId, afterId: last, after_id: last, limit: 50 }).then(function (r) {
       if (S.view !== 'room') return;
       var fresh = arr(r, ['messages']).filter(function (m) { return m.id > last; });
       if (!fresh.length) return;
       var box = root.querySelector('.gc-msgs');
       var nearBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 120;
       S.messages = sortMsgs(S.messages.concat(fresh));
+      syncRecent(roomId);
       if (nearBottom) { renderMessages(true); markRead(); }
       else { S.newCount += fresh.length; renderMessages(false); }
-    }).catch(function () {});
+    });
   }
   function renderRoomShell() {
     S.view = 'room'; stopPoll();
@@ -375,7 +498,9 @@
     root.innerHTML =
       '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>' + esc(room.name || '房间') + '</h1>' +
       '<button class="gc-iconbtn" id="gc-roomset" title="房间设置">⋯</button></div>' +
-      '<div class="gc-chatwrap"><div class="gc-msgs" id="gc-msgs"><div class="gc-empty">加载中…</div></div>' +
+      '<div class="gc-chatwrap"><div class="gc-msgs" id="gc-msgs">' +
+      (S.messages.length ? '' : '<div class="gc-skel" style="width:55%;height:44px;margin:14px 0"></div><div class="gc-skel" style="width:42%;height:44px;margin:14px 0 14px auto"></div><div class="gc-skel" style="width:62%;height:44px;margin:14px 0"></div>') +
+      '</div>' +
       '<button class="gc-newbtn" id="gc-newbtn" style="display:none"></button></div>' +
       '<div class="gc-inputbar"><div id="gc-bars"></div><div class="gc-inputrow">' +
       '<button class="gc-iconbtn" id="gc-at" title="@某人">@</button>' +
@@ -636,7 +761,7 @@
       S.sending = false;
       ta.value = ''; saveDraft(S.roomId, ''); autoGrow(ta);
       S.mentions = {}; S.replyTo = null; S.pendingFile = null; renderBars();
-      if (m && m.id) { S.messages = sortMsgs(S.messages.concat([m])); renderMessages(true); markRead(); }
+      if (m && m.id) { S.messages = sortMsgs(S.messages.concat([m])); syncRecent(S.roomId); renderMessages(true); markRead(); }
       else pollRoom();
     }).catch(function (e) { S.sending = false; toast('发送失败：' + errText(e)); });
   }
@@ -699,15 +824,59 @@
     });
   }
 
-  /* ---------- 轮询 ---------- */
-  function startPoll(fn) { stopPoll(); S.pollTimer = setInterval(fn, 2000); }
-  function stopPoll() { if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; } }
+  /* ---------- 轮询（在途不堆积 + 失败退避） ----------
+     setTimeout 链：上一轮完成才排下一轮，公网单请求 >2s 时不堆积；
+     失败间隔 2s→4s→8s→16s 封顶，成功恢复 2s。同 kind 重复 startPoll
+     只更新回调不重置计时（首页轮询重渲染会再次调用 renderHome）。 */
+  var pollState = { kind: null, fn: null, gen: 0, timer: null, fails: 0 };
+  function startPoll(kind, fn) {
+    if (pollState.kind === kind && pollState.fn) { pollState.fn = fn; return; }
+    stopPoll();
+    pollState.kind = kind; pollState.fn = fn; pollState.fails = 0;
+    var gen = ++pollState.gen;
+    (function schedule(delay) {
+      pollState.timer = setTimeout(function () {
+        if (gen !== pollState.gen) return;
+        var job;
+        try { job = Promise.resolve(pollState.fn()); } catch (e) { job = Promise.reject(e); }
+        job.then(function () { pollState.fails = 0; }, function () { pollState.fails++; })
+          .then(function () {
+            if (gen !== pollState.gen) return;
+            schedule(pollState.fails ? Math.min(16000, 2000 * Math.pow(2, pollState.fails - 1)) : 2000);
+          });
+      }, delay);
+    })(2000);
+    S.pollTimer = pollState.timer;
+  }
+  function stopPoll() {
+    pollState.gen++; pollState.kind = null; pollState.fn = null; pollState.fails = 0;
+    if (pollState.timer) { clearTimeout(pollState.timer); pollState.timer = null; }
+    S.pollTimer = null;
+  }
 
-  /* ---------- 启动 ---------- */
-  root.innerHTML = '<div class="gc-empty" style="padding-top:40dvh">加载中…</div>';
-  loadStatus().then(function () {
-    if (!configured()) { S.rooms = []; renderHome(); return; }
-    return Promise.all([loadMembers().catch(function () {}), loadRooms()]).then(renderHome);
+  /* ---------- 启动（stale-while-revalidate） ----------
+     骨架屏 -> 薄壳本地缓存 bootstrap 秒显房间列表（不走公网）-> 后台
+     getbootstrap+getstatus 增量更新。无缓存时骨架屏等 getbootstrap
+     聚合（1 次薄壳 action）；旧薄壳无 bootstrap 时回退 v1 数据链。 */
+  renderSkeletonHome();
+  loadCachedBootstrap().then(function (hit) {
+    if (hit) {
+      renderHome();
+      return backgroundRefresh();
+    }
+    var statusJob = loadStatus().catch(function () { return null; });
+    var bootJob = S.noBootstrap ? Promise.reject(new Error('旧薄壳')) : loadBootstrap();
+    return bootJob.then(function () {
+      return statusJob.then(function () { if (S.view === 'home') renderHome(); });
+    }).catch(function () {
+      /* 回退 v1 链：getstatus 后 members‖rooms‖previews */
+      return statusJob.then(function () {
+        if (!configured()) { S.rooms = []; renderHome(); return; }
+        return Promise.all([loadMembers().catch(function () {}), loadRooms()]).then(function () {
+          if (S.view === 'home') renderHome();
+        });
+      });
+    });
   }).catch(function (e) {
     root.innerHTML = '<div class="gc-empty" style="padding-top:36dvh">加载失败：' + esc(errText(e)) + '<br><br><button class="gc-btn" onclick="location.reload()">重试</button><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
   });
