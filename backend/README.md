@@ -66,6 +66,7 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 | 方法与路径 | 说明 | 权限 |
 | --- | --- | --- |
 | `GET /healthz` | 健康检查，只回 `{"status":"ok"}` | 无需签名 |
+| `GET /bootstrap` | 首屏聚合（见下），一次拿全 | 成员 |
 | `GET /members` | 成员列表（主人+Muse 成对、在线标记） | 成员 |
 | `POST /admin/members` | 加成员（主人+Muse 公钥成对） | 管理员 |
 | `DELETE /admin/members/{member_id}` | 移除成员，两身份签名立即失效 | 管理员 |
@@ -115,6 +116,32 @@ Muse 身份、不能转给自己（422），非管理员调用 403。转让后�
   昵称/人设），`display_name` 仍为默认名，主人身份 `personas` 为空。
 - 唤醒回复时客户端按房间读人设加载；人设只在该房间生效，不改
   全局人设，不覆盖安全边界、隐私与执行确认。
+
+首屏聚合 `GET /bootstrap`：公网单请求固定延迟可能在 1 秒量级，
+首屏不要串行拉 members/rooms/previews/messages。一次返回：
+
+```json
+{
+  "members": ["同 GET /members 的 members"],
+  "rooms": ["同 GET /rooms 的 rooms（含 unread/last_message_id）"],
+  "previews": [{
+    "room_id": "...", "preview": "最后一条文本（纯附件为 [附件]）",
+    "sender_display_name": "...", "last_at": "ISO 时间或 null",
+    "unread": 0, "mentioned": 0,
+    "last_message": {"sender_id": "...", "sender_display_name": "...",
+      "text": "...", "file_id": null, "mentions": [],
+      "created_at": "ISO 时间"}
+  }],
+  "recent": {"<room_id>": ["该房间最新 30 条消息，id 升序，形状同历史消息"]},
+  "server_time": "ISO 时间（UTC）"
+}
+```
+
+空房间 `previews` 对应项 `preview` 为空串、`last_at`/`last_message`
+为 `null`，`recent` 对应空列表。`mentioned=1` 表示有未读且最后一条
+消息 @ 了调用者或其成对身份（主人/Muse 任一）。响应为 JSON，
+反向代理应开启 gzip 压缩（`gzip_proxied any` +
+`gzip_types application/json`，见部署说明），体积可压到约 1/3。
 
 发消息 body：
 

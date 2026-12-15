@@ -546,3 +546,78 @@ def test_rename_room_guards(env):
     # name unchanged after rejected attempts
     rooms = call(client, env["admin"], "GET", "/rooms").json()["rooms"]
     assert [r["name"] for r in rooms if r["id"] == "lobby"] == ["大厅"]
+
+
+def test_bootstrap_requires_signature(env):
+    client, member = env["client"], env["member"]
+    assert client.get("/bootstrap").status_code == 401
+    headers = member.headers("GET", "/bootstrap", b"")
+    headers["X-Signature"] = base64.b64encode(b"\x00" * 64).decode()
+    assert client.get("/bootstrap", headers=headers).status_code == 401
+
+
+def test_bootstrap_shape_previews_and_mentioned(env):
+    client, admin, member = env["client"], env["admin"], env["member"]
+    # second, empty room
+    room = call(client, admin, "POST", "/rooms", {"name": "空房"})
+    assert room.status_code == 201
+    empty_id = room.json()["id"]
+    # persona nickname shows up in previews/recent display names
+    muse_id = env["member_muse"].id
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/lobby/personas/{muse_id}",
+                {"nickname": "小友"}).status_code == 200
+    sent = call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "b-1", "text": "大家好",
+                 "mentions": [admin.id]})
+    assert sent.status_code == 201, sent.text
+
+    resp = call(client, admin, "GET", "/bootstrap")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert set(data) == {"members", "rooms", "previews", "recent",
+                         "server_time"}
+    assert data["server_time"].endswith("Z")
+    # members/rooms match the standalone endpoints
+    assert data["members"] == call(
+        client, admin, "GET", "/members").json()["members"]
+    assert data["rooms"] == call(
+        client, admin, "GET", "/rooms").json()["rooms"]
+    previews = {p["room_id"]: p for p in data["previews"]}
+    lobby = previews["lobby"]
+    assert lobby["preview"] == "大家好"
+    assert lobby["sender_display_name"] == "小友"
+    assert lobby["last_at"] == sent.json()["created_at"]
+    assert lobby["unread"] == 1
+    assert lobby["mentioned"] == 1  # last unread mentions admin owner
+    assert lobby["last_message"]["sender_id"] == muse_id
+    assert lobby["last_message"]["mentions"] == [admin.id]
+    empty = previews[empty_id]
+    assert empty == {"room_id": empty_id, "preview": "",
+                     "sender_display_name": "", "last_at": None,
+                     "unread": 0, "mentioned": 0, "last_message": None}
+    # recent: same message shape as /rooms/{id}/messages, empty room -> []
+    assert data["recent"][empty_id] == []
+    recent = data["recent"]["lobby"]
+    hist = call(client, admin, "GET",
+                "/rooms/lobby/messages?after_id=0&limit=50").json()["messages"]
+    assert recent == hist
+    # member (not mentioned, own Muse sent it) sees mentioned=0
+    data2 = call(client, member, "GET", "/bootstrap").json()
+    lobby2 = [p for p in data2["previews"] if p["room_id"] == "lobby"][0]
+    assert lobby2["mentioned"] == 0
+
+
+def test_bootstrap_recent_capped_at_30_ascending(env):
+    client, admin = env["client"], env["admin"]
+    ids = []
+    for i in range(35):
+        resp = call(client, admin, "POST", "/rooms/lobby/messages",
+                    {"client_msg_id": f"cap-{i}", "text": f"msg {i}"})
+        assert resp.status_code == 201, resp.text
+        ids.append(resp.json()["id"])
+    data = call(client, env["member"], "GET", "/bootstrap").json()
+    recent = data["recent"]["lobby"]
+    assert len(recent) == 30
+    assert [m["id"] for m in recent] == ids[-30:]  # latest 30, id ascending
+    assert [m["text"] for m in recent] == [f"msg {i}" for i in range(5, 35)]

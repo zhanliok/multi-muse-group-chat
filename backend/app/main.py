@@ -240,33 +240,152 @@ def create_app(data_dir: str) -> FastAPI:
             "updated_at": iso(row["updated_at"]),
         }
 
-    def display_name_for(room_id: str, identity_id: str) -> str:
-        persona = store.query_one(
-            "SELECT nickname FROM personas"
-            " WHERE room_id = ? AND muse_identity_id = ?",
-            (room_id, identity_id),
-        )
-        if persona is not None:
-            return persona["nickname"]
-        ident = store.query_one(
-            "SELECT display_name FROM identities WHERE id = ?", (identity_id,)
-        )
-        return ident["display_name"] if ident is not None else identity_id
+    def message_dicts(rows) -> list[dict]:
+        """Batch-convert message rows (mentions + display names in 3 queries
+        total, not per message)."""
+        rows = list(rows)
+        if not rows:
+            return []
+        msg_ids = [r["id"] for r in rows]
+        room_ids = sorted({r["room_id"] for r in rows})
+        sender_ids = sorted({r["sender_id"] for r in rows})
+
+        def placeholders(values) -> str:
+            return ",".join("?" * len(values))
+
+        mentions: dict[int, list[str]] = defaultdict(list)
+        for m in store.query(
+            "SELECT message_id, identity_id FROM mentions"
+            f" WHERE message_id IN ({placeholders(msg_ids)})",
+            tuple(msg_ids),
+        ):
+            mentions[m["message_id"]].append(m["identity_id"])
+        nicknames = {
+            (p["room_id"], p["muse_identity_id"]): p["nickname"]
+            for p in store.query(
+                "SELECT room_id, muse_identity_id, nickname FROM personas"
+                f" WHERE room_id IN ({placeholders(room_ids)})",
+                tuple(room_ids),
+            )
+        }
+        default_names = {
+            i["id"]: i["display_name"]
+            for i in store.query(
+                "SELECT id, display_name FROM identities"
+                f" WHERE id IN ({placeholders(sender_ids)})",
+                tuple(sender_ids),
+            )
+        }
+        return [{
+            "id": r["id"], "room_id": r["room_id"],
+            "sender_id": r["sender_id"],
+            "sender_display_name": nicknames.get(
+                (r["room_id"], r["sender_id"]),
+                default_names.get(r["sender_id"], r["sender_id"])),
+            "client_msg_id": r["client_msg_id"],
+            "text": r["text"], "reply_to": r["reply_to"],
+            "file_id": r["file_id"],
+            "mentions": mentions.get(r["id"], []),
+            "created_at": iso(r["created_at"]),
+        } for r in rows]
 
     def message_dict(row) -> dict:
-        mentions = store.query(
-            "SELECT identity_id FROM mentions WHERE message_id = ?", (row["id"],)
+        return message_dicts([row])[0]
+
+    def members_list(now: float) -> list[dict]:
+        """Same shape as GET /members, in 3 queries total."""
+        member_rows = store.query(
+            "SELECT * FROM members WHERE active = 1 ORDER BY created_at")
+        identity_rows = store.query(
+            "SELECT i.* FROM identities i"
+            " JOIN members m ON m.id = i.member_id"
+            " WHERE i.active = 1 AND m.active = 1"
+            " ORDER BY i.kind DESC")  # owner before muse
+        personas_by_muse: dict[str, list[dict]] = defaultdict(list)
+        for p in store.query("SELECT * FROM personas ORDER BY room_id"):
+            personas_by_muse[p["muse_identity_id"]].append(persona_dict(p))
+        identities_by_member: dict[str, list[dict]] = defaultdict(list)
+        for i in identity_rows:
+            identities_by_member[i["member_id"]].append({
+                "id": i["id"], "kind": i["kind"],
+                "display_name": i["display_name"],
+                "personas": (personas_by_muse.get(i["id"], [])
+                             if i["kind"] == "muse" else []),
+                "is_admin": bool(i["is_admin"]),
+                "online": bool(i["last_seen"]
+                               and now - i["last_seen"] < ONLINE_WINDOW),
+                "last_seen": iso(i["last_seen"]),
+            })
+        return [{"id": m["id"], "display_name": m["display_name"],
+                 "identities": identities_by_member.get(m["id"], [])}
+                for m in member_rows]
+
+    def rooms_list(identity_id: str) -> list[dict]:
+        """Same shape as GET /rooms, in 1 query."""
+        rows = store.query(
+            "SELECT r.id, r.name, r.summary,"
+            " COALESCE((SELECT MAX(id) FROM messages"
+            "           WHERE room_id = r.id), 0) AS last_message_id,"
+            " (SELECT COUNT(*) FROM messages"
+            "   WHERE room_id = r.id"
+            "     AND id > COALESCE(rc.last_read_id, 0)"
+            "     AND sender_id != ?) AS unread"
+            " FROM rooms r"
+            " LEFT JOIN read_cursors rc"
+            "   ON rc.room_id = r.id AND rc.identity_id = ?"
+            " ORDER BY r.created_at",
+            (identity_id, identity_id),
         )
-        return {
-            "id": row["id"], "room_id": row["room_id"],
-            "sender_id": row["sender_id"],
-            "sender_display_name": display_name_for(row["room_id"], row["sender_id"]),
-            "client_msg_id": row["client_msg_id"],
-            "text": row["text"], "reply_to": row["reply_to"],
-            "file_id": row["file_id"],
-            "mentions": [m["identity_id"] for m in mentions],
-            "created_at": iso(row["created_at"]),
-        }
+        return [{"id": r["id"], "name": r["name"], "summary": r["summary"],
+                 "last_message_id": r["last_message_id"],
+                 "unread": r["unread"]} for r in rows]
+
+    def previews_list(rooms: list[dict], identity: dict) -> list[dict]:
+        """Per-room last-message preview (home list). `mentioned` is 1 when
+        there are unread messages and the last one mentions the caller or
+        their paired identity."""
+        my_ids = {r["id"] for r in store.query(
+            "SELECT id FROM identities WHERE member_id = ? AND active = 1",
+            (identity["member_id"],),
+        )}
+        last_ids = [r["last_message_id"] for r in rooms
+                    if r["last_message_id"] > 0]
+        last_by_room: dict[str, dict] = {}
+        if last_ids:
+            placeholders = ",".join("?" * len(last_ids))
+            for msg in message_dicts(store.query(
+                f"SELECT * FROM messages WHERE id IN ({placeholders})",
+                tuple(last_ids),
+            )):
+                last_by_room[msg["room_id"]] = msg
+        previews = []
+        for room in rooms:
+            last = last_by_room.get(room["id"])
+            if last is None:
+                previews.append({
+                    "room_id": room["id"], "preview": "",
+                    "sender_display_name": "", "last_at": None,
+                    "unread": room["unread"], "mentioned": 0,
+                    "last_message": None,
+                })
+                continue
+            previews.append({
+                "room_id": room["id"],
+                "preview": last["text"] or ("[附件]" if last["file_id"] else ""),
+                "sender_display_name": last["sender_display_name"],
+                "last_at": last["created_at"],
+                "unread": room["unread"],
+                "mentioned": 1 if (room["unread"] > 0 and any(
+                    mid in my_ids for mid in last["mentions"])) else 0,
+                "last_message": {
+                    "sender_id": last["sender_id"],
+                    "sender_display_name": last["sender_display_name"],
+                    "text": last["text"], "file_id": last["file_id"],
+                    "mentions": last["mentions"],
+                    "created_at": last["created_at"],
+                },
+            })
+        return previews
 
     # ---- health ---------------------------------------------------------
     @app.get("/healthz")
@@ -277,35 +396,38 @@ def create_app(data_dir: str) -> FastAPI:
     @app.get("/members")
     async def list_members(request: Request):
         await authenticate(request)
+        return {"members": members_list(time.time())}
+
+    # ---- bootstrap ------------------------------------------------------
+    BOOTSTRAP_RECENT_LIMIT = 30
+
+    @app.get("/bootstrap")
+    async def bootstrap(request: Request):
+        """One-shot first-screen payload: members + rooms + previews +
+        latest messages per room, so clients pay one round trip instead
+        of members/rooms/previews/messages in sequence."""
+        identity = await authenticate(request)
         now = time.time()
-        members = []
-        for m in store.query(
-            "SELECT * FROM members WHERE active = 1 ORDER BY created_at"
-        ):
-            identities = []
-            for i in store.query(
-                "SELECT * FROM identities WHERE member_id = ? AND active = 1"
-                " ORDER BY kind DESC",  # owner before muse
-                (m["id"],),
-            ):
-                personas = []
-                if i["kind"] == "muse":
-                    personas = [persona_dict(p) for p in store.query(
-                        "SELECT * FROM personas WHERE muse_identity_id = ?"
-                        " ORDER BY room_id", (i["id"],),
-                    )]
-                identities.append({
-                    "id": i["id"], "kind": i["kind"],
-                    "display_name": i["display_name"],
-                    "personas": personas,
-                    "is_admin": bool(i["is_admin"]),
-                    "online": bool(i["last_seen"]
-                                   and now - i["last_seen"] < ONLINE_WINDOW),
-                    "last_seen": iso(i["last_seen"]),
-                })
-            members.append({"id": m["id"], "display_name": m["display_name"],
-                            "identities": identities})
-        return {"members": members}
+        rooms = rooms_list(identity["id"])
+        recent: dict[str, list[dict]] = {r["id"]: [] for r in rooms}
+        rows = store.query(
+            "SELECT * FROM ("
+            " SELECT *, ROW_NUMBER() OVER"
+            "   (PARTITION BY room_id ORDER BY id DESC) AS rn"
+            " FROM messages"
+            ") WHERE rn <= ? ORDER BY room_id, id ASC",
+            (BOOTSTRAP_RECENT_LIMIT,),
+        )
+        for msg in message_dicts(rows):
+            if msg["room_id"] in recent:
+                recent[msg["room_id"]].append(msg)
+        return {
+            "members": members_list(now),
+            "rooms": rooms,
+            "previews": previews_list(rooms, identity),
+            "recent": recent,
+            "server_time": iso(now),
+        }
 
     @app.post("/admin/members", status_code=201)
     async def add_member(request: Request):
@@ -457,28 +579,7 @@ def create_app(data_dir: str) -> FastAPI:
     @app.get("/rooms")
     async def list_rooms(request: Request):
         identity = await authenticate(request)
-        rooms = []
-        for r in store.query("SELECT * FROM rooms ORDER BY created_at"):
-            last = store.query_one(
-                "SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE room_id = ?",
-                (r["id"],),
-            )["m"]
-            cursor = store.query_one(
-                "SELECT last_read_id FROM read_cursors"
-                " WHERE identity_id = ? AND room_id = ?",
-                (identity["id"], r["id"]),
-            )
-            last_read = cursor["last_read_id"] if cursor else 0
-            unread = store.query_one(
-                "SELECT COUNT(*) AS c FROM messages"
-                " WHERE room_id = ? AND id > ? AND sender_id != ?",
-                (r["id"], last_read, identity["id"]),
-            )["c"]
-            rooms.append({
-                "id": r["id"], "name": r["name"], "summary": r["summary"],
-                "last_message_id": last, "unread": unread,
-            })
-        return {"rooms": rooms}
+        return {"rooms": rooms_list(identity["id"])}
 
     @app.post("/rooms", status_code=201)
     async def create_room(request: Request):
@@ -618,7 +719,7 @@ def create_app(data_dir: str) -> FastAPI:
             " ORDER BY id ASC LIMIT ?",
             (room_id, after_id, limit),
         )
-        return {"messages": [message_dict(r) for r in rows]}
+        return {"messages": message_dicts(rows)}
 
     # ---- long polling ---------------------------------------------------
     @app.get("/events")
@@ -676,7 +777,7 @@ def create_app(data_dir: str) -> FastAPI:
             (time.time(), identity["id"]),
         )
         return {
-            "messages": [message_dict(r) for r in rows],
+            "messages": message_dicts(rows),
             "next_after_id": next_after,
         }
 
