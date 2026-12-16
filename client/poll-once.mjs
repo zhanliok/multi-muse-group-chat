@@ -1,6 +1,9 @@
 // One long-poll cycle for the wake hook. Prints one JSON line:
 // {"decision":"silent"|"wake","reason":...,"payload":{...}}
 // State: GROUP_CHAT_STATE file {museAfter, ownerAfter, autoReply}
+// Switches live on the server per member (auto_reply default on,
+// owner_mention_notify default OFF) and arrive with /events settings;
+// local state.autoReply is only a fallback for old servers.
 import fs from 'node:fs';
 import { api, loadConfig } from './signed-client.mjs';
 
@@ -42,6 +45,11 @@ try {
     }
   }
   const museEv = results.muse, ownerEv = results.owner;
+  // Server-side per-member switches (same member either identity).
+  const settings = museEv?.settings || ownerEv?.settings || null;
+  const autoReply = settings ? !!settings.auto_reply : state.autoReply;
+  const ownerNotify = settings ? !!settings.owner_mention_notify : false;
+  if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
   const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
   if (!dry) {
@@ -63,8 +71,10 @@ try {
     } catch { for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = false; }
   }
   const items = [];
-  if (museMsgs.length) items.push({ type: state.autoReply ? 'muse_mention' : 'muse_mention_paused', messages: museMsgs });
-  if (ownerMsgs.length) items.push({ type: 'owner_mention', messages: ownerMsgs });
+  if (museMsgs.length) items.push({ type: autoReply ? 'muse_mention' : 'muse_mention_paused', messages: museMsgs });
+  // @owner private reminder is opt-in (default off): when off, do not
+  // wake; the owner cursor above already advanced so nothing piles up.
+  if (ownerMsgs.length && ownerNotify) items.push({ type: 'owner_mention', messages: ownerMsgs });
   if (!items.length) {
     console.log(JSON.stringify({ decision: 'silent', reason: 'no mentions' }));
   } else {

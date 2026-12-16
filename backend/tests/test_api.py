@@ -576,7 +576,7 @@ def test_bootstrap_shape_previews_and_mentioned(env):
     assert resp.status_code == 200, resp.text
     data = resp.json()
     assert set(data) == {"members", "rooms", "previews", "recent",
-                         "server_time"}
+                         "settings", "server_time"}
     assert data["server_time"].endswith("Z")
     # members/rooms match the standalone endpoints
     assert data["members"] == call(
@@ -666,3 +666,58 @@ def test_rename_identity_guards_and_compat_channel(env):
     assert call(client, env["member"], "PUT",
                 f"/admin/rooms/identity:{env['member'].id}/name",
                 {"name": "y"}).status_code == 403
+
+
+def test_member_settings_defaults_and_self_update(env):
+    client, member, admin = env["client"], env["member"], env["admin"]
+    # Defaults: owner-mention notify OFF, auto-reply ON.
+    resp = call(client, member, "GET", "/me/settings")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["settings"] == {
+        "owner_mention_notify": False, "auto_reply": True}
+    # Member turns notify on, auto-reply off; admin unaffected.
+    resp = call(client, member, "PUT", "/me/settings",
+                {"owner_mention_notify": True, "auto_reply": False})
+    assert resp.json()["settings"] == {
+        "owner_mention_notify": True, "auto_reply": False}
+    resp = call(client, admin, "GET", "/me/settings")
+    assert resp.json()["settings"] == {
+        "owner_mention_notify": False, "auto_reply": True}
+    # Muse identity of same member sees/updates the same switches.
+    resp = call(client, env["member_muse"], "GET", "/me/settings")
+    assert resp.json()["settings"]["owner_mention_notify"] is True
+
+
+def test_settings_in_bootstrap_and_events(env):
+    client, member = env["client"], env["member"]
+    call(client, member, "PUT", "/me/settings",
+         {"owner_mention_notify": True})
+    resp = call(client, member, "GET", "/bootstrap")
+    assert resp.json()["settings"]["owner_mention_notify"] is True
+    resp = call(client, member, "GET",
+                "/events?after_id=0&timeout=0&scope=mentions")
+    assert resp.json()["settings"]["owner_mention_notify"] is True
+    assert resp.json()["settings"]["auto_reply"] is True
+
+
+def test_settings_via_renameroom_compat_channel(env):
+    client, member = env["client"], env["member"]
+    # Non-admin member writes own switch through the shell channel.
+    resp = call(client, member, "PUT",
+                "/admin/rooms/settings:owner_mention_notify/name",
+                {"name": "1"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["settings"]["owner_mention_notify"] is True
+    resp = call(client, member, "PUT",
+                "/admin/rooms/settings:auto_reply/name", {"name": "0"})
+    assert resp.json()["settings"]["auto_reply"] is False
+    # Bad key / bad value rejected; room rename still admin-only.
+    resp = call(client, member, "PUT",
+                "/admin/rooms/settings:bogus/name", {"name": "1"})
+    assert resp.status_code == 422
+    resp = call(client, member, "PUT",
+                "/admin/rooms/settings:auto_reply/name", {"name": "yes"})
+    assert resp.status_code == 422
+    resp = call(client, member, "PUT", "/admin/rooms/lobby/name",
+                {"name": "x"})
+    assert resp.status_code == 403

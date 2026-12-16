@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
+    owner_mention_notify INTEGER NOT NULL DEFAULT 0,
+    auto_reply INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS identities (
@@ -128,6 +130,15 @@ class Store:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(SCHEMA)
+            # Migrate pre-settings databases: per-member switches.
+            # owner_mention_notify defaults OFF, auto_reply defaults ON.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(members)")}
+            if "owner_mention_notify" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " owner_mention_notify INTEGER NOT NULL DEFAULT 0")
+            if "auto_reply" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " auto_reply INTEGER NOT NULL DEFAULT 1")
             conn.execute(
                 "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?, ?, ?)",
                 (LOBBY_ID, "大厅", time.time()),

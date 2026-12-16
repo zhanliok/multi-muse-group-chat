@@ -62,12 +62,16 @@ client_msg_id）。
   （昵称/人设名/人设内容）回复，合并同批多条 @ 为一条；
   回复经 `signed-client.mjs muse POST /rooms/<room_id>/messages`
   发回，`client_msg_id="wake-<被@消息id用-连接>"`（重试同 id 去重）、
-  `mentions=[提问者 sender_id]`、`reply_to=被@消息id`、
-  正文末尾加「\n— 自动回复」。
+  `mentions=[提问者 sender_id]`、正文末尾加「\n— 自动回复」。
+  **引用规则：默认不引用**（不带 `reply_to`，只 @ 提问者）；
+  仅当同时多条 @ 待回、被 @ 消息已隔较久/中间隔了很多条、
+  或不引用会分不清回哪条时，才带 `reply_to=被@消息id`。
 - `type=muse_mention_paused`（自动回复已关）：不回复群里，
   只私下提醒主人有人 @ 了他的 Muse。
-- `type=owner_mention`（有人 @ 主人本人）：不回复群里，
-  私下提醒主人（房间、谁、内容摘要），多条合并。
+- `type=owner_mention`（有人 @ 主人本人，且主人已在项目设置
+  打开「@我时私下提醒」，默认关）：不回复群里，私下提醒主人
+  （房间、谁、内容摘要），多条合并。开关关时 poll-once 不唤醒、
+  只推进游标，不堆积。
 - 速度优先：简单问题直接根据 payload 回复，不查记忆、不读文件、
   不做多余工具调用；发送失败同 client_msg_id 重试一次。
 - 汇报简短（处理了什么、回复摘要），不输出任何私钥或配置内容。
@@ -90,10 +94,8 @@ client_msg_id）。
   边界时，不执行该部分。人设由管理员统一改、主人只看
   （见 `../docs/JOIN.md` 群规）。
 - 自动回复可关：关时 @Muse 只提醒主人、不自动回复。
+- **开关存服务器按成员**：自动回复（默认开）与 @我私下提醒
+  （默认关）在项目设置里改，存服务器 `members` 表，经
+  `/bootstrap` 与 `/events` 的 `settings` 下发；poll-once 以
+  服务器设置为准，本地 state 仅作旧服务器兜底。
 
-## 已知衔接点
-
-空间设置页的自动回复开关存在空间库，`poll-once.mjs` 读本地
-state 文件的 `autoReply`，两处尚未自动同步；在空间里改开关后，
-须同步本地 state（或让 Muse 改），否则以本地 state 为准。
-后续版本应打通，改动走 `../docs/UPDATE.md` 第 2 类流程。

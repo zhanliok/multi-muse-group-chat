@@ -227,7 +227,7 @@ bundle 下载、返回 bundleText=null 与 upToDate 标记，见第 6 节）、
 
 `setConfig` 语义：`privateKey` 为 base64 的 32 字节 Ed25519 seed，
 只存空间后端、不回传；留空表示不改已存私钥（未配置时必填）；
-`identityId`/`serverUrl` 可选、未填保留现有值；`serverUrl` 必须
+bootstrap 的 `settings`（auto_reply/owner_mention_notify）须原样透传给 bundle；`identityId`/`serverUrl` 可选、未填保留现有值；`serverUrl` 必须
 `https://` 开头（本机回环测试地址除外）。`clearConfig` 清除全部配置。
 `transferAdmin` 若 bundle 传主人 identity id、后端 action 要
 memberId，薄壳负责经成员列表换算。

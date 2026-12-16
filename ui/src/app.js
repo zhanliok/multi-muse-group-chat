@@ -1,9 +1,9 @@
-/* 多 Muse 群聊界面 bundle v5 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v6 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 5;
+  var BUNDLE_VERSION = 6;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -29,6 +29,7 @@
   }
 
   /* ---------- 工具 ---------- */
+  function quoteText(s) { var t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); var a = Array.from(t); return a.length > 30 ? a.slice(0, 30).join('') + '…' : t; }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function pick(o, keys, dflt) { if (!o) return dflt; for (var i = 0; i < keys.length; i++) if (o[keys[i]] !== undefined && o[keys[i]] !== null) return o[keys[i]]; return dflt; }
   function arr(o, keys) { var v = pick(o, keys, null); if (Array.isArray(v)) return v; if (Array.isArray(o)) return o; return []; }
@@ -197,7 +198,12 @@
   }
 
   /* ---------- 数据加载 ---------- */
-  function loadStatus() { return call('getstatus').then(function (s) { S.status = s || {}; return S.status; }); }
+  function loadStatus() { return call('getstatus').then(function (s) {
+      var prev = S.status || {}; S.status = Object.assign({}, prev, s || {});
+      /* 服务器开关（bootstrap settings）优先于薄壳本地状态 */
+      if (prev.autoReply !== undefined && prev._serverAuto) S.status.autoReply = prev.autoReply;
+      if (prev.ownerMentionNotify !== undefined) S.status.ownerMentionNotify = prev.ownerMentionNotify;
+      return S.status; }); }
   function loadMembers() { return call('getmembers').then(function (r) { S.members = arr(r, ['members']); }); }
   function loadRooms() {
     return Promise.all([
@@ -219,6 +225,11 @@
   function applyBootstrap(d) {
     if (!d) return false;
     if (d.status) S.status = Object.assign({}, S.status || {}, d.status);
+    if (d.settings) { /* 服务器按成员存的开关为准 */
+      S.status = S.status || {};
+      if (d.settings.auto_reply !== undefined) { S.status.autoReply = !!d.settings.auto_reply; S.status._serverAuto = true; }
+      if (d.settings.owner_mention_notify !== undefined) S.status.ownerMentionNotify = !!d.settings.owner_mention_notify;
+    }
     S.members = arr(d, ['members']);
     S.rooms = arr(d, ['rooms']);
     S.previews = {};
@@ -362,12 +373,15 @@
   function renderProject() {
     S.view = 'project'; stopPoll();
     var auto = !!pick(S.status, ['autoReply', 'auto_reply'], false);
+    var notify = !!pick(S.status, ['ownerMentionNotify', 'owner_mention_notify'], false);
     var server = pick(S.status, ['serverUrl', 'server_url', 'server', 'url'], '');
     var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>项目设置</h1><span style="width:36px"></span></div><div class="gc-scroll">' +
       '<div class="gc-sec"><div class="gc-sec-t">成员（主人 + Muse 成对）</div>' + memberRows(true) +
       (isAdmin() ? '<button class="gc-btn block" id="gc-addmember">＋ 加成员</button>' : '') + '</div>' +
       '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>我的 Muse 自动回复</div><div class="gc-sub">被 @ 时自动回讨论；执行类仍须我确认</div></div>' +
-      '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div></div>' +
+      '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div>' +
+      '<div class="gc-row"><div class="gc-row-main"><div>@我时私下提醒</div><div class="gc-sub">有人 @ 你本人时，Muse 私下提醒你；默认关</div></div>' +
+      '<button class="gc-switch' + (notify ? ' on' : '') + '" id="gc-notify" aria-label="@我私下提醒开关"></button></div></div>' +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
       '<div class="gc-sub">我的身份：' + esc(myId() || '—') + (isAdmin() ? '（管理员）' : '') + '</div></div></div>' +
@@ -378,8 +392,19 @@
     root.querySelector('#gc-back').onclick = refreshHome;
     root.querySelector('#gc-auto').onclick = function () {
       var next = !auto;
-      call('setautoreply', { enabled: next, autoReply: next }).then(function () {
+      /* 本地薄壳状态 + 服务器按成员同步（复用 renameroom 通道写 settings，
+         旧薄壳无需更新；唤醒脚本读服务器开关） */
+      Promise.all([
+        call('setautoreply', { enabled: next, autoReply: next }).catch(function () {}),
+        call('renameroom', { roomId: 'settings:auto_reply', room_id: 'settings:auto_reply', name: next ? '1' : '0' })
+      ]).then(function () {
         S.status.autoReply = next; toast(next ? '自动回复已开' : '自动回复已关'); renderProject();
+      }).catch(function (e) { toast(errText(e)); });
+    };
+    root.querySelector('#gc-notify').onclick = function () {
+      var next = !notify;
+      call('renameroom', { roomId: 'settings:owner_mention_notify', room_id: 'settings:owner_mention_notify', name: next ? '1' : '0' }).then(function () {
+        S.status.ownerMentionNotify = next; toast(next ? '@我私下提醒已开' : '@我私下提醒已关'); renderProject();
       }).catch(function (e) { toast(errText(e)); });
     };
     var add = root.querySelector('#gc-addmember');
@@ -576,7 +601,7 @@
   function renderBars() {
     var bars = root.querySelector('#gc-bars'); if (!bars) return;
     var html = '';
-    if (S.replyTo) html += '<div class="gc-replybar"><span>引用 ' + esc(displayName(S.replyTo.sender_id, S.replyTo.sender_display_name)) + '：' + esc(S.replyTo.text || '[附件]') + '</span><button class="gc-iconbtn" id="gc-unreply">✕</button></div>';
+    if (S.replyTo) html += '<div class="gc-replybar"><span>引用 ' + esc(displayName(S.replyTo.sender_id, S.replyTo.sender_display_name)) + '：' + esc(quoteText(S.replyTo.text || '[附件]')) + '</span><button class="gc-iconbtn" id="gc-unreply">✕</button></div>';
     if (S.upload) {
       html += '<div class="gc-attachbar"><span>' + esc(S.upload.name) + (S.upload.failed ? ' 上传失败' : ' 上传中 ' + S.upload.percent + '%') + '</span>' +
         (S.upload.failed ? '<button class="gc-btn ghost" id="gc-retry">重发</button>' : '') +
@@ -625,7 +650,7 @@
         '<div class="gc-bubble" data-bubble="' + m.id + '">';
       if (m.reply_to || m.replyTo) {
         var q = msgById(m.reply_to || m.replyTo);
-        html += '<div class="gc-quote">' + (q ? esc(displayName(q.sender_id, q.sender_display_name) + '：' + (q.text || '[附件]')) : '引用消息') + '</div>';
+        html += '<div class="gc-quote">' + (q ? esc(displayName(q.sender_id, q.sender_display_name) + '：' + quoteText(q.text || '[附件]')) : '引用消息') + '</div>';
       }
       if (m.file_id || m.fileId) html += '<div class="gc-filebox" data-file="' + esc(m.file_id || m.fileId) + '"><div class="gc-file"><span class="ic">📎</span><span>附件加载中…</span></div></div>';
       if (m.text) html += '<span>' + renderTextWithAt(m) + '</span>';

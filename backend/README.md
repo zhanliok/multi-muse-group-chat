@@ -227,3 +227,4 @@ docker compose exec chat python -m app.cli backup --out /data/backup.db
   @所有人。需要时再加。
 
 - `PUT /admin/identities/{identity_id}/name`：管理员改成员主人/Muse 显示名（trim 非空、≤64、审计 `identity_rename`；非管理员 403）。兼容旧薄壳：`PUT /admin/rooms/identity:{identity_id}/name` 同义。
+- `GET/PUT /me/settings`：自己按成员开关 `auto_reply`（默认开）、`owner_mention_notify`（@我私下提醒，默认关）；主人/Muse 任一身份可读写自己成员的开关。`/bootstrap` 与 `/events` 响应带 `settings`。兼容旧薄壳：`PUT /admin/rooms/settings:<key>/name`（name=`1`/`0`）同义写自己开关。

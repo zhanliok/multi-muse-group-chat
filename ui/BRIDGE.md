@@ -25,7 +25,7 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | action | args | 期望返回 |
 | --- | --- | --- |
 | `getstatus` | `{}` | `{configured, identityId, isAdmin, autoReply, serverUrl}` |
-| `getcachedbootstrap` | `{}` | 立即返回薄壳缓存的 bootstrap（不走公网）：`{cached:true,cachedAt,members,rooms,previews,recent:{room_id:[最新30条升序]},personas,status,server_time}`；无缓存 `{cached:false,...空列表}` |
+| `getcachedbootstrap` | `{}` | 立即返回薄壳缓存的 bootstrap（不走公网）：`{cached:true,cachedAt,members,rooms,previews,recent:{room_id:[最新30条升序]},personas,status,settings:{auto_reply,owner_mention_notify},server_time}（settings 须原样透传）`；无缓存 `{cached:false,...空列表}` |
 | `getbootstrap` | `{}` | 单请求拉后端 `GET /bootstrap` 并写薄壳缓存，返回同上形状（`cached:false`）；形状与现有各接口一致，previews 含 `last_message` |
 | `getrooms` | `{}` | `{rooms:[{id,name,summary,unread,last_message_id}]}` |
 | `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
@@ -37,7 +37,7 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | `putpersona` | `{roomId,museIdentityId,nickname,personaName,personaText}` | 任意（仅管理员，服务端校验） |
 | `putroomsummary` | `{roomId,summary}` | 任意 |
 | `createroom` | `{name}` | `{id,name}`（仅管理员） |
-| `renameroom` | `{roomId,name}` | 任意（仅管理员）；`roomId` 传 `identity:<identityId>` 时为改成员主人/Muse 显示名（复用通道，旧薄壳无需更新，后端同做管理员校验） |
+| `renameroom` | `{roomId,name}` | 任意（仅管理员）；`roomId` 传 `identity:<identityId>` 时为改成员显示名（管理员校验）；传 `settings:auto_reply` / `settings:owner_mention_notify` 且 name=`1`/`0` 时为写自己按成员开关（复用通道，旧薄壳无需更新） |
 | `setautoreply` | `{enabled}` | 任意 |
 | `initupload` | `{name,size,sha256,mime}` | `{file_id,chunk_size,chunk_count}` |
 | `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片 256KB，可重传） |

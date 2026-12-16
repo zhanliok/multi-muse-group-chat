@@ -106,6 +106,11 @@ class TransferAdminBody(BaseModel):
     confirm: bool = False
 
 
+class SettingsBody(BaseModel):
+    owner_mention_notify: bool | None = None
+    auto_reply: bool | None = None
+
+
 class PersonaBody(BaseModel):
     nickname: str = Field(min_length=1, max_length=MAX_NICKNAME_CHARS)
     persona_name: str = Field(default="", max_length=MAX_PERSONA_NAME_CHARS)
@@ -324,6 +329,26 @@ def create_app(data_dir: str) -> FastAPI:
                  "identities": identities_by_member.get(m["id"], [])}
                 for m in member_rows]
 
+    def member_settings(member_id: str) -> dict:
+        row = store.query_one(
+            "SELECT owner_mention_notify, auto_reply FROM members"
+            " WHERE id = ?", (member_id,))
+        return {
+            "owner_mention_notify": bool(row["owner_mention_notify"]) if row else False,
+            "auto_reply": bool(row["auto_reply"]) if row else True,
+        }
+
+    def update_member_settings(identity: dict, updates: dict) -> dict:
+        allowed = {"owner_mention_notify", "auto_reply"}
+        sets = {k: (1 if v else 0) for k, v in updates.items()
+                if k in allowed and v is not None}
+        if sets:
+            clause = ", ".join(f"{k} = ?" for k in sets)
+            store.execute(
+                f"UPDATE members SET {clause} WHERE id = ?",
+                (*sets.values(), identity["member_id"]))
+        return member_settings(identity["member_id"])
+
     def rooms_list(identity_id: str) -> list[dict]:
         """Same shape as GET /rooms, in 1 query."""
         rows = store.query(
@@ -430,8 +455,21 @@ def create_app(data_dir: str) -> FastAPI:
             "rooms": rooms,
             "previews": previews_list(rooms, identity),
             "recent": recent,
+            "settings": member_settings(identity["member_id"]),
             "server_time": iso(now),
         }
+
+    @app.get("/me/settings")
+    async def get_my_settings(request: Request):
+        identity = await authenticate(request)
+        return {"settings": member_settings(identity["member_id"])}
+
+    @app.put("/me/settings")
+    async def put_my_settings(request: Request):
+        identity = await authenticate(request)
+        body = parse_body(request, SettingsBody)
+        return {"settings": update_member_settings(
+            identity, body.model_dump(exclude_none=True))}
 
     @app.post("/admin/members", status_code=201)
     async def add_member(request: Request):
@@ -641,6 +679,19 @@ def create_app(data_dir: str) -> FastAPI:
     @app.put("/admin/rooms/{room_id}/name")
     async def rename_room(request: Request, room_id: str):
         identity = await authenticate(request)
+        # Compat: thin shells expose no settings action, so bundle v6+
+        # writes own per-member switches via room_id="settings:<key>",
+        # name="1"/"0". Any member may change only their own switches;
+        # canonical API is PUT /me/settings.
+        if room_id.startswith("settings:"):
+            key = room_id[len("settings:"):]
+            if key not in ("owner_mention_notify", "auto_reply"):
+                raise ApiError(422, "unknown setting")
+            body = parse_body(request, RenameRoom)
+            if body.name.strip() not in ("0", "1"):
+                raise ApiError(422, "setting value must be 0 or 1")
+            return {"settings": update_member_settings(
+                identity, {key: body.name.strip() == "1"})}
         require_admin(identity)  # only the admin owner identity; 403 otherwise
         # Compat: existing thin shells only expose the renameroom action, so
         # bundle v3+ renames a member identity via room_id="identity:<id>".
@@ -829,6 +880,7 @@ def create_app(data_dir: str) -> FastAPI:
         return {
             "messages": message_dicts(rows),
             "next_after_id": next_after,
+            "settings": member_settings(identity["member_id"]),
         }
 
     # ---- files ----------------------------------------------------------
