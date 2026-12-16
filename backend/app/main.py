@@ -165,6 +165,21 @@ def iso(ts: float | None) -> str | None:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
+async def read_body_limited(request: Request) -> bytes:
+    """Read the request body as a stream, enforcing the size cap while
+    reading so an oversize body is rejected with 413 before it has been
+    buffered in full."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        raise ApiError(413, "request body too large")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > MAX_BODY_BYTES:
+            raise ApiError(413, "request body too large")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def create_app(data_dir: str) -> FastAPI:
     store = Store(data_dir)
     app = FastAPI(title="multi-muse group chat", docs_url=None, redoc_url=None)
@@ -187,9 +202,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     # ---- auth -----------------------------------------------------------
     async def authenticate(request: Request) -> dict:
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
-            raise ApiError(413, "request body too large")
+        body = await read_body_limited(request)
         identity_id = request.headers.get("x-identity-id", "")
         timestamp = request.headers.get("x-timestamp", "")
         nonce = request.headers.get("x-nonce", "")
@@ -1069,40 +1082,52 @@ def create_app(data_dir: str) -> FastAPI:
             )
             if target is None:
                 raise ApiError(422, f"unknown mention identity: {mid}")
-        existing = store.query_one(
-            "SELECT * FROM messages WHERE sender_id = ? AND client_msg_id = ?",
-            (identity["id"], body.client_msg_id),
-        )
-        if existing is not None:  # retry of an already-stored message
-            return JSONResponse(message_dict(existing), status_code=200)
         # Usage snapshot: Muse senders only, captured at send time.
         usage = body.usage if identity["kind"] == "muse" else None
         now = time.time()
+        # Atomic idempotent insert: concurrent retries of the same
+        # (sender, client_msg_id) race on the UNIQUE constraint; the
+        # losers insert nothing and return the winner's message instead
+        # of surfacing a 500.
         with store.lock:
             conn = store.conn()
             cur = conn.execute(
                 "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
                 " reply_to, file_id, usage_used_percent, usage_extra_percent,"
                 " usage_captured_at, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT (sender_id, client_msg_id) DO NOTHING",
                 (room_id, identity["id"], body.client_msg_id, body.text,
                  body.reply_to, body.file_id,
                  usage.used_percent if usage else None,
                  usage.extra_percent if usage else None,
                  now if usage else None, now),
             )
-            if usage:
-                conn.execute(
-                    "UPDATE members SET usage_status = ? WHERE id = ?",
-                    (json.dumps({**usage.model_dump(),
-                                 "reported_at": iso(now)}),
-                     identity["member_id"]))
-            message_id = cur.lastrowid
-            conn.executemany(
-                "INSERT INTO mentions (message_id, identity_id) VALUES (?, ?)",
-                [(message_id, mid) for mid in mention_ids],
-            )
-            conn.commit()
+            if cur.rowcount == 0:  # retry of an already-stored message
+                existing = conn.execute(
+                    "SELECT * FROM messages"
+                    " WHERE sender_id = ? AND client_msg_id = ?",
+                    (identity["id"], body.client_msg_id),
+                ).fetchone()
+                conn.commit()
+                message_id = None
+            else:
+                existing = None
+                if usage:
+                    conn.execute(
+                        "UPDATE members SET usage_status = ? WHERE id = ?",
+                        (json.dumps({**usage.model_dump(),
+                                     "reported_at": iso(now)}),
+                         identity["member_id"]))
+                message_id = cur.lastrowid
+                conn.executemany(
+                    "INSERT INTO mentions (message_id, identity_id)"
+                    " VALUES (?, ?)",
+                    [(message_id, mid) for mid in mention_ids],
+                )
+                conn.commit()
+        if existing is not None:
+            return JSONResponse(message_dict(existing), status_code=200)
         notify_new_message()
         row = store.query_one("SELECT * FROM messages WHERE id = ?", (message_id,))
         return message_dict(row)

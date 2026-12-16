@@ -1,4 +1,5 @@
 """End-to-end API tests. Keys are generated fresh per run, never stored."""
+import asyncio
 import base64
 import hashlib
 import json
@@ -14,7 +15,9 @@ from fastapi.testclient import TestClient
 from nacl.signing import SigningKey
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from app.main import CHUNK_BYTES, create_app  # noqa: E402
+from app.main import (  # noqa: E402
+    CHUNK_BYTES, MAX_BODY_BYTES, ApiError, create_app, read_body_limited,
+)
 from app.store import Store, create_member  # noqa: E402
 
 
@@ -139,6 +142,60 @@ def test_message_send_dedupe_and_history(env):
     msgs = hist.json()["messages"]
     assert len(msgs) == 1
     assert msgs[0]["mentions"] == [member_muse.id]
+
+
+def test_concurrent_duplicate_submits_are_idempotent(env):
+    # Many simultaneous retries of the same client_msg_id: exactly one
+    # creates the message (201), the rest return it (200), none 500s.
+    payload = {"client_msg_id": "race-1", "text": "same message",
+               "mentions": [env["member_muse"].id]}
+    barrier = threading.Barrier(8)
+    results = []
+
+    def submit():
+        client = TestClient(env["app"])
+        barrier.wait(timeout=10)
+        results.append(call(client, env["admin"], "POST",
+                            "/rooms/lobby/messages", payload))
+
+    threads = [threading.Thread(target=submit) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert all(not t.is_alive() for t in threads)
+    assert sorted(r.status_code for r in results) == [200] * 7 + [201]
+    assert len({r.json()["id"] for r in results}) == 1
+    hist = call(env["client"], env["member"], "GET",
+                "/rooms/lobby/messages?after_id=0&limit=10")
+    msgs = hist.json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["mentions"] == [env["member_muse"].id]
+
+
+def test_oversize_body_rejected_413(env):
+    body = b"x" * (MAX_BODY_BYTES + 1)
+    resp = call(env["client"], env["member"], "POST",
+                "/rooms/lobby/messages", raw=body)
+    assert resp.status_code == 413
+
+
+def test_body_limit_enforced_while_streaming():
+    # The cap must trip mid-stream, without consuming the whole body.
+    consumed = []
+
+    class FakeRequest:
+        headers = {}
+
+        async def stream(self):
+            for i in range(10):
+                consumed.append(i)
+                yield b"x" * (MAX_BODY_BYTES // 4)
+
+    with pytest.raises(ApiError) as excinfo:
+        asyncio.run(read_body_limited(FakeRequest()))
+    assert excinfo.value.status == 413
+    assert len(consumed) == 5  # stopped as soon as the cap was crossed
 
 
 def test_long_poll_mention_wakes(env):
