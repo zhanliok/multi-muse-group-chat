@@ -1,9 +1,9 @@
-/* 多 Muse 群聊界面 bundle v6 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v7 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 6;
+  var BUNDLE_VERSION = 7;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -61,7 +61,8 @@
     recent: {}, /* roomId -> 最新约30条消息（bootstrap 预取，进房间秒显） */
     personasByRoom: {}, /* roomId -> personas（bootstrap 附带时） */
     bootstrapAt: null, noBootstrap: false, /* 旧薄壳无 bootstrap action 时回退旧链 */
-    newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false
+    newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false,
+    selecting: false, selected: {} /* 管理员多选删除：messageId -> 1 */
   };
   var drafts = {};
   try { drafts = JSON.parse(localStorage.getItem('gc_drafts') || '{}'); } catch (e) { drafts = {}; }
@@ -147,6 +148,10 @@
     '.gc-replybar span,.gc-attachbar span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.gc-progress{height:5px;background:#e5e5e5;border-radius:3px;overflow:hidden;margin-bottom:8px}',
     '.gc-progress i{display:block;height:100%;background:#07c160;transition:width .2s}',
+    '.gc-check{flex:none;width:24px;height:24px;border-radius:50%;border:2px solid #ccc;background:#fff;color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;margin-top:8px;cursor:pointer}'+
+    '.gc-check.on{background:#fa5151;border-color:#fa5151}'+
+    '.gc-selectbar{flex:none;display:flex;gap:10px;align-items:center;background:#f7f7f7;border-top:1px solid #ddd;padding:10px 12px calc(10px + var(--gc-bottom-inset))}'+
+    '.gc-selectbar span{flex:1;color:#666;font-size:14px}'+
     '.gc-newbtn{position:absolute;right:14px;bottom:96px;background:#fff;border:1px solid #ddd;border-radius:16px;padding:7px 14px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.12);cursor:pointer;z-index:5}',
     '.gc-chatwrap{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}',
     /* 弹层 */
@@ -477,7 +482,7 @@
 
   /* ---------- 房间聊天 ---------- */
   function openRoom(roomId) {
-    S.roomId = roomId; S.replyTo = null; S.mentions = {}; S.pendingFile = null; S.upload = null; S.newCount = 0; S.noOlder = false;
+    S.roomId = roomId; S.replyTo = null; S.mentions = {}; S.pendingFile = null; S.upload = null; S.newCount = 0; S.noOlder = false; S.selecting = false; S.selected = {};
     S.personas = S.personasByRoom[roomId] || [];
     var cached = (S.recent[roomId] || []).slice();
     S.messages = cached;
@@ -564,6 +569,9 @@
       (S.messages.length ? '' : '<div class="gc-skel" style="width:55%;height:44px;margin:14px 0"></div><div class="gc-skel" style="width:42%;height:44px;margin:14px 0 14px auto"></div><div class="gc-skel" style="width:62%;height:44px;margin:14px 0"></div>') +
       '</div>' +
       '<button class="gc-newbtn" id="gc-newbtn" style="display:none"></button></div>' +
+      '<div class="gc-selectbar" id="gc-selectbar" style="display:none"><span id="gc-selcount"></span>' +
+      '<button class="gc-btn ghost" id="gc-selcancel">取消</button>' +
+      '<button class="gc-btn danger" id="gc-seldel">删除</button></div>' +
       '<div class="gc-inputbar"><div id="gc-bars"></div><div class="gc-inputrow">' +
       '<button class="gc-iconbtn" id="gc-at" title="@某人">@</button>' +
       '<textarea id="gc-text" rows="1" placeholder="发消息…"></textarea>' +
@@ -585,6 +593,12 @@
     root.querySelector('#gc-attach').onclick = function () { fileInput.click(); };
     fileInput.onchange = function () { if (fileInput.files[0]) uploadFile(fileInput.files[0]); fileInput.value = ''; };
     root.querySelector('#gc-newbtn').onclick = function () { S.newCount = 0; renderMessages(true); markRead(); };
+    root.querySelector('#gc-selcancel').onclick = function () { exitSelect(); };
+    root.querySelector('#gc-seldel').onclick = function () {
+      var ids = Object.keys(S.selected).map(Number);
+      if (!ids.length) { toast('先勾选要删除的消息'); return; }
+      confirmDeleteMessages(ids);
+    };
     var box = root.querySelector('#gc-msgs');
     box.addEventListener('scroll', function () {
       if (box.scrollTop < 60) loadOlder();
@@ -644,6 +658,7 @@
       var auto = m.auto_reply || m.autoReply || m.is_auto_reply;
       var name = displayName(senderId, m.sender_display_name || m.senderDisplayName);
       html += '<div class="gc-msg' + (me ? ' me' : '') + '" data-mid="' + m.id + '">' +
+        (S.selecting ? '<div class="gc-check' + (S.selected[m.id] ? ' on' : '') + '" data-check="' + m.id + '">' + (S.selected[m.id] ? '✓' : '') + '</div>' : '') +
         '<div class="gc-ava ' + (isMuse ? 'muse' : 'owner') + '" data-ava="' + esc(senderId) + '" data-name="' + esc(name) + '">' + esc(String(name).slice(0, 1)) + '</div>' +
         '<div class="gc-bubblewrap"><div class="gc-sender">' + esc(name) +
         (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') + '</div>' +
@@ -658,7 +673,14 @@
     });
     box.innerHTML = html;
     box.querySelectorAll('[data-ava]').forEach(function (el) {
-      el.onclick = function () { insertMention(el.getAttribute('data-ava'), el.getAttribute('data-name')); };
+      el.onclick = function () { if (!S.selecting) insertMention(el.getAttribute('data-ava'), el.getAttribute('data-name')); };
+    });
+    if (S.selecting) box.querySelectorAll('[data-mid]').forEach(function (el) {
+      el.onclick = function () {
+        var id = +el.getAttribute('data-mid');
+        if (S.selected[id]) delete S.selected[id]; else S.selected[id] = 1;
+        renderMessages(false); updateSelectBar();
+      };
     });
     box.querySelectorAll('[data-bubble]').forEach(function (el) { bindLongPress(el, +el.getAttribute('data-bubble')); });
     box.querySelectorAll('[data-file]').forEach(function (el) { loadFileBox(el, el.getAttribute('data-file')); });
@@ -668,9 +690,55 @@
   }
   function bindLongPress(el, mid) {
     var timer = null;
-    el.addEventListener('pointerdown', function () { timer = setTimeout(function () { openMsgMenu(mid); }, 500); });
+    el.addEventListener('pointerdown', function () { if (S.selecting) return; timer = setTimeout(function () { openMsgMenu(mid); }, 500); });
     ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) { el.addEventListener(ev, function () { clearTimeout(timer); }); });
-    el.addEventListener('contextmenu', function (e) { e.preventDefault(); openMsgMenu(mid); });
+    el.addEventListener('contextmenu', function (e) { e.preventDefault(); if (!S.selecting) openMsgMenu(mid); });
+  }
+  function updateSelectBar() {
+    var bar = root.querySelector('#gc-selectbar'); if (!bar) return;
+    bar.style.display = S.selecting ? '' : 'none';
+    var n = Object.keys(S.selected).length;
+    var c = root.querySelector('#gc-selcount');
+    if (c) c.textContent = '已选 ' + n + ' 条';
+    var d = root.querySelector('#gc-seldel');
+    if (d) d.textContent = '删除' + (n ? '（' + n + '）' : '');
+  }
+  function exitSelect() { S.selecting = false; S.selected = {}; updateSelectBar(); renderMessages(false); }
+  /* 删除走两次确认：先 bundle 红色确认，再薄壳原生敏感确认（复用
+     removemember 通道编码目标，旧薄壳无需更新；服务端仅管理员可删）。 */
+  function confirmSheet(title, detail, okText) {
+    return new Promise(function (resolve) {
+      var sh = sheet('<h2>' + esc(title) + '</h2><p class="hint">' + esc(detail) + '</p>' +
+        '<div style="display:flex;gap:10px;padding:12px 16px 0"><button class="gc-btn ghost" data-act="cancel" style="flex:1">取消</button>' +
+        '<button class="gc-btn danger" data-act="ok" style="flex:2">' + esc(okText) + '</button></div>');
+      sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(false); };
+      sh.q('[data-act=ok]').onclick = function () { sh.close(); resolve(true); };
+    });
+  }
+  function confirmDeleteMessages(ids) {
+    if (!isAdmin() || !ids.length) return;
+    confirmSheet('删除 ' + ids.length + ' 条消息？',
+      '删除后所有成员都看不到这些消息，附件文件一并删除，不能恢复。', '继续删除').then(function (ok) {
+      if (!ok) return;
+      return confirmSensitive('deletemessages', '再次确认删除消息',
+        '确定删除选中的 ' + ids.length + ' 条聊天记录？此操作不能恢复。',
+        'removemember',
+        { memberId: 'messages:' + S.roomId + ':' + ids.join(','),
+          member_id: 'messages:' + S.roomId + ':' + ids.join(',') })
+        .then(function (r) {
+          if (r && r.cancelled) return;
+          var gone = {};
+          ids.forEach(function (id) { gone[id] = 1; });
+          S.messages = S.messages.filter(function (m) { return !gone[m.id]; });
+          if (S.replyTo && gone[S.replyTo.id]) { S.replyTo = null; renderBars(); }
+          S.selecting = false; S.selected = {}; updateSelectBar();
+          syncRecent(S.roomId);
+          if (!S.messages.length) S.recent[S.roomId] = [];
+          renderMessages(false);
+          toast('已删除 ' + ids.length + ' 条');
+          return backgroundRefresh();
+        });
+    }).catch(function (e) { toast(errText(e)); });
   }
   function openMsgMenu(mid) {
     var m = msgById(mid); if (!m) return;
@@ -679,6 +747,8 @@
       (m.text ? '<button class="gc-menuitem" data-a="copy">复制</button>' : '') +
       '<button class="gc-menuitem" data-a="quote">引用回复</button>' +
       '<button class="gc-menuitem" data-a="at">@' + esc(name) + '</button>' +
+      (isAdmin() ? '<button class="gc-menuitem" data-a="select">多选删除</button>' +
+        '<button class="gc-menuitem danger" data-a="delete">删除</button>' : '') +
       '<button class="gc-menuitem" data-a="cancel">取消</button>');
     sh.qa('[data-a]').forEach(function (b) {
       b.onclick = function () {
@@ -688,6 +758,11 @@
           else toast('此环境不支持复制');
         } else if (a === 'quote') { S.replyTo = m; renderBars(); var ta = root.querySelector('#gc-text'); if (ta) ta.focus(); }
         else if (a === 'at') insertMention(m.sender_id, name);
+        else if (a === 'delete') confirmDeleteMessages([mid]);
+        else if (a === 'select') {
+          S.selecting = true; S.selected = {}; S.selected[mid] = 1;
+          updateSelectBar(); renderMessages(false);
+        }
       };
     });
   }
@@ -851,7 +926,12 @@
         '<div class="gc-sub">' + esc(p.persona_name || p.personaName || '未设人设') + (p.persona_text || p.personaText ? '：' + esc(String(p.persona_text || p.personaText).slice(0, 60)) : '') + '</div></div>' +
         (isAdmin() ? '<button class="gc-btn ghost" data-persona="' + esc(mu.id) + '">编辑</button>' : '') + '</div>';
     });
-    html += '</div><div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+    html += '</div>';
+    if (isAdmin() && S.roomId !== 'lobby' && S.rooms.length > 1) {
+      html += '<div class="gc-sec"><button class="gc-btn danger block" id="gc-delroom">删除房间</button>' +
+        '<p class="hint" style="margin:0 16px 12px;color:#888;font-size:13px">删除后本房间全部聊天记录、附件和人设一并删除，不能恢复。大厅不能删除。</p></div>';
+    }
+    html += '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
     root.innerHTML = html;
     root.querySelector('#gc-back').onclick = function () { openRoom(S.roomId); };
     var rn = root.querySelector('#gc-rename');
@@ -862,6 +942,28 @@
           toast('已改名'); return loadRooms().then(renderRoomSettings);
         }).catch(function (e) { toast(errText(e)); });
       });
+    };
+    var delRoom = root.querySelector('#gc-delroom');
+    if (delRoom) delRoom.onclick = function () {
+      /* 两次确认：先输入房间名，再薄壳原生敏感确认。 */
+      formSheet('删除房间', '删除「' + (room.name || '房间') + '」后全部聊天记录、附件和人设一并删除，不能恢复。输入房间名确认：',
+        [{ key: 'name', label: '房间名', placeholder: room.name || '' }], '继续删除').then(function (v) {
+        if (!v) return;
+        if (v.name !== (room.name || '')) { toast('房间名不一致，已取消删除'); return; }
+        return confirmSensitive('deleteroom', '再次确认删除房间',
+          '确定删除房间「' + (room.name || '房间') + '」？全部聊天记录将一并删除，不能恢复。',
+          'removemember',
+          { memberId: 'room:' + S.roomId, member_id: 'room:' + S.roomId })
+          .then(function (r) {
+            if (r && r.cancelled) return;
+            var goneId = S.roomId;
+            S.rooms = S.rooms.filter(function (x) { return x.id !== goneId; });
+            delete S.previews[goneId]; delete S.recent[goneId];
+            delete S.personasByRoom[goneId]; delete drafts[goneId];
+            toast('房间已删除');
+            return refreshHome();
+          });
+      }).catch(function (e) { toast(errText(e)); });
     };
     root.querySelector('#gc-savesummary').onclick = function () {
       var summary = root.querySelector('#gc-summary').value.trim();

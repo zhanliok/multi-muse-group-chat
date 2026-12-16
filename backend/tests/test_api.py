@@ -721,3 +721,121 @@ def test_settings_via_renameroom_compat_channel(env):
     resp = call(client, member, "PUT", "/admin/rooms/lobby/name",
                 {"name": "x"})
     assert resp.status_code == 403
+
+
+def _send(env, who, room, cid, text, mentions=None, reply_to=None, file_id=None):
+    payload = {"client_msg_id": cid, "text": text}
+    if mentions:
+        payload["mentions"] = mentions
+    if reply_to:
+        payload["reply_to"] = reply_to
+    if file_id:
+        payload["file_id"] = file_id
+    resp = call(env["client"], who, "POST", f"/rooms/{room}/messages", payload)
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+def test_delete_messages_admin_only_and_history(env):
+    client, admin = env["client"], env["admin"]
+    m1 = _send(env, env["member"], "lobby", "d-1", "删我",
+               mentions=[admin.id])
+    m2 = _send(env, admin, "lobby", "d-2", "留我", reply_to=m1)
+    path = "/admin/rooms/lobby/messages/delete"
+    for who in (env["member"], env["member_muse"], env["admin_muse"]):
+        assert call(client, who, "POST", path,
+                    {"message_ids": [m1]}).status_code == 403
+    resp = call(client, admin, "POST", path, {"message_ids": [m1, 999999]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] == [m1]
+    assert resp.json()["missing"] == [999999]
+    hist = call(client, admin, "GET",
+                "/rooms/lobby/messages?after_id=0&limit=10").json()["messages"]
+    assert [m["id"] for m in hist] == [m2]
+    assert hist[0]["reply_to"] is None  # quote link cleared, text kept
+    store = Store(env["data_dir"])
+    assert store.query(
+        "SELECT * FROM mentions WHERE message_id = ?", (m1,)) == []
+    rows = store.query(
+        "SELECT * FROM audit_log WHERE action = 'messages_delete'")
+    assert len(rows) == 1 and "删我" not in rows[0]["detail"]
+    # deleting nothing / bad ids
+    assert call(client, admin, "POST", path,
+                {"message_ids": [424242]}).status_code == 404
+    assert call(client, admin, "POST", path,
+                {"message_ids": []}).status_code == 422
+
+
+def test_delete_message_with_attachment_removes_file(env):
+    file_id, _ = upload_file(env, b"\x89PNG-delete-me")
+    mid = _send(env, env["member"], "lobby", "d-file", "", file_id=file_id)
+    resp = call(env["client"], env["admin"], "POST",
+                "/admin/rooms/lobby/messages/delete",
+                {"message_ids": [mid]})
+    assert resp.status_code == 200, resp.text
+    assert call(env["client"], env["admin"], "GET",
+                f"/files/{file_id}/meta").status_code == 404
+    assert not os.path.exists(
+        os.path.join(env["data_dir"], "files", file_id))
+
+
+def test_delete_room_admin_only_lobby_protected(env):
+    client, admin = env["client"], env["admin"]
+    room = call(client, admin, "POST", "/rooms", {"name": "临时房"})
+    room_id = room.json()["id"]
+    _send(env, env["member"], room_id, "r-1", "房内消息",
+          mentions=[admin.id])
+    assert call(client, admin, "PUT",
+                f"/admin/rooms/{room_id}/personas/{env['member_muse'].id}",
+                {"nickname": "临时昵称"}).status_code == 200
+    call(client, env["member"], "PUT", f"/rooms/{room_id}/read",
+         {"last_read_id": 1})
+    for who in (env["member"], env["member_muse"], env["admin_muse"]):
+        assert call(client, who, "DELETE",
+                    f"/admin/rooms/{room_id}").status_code == 403
+    # lobby protected even though other rooms exist
+    resp = call(client, admin, "DELETE", "/admin/rooms/lobby")
+    assert resp.status_code == 400
+    assert "lobby" in resp.json()["detail"]
+    resp = call(client, admin, "DELETE", f"/admin/rooms/{room_id}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["messages_deleted"] == 1
+    rooms = call(client, admin, "GET", "/rooms").json()["rooms"]
+    assert [r["id"] for r in rooms] == ["lobby"]
+    assert call(client, admin, "GET",
+                f"/rooms/{room_id}/messages").status_code == 404
+    store = Store(env["data_dir"])
+    for table in ("messages", "personas", "read_cursors"):
+        assert store.query(
+            f"SELECT * FROM {table} WHERE room_id = ?", (room_id,)) == []
+    assert store.query("SELECT * FROM mentions") == []
+    rows = store.query("SELECT * FROM audit_log WHERE action = 'room_delete'")
+    assert len(rows) == 1 and "房内消息" not in rows[0]["detail"]
+    # now lobby is also the last room
+    assert call(client, admin, "DELETE",
+                "/admin/rooms/lobby").status_code == 400
+    assert call(client, admin, "DELETE",
+                "/admin/rooms/nope").status_code == 404
+
+
+def test_delete_via_removemember_compat_channel(env):
+    client, admin = env["client"], env["admin"]
+    room = call(client, admin, "POST", "/rooms", {"name": "兼容房"})
+    room_id = room.json()["id"]
+    mid = _send(env, admin, room_id, "c-1", "兼容删消息")
+    keep = _send(env, admin, room_id, "c-2", "保留")
+    path = f"/admin/members/messages:{room_id}:{mid}"
+    assert call(client, env["member"], "DELETE", path).status_code == 403
+    resp = call(client, admin, "DELETE", path)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] == [mid]
+    hist = call(client, admin, "GET",
+                f"/rooms/{room_id}/messages").json()["messages"]
+    assert [m["id"] for m in hist] == [keep]
+    resp = call(client, admin, "DELETE", f"/admin/members/room:{room_id}")
+    assert resp.status_code == 200, resp.text
+    rooms = call(client, admin, "GET", "/rooms").json()["rooms"]
+    assert [r["id"] for r in rooms] == ["lobby"]
+    # lobby via compat channel still protected
+    assert call(client, admin, "DELETE",
+                "/admin/members/room:lobby").status_code == 400

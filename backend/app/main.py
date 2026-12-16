@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from collections import defaultdict, deque
 
@@ -104,6 +105,10 @@ class TransferAdminBody(BaseModel):
     target_identity_id: str | None = None
     member_id: str | None = None
     confirm: bool = False
+
+
+class DeleteMessagesBody(BaseModel):
+    message_ids: list[int] = Field(min_length=1, max_length=200)
 
 
 class SettingsBody(BaseModel):
@@ -421,6 +426,94 @@ def create_app(data_dir: str) -> FastAPI:
     async def healthz():
         return {"status": "ok"}
 
+    # ---- admin deletion -------------------------------------------------
+    def cleanup_files(file_ids) -> None:
+        """Delete file rows/dirs no longer referenced by any message."""
+        for fid in sorted({f for f in file_ids if f}):
+            ref = store.query_one(
+                "SELECT COUNT(*) AS c FROM messages WHERE file_id = ?", (fid,))
+            if ref and ref["c"]:
+                continue
+            with store.lock:
+                conn = store.conn()
+                conn.execute("DELETE FROM file_chunks WHERE file_id = ?", (fid,))
+                conn.execute("DELETE FROM files WHERE id = ?", (fid,))
+                conn.commit()
+            shutil.rmtree(os.path.join(store.files_dir, fid),
+                          ignore_errors=True)
+
+    def delete_messages(identity: dict, room_id: str,
+                        message_ids: list[int]) -> dict:
+        get_room(room_id)
+        ids = list(dict.fromkeys(int(i) for i in message_ids))
+        if not ids or len(ids) > 200 or any(i <= 0 for i in ids):
+            raise ApiError(422, "message_ids must be 1-200 positive ids")
+        placeholders = ",".join("?" * len(ids))
+        rows = store.query(
+            "SELECT id, file_id FROM messages"
+            f" WHERE room_id = ? AND id IN ({placeholders})",
+            (room_id, *ids))
+        found = [r["id"] for r in rows]
+        if not found:
+            raise ApiError(404, "no such messages in this room")
+        file_ids = [r["file_id"] for r in rows]
+        ph = ",".join("?" * len(found))
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                f"DELETE FROM mentions WHERE message_id IN ({ph})",
+                tuple(found))
+            # Replies to deleted messages keep their text, lose the quote link.
+            conn.execute(
+                f"UPDATE messages SET reply_to = NULL WHERE reply_to IN ({ph})",
+                tuple(found))
+            conn.execute(
+                f"DELETE FROM messages WHERE room_id = ? AND id IN ({ph})",
+                (room_id, *found))
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+                " action, detail, created_at)"
+                " VALUES (?, NULL, 'messages_delete', ?, ?)",
+                (identity["id"],
+                 f"room {room_id} count {len(found)} ids {found}",
+                 time.time()))
+            conn.commit()
+        cleanup_files(file_ids)
+        return {"room_id": room_id, "deleted": found,
+                "missing": [i for i in ids if i not in found]}
+
+    def delete_room(identity: dict, room_id: str) -> dict:
+        room = get_room(room_id)
+        count = store.query_one("SELECT COUNT(*) AS c FROM rooms")["c"]
+        if room_id == "lobby" or count <= 1:
+            raise ApiError(400, "cannot delete the lobby / last room")
+        rows = store.query(
+            "SELECT id, file_id FROM messages WHERE room_id = ?", (room_id,))
+        msg_ids = [r["id"] for r in rows]
+        file_ids = [r["file_id"] for r in rows]
+        with store.lock:
+            conn = store.conn()
+            if msg_ids:
+                ph = ",".join("?" * len(msg_ids))
+                conn.execute(
+                    f"DELETE FROM mentions WHERE message_id IN ({ph})",
+                    tuple(msg_ids))
+            conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
+            conn.execute("DELETE FROM personas WHERE room_id = ?", (room_id,))
+            conn.execute(
+                "DELETE FROM read_cursors WHERE room_id = ?", (room_id,))
+            conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+                " action, detail, created_at)"
+                " VALUES (?, NULL, 'room_delete', ?, ?)",
+                (identity["id"],
+                 f"room {room_id} name {room['name']!r}"
+                 f" messages {len(msg_ids)}", time.time()))
+            conn.commit()
+        cleanup_files(file_ids)
+        return {"deleted_room": room_id, "messages_deleted": len(msg_ids)}
+
     # ---- members --------------------------------------------------------
     @app.get("/members")
     async def list_members(request: Request):
@@ -486,6 +579,23 @@ def create_app(data_dir: str) -> FastAPI:
     async def remove_member(request: Request, member_id: str):
         identity = await authenticate(request)
         require_admin(identity)
+        # Compat: existing thin shells only expose removemember as a
+        # sensitive (native-confirm) action, so bundle v7+ deletes via
+        # member_id="room:<room_id>" / "messages:<room_id>:<id,id,...>".
+        # Same admin check; canonical APIs are DELETE /admin/rooms/{id}
+        # and POST /admin/rooms/{id}/messages/delete.
+        if member_id.startswith("room:"):
+            return delete_room(identity, member_id[len("room:"):])
+        if member_id.startswith("messages:"):
+            rest = member_id[len("messages:"):]
+            room_id, sep, id_list = rest.rpartition(":")
+            if not sep or not room_id:
+                raise ApiError(422, "bad messages delete target")
+            try:
+                ids = [int(x) for x in id_list.split(",") if x]
+            except ValueError:
+                raise ApiError(422, "bad message id list")
+            return delete_messages(identity, room_id, ids)
         if member_id == identity["member_id"]:
             raise ApiError(400, "admin cannot remove themselves")
         target = store.query_one(
@@ -718,6 +828,19 @@ def create_app(data_dir: str) -> FastAPI:
             )
             conn.commit()
         return {"id": room_id, "name": name, "previous_name": old_name}
+
+    @app.delete("/admin/rooms/{room_id}")
+    async def admin_delete_room(request: Request, room_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        return delete_room(identity, room_id)
+
+    @app.post("/admin/rooms/{room_id}/messages/delete")
+    async def admin_delete_messages(request: Request, room_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, DeleteMessagesBody)
+        return delete_messages(identity, room_id, body.message_ids)
 
     @app.get("/rooms/{room_id}/summary")
     async def get_summary(request: Request, room_id: str):

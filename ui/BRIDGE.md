@@ -60,7 +60,7 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 敏感操作**只能**走这里，bundle 绝不直接 `call` 以下 action（构建脚本强制检查）：
 
 - `addmember`：args `{displayName,ownerName,ownerPubkey,museName,musePubkey}`
-- `removemember`：args `{memberId}`
+- `removemember`：args `{memberId}`；bundle v7+ 删除房间/消息复用此敏感通道编码目标：`memberId="room:<roomId>"` 删房间、`memberId="messages:<roomId>:<id,id,...>"` 删消息（薄壳原样转发 `DELETE /admin/members/{memberId}`，服务端仅管理员可删；旧薄壳无需更新）。删除前 bundle 先做第一次确认（删房间须输入房间名），原生弹窗为第二次确认
 - `transferadmin`：args `{targetIdentityId,confirm:true}`
 - `setconfig`：args `{serverUrl,identityId,privateKey}`（privateKey 可空=不改）
 - `clearconfig`：args `{}`

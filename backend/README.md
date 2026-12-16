@@ -73,6 +73,8 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 | `GET /rooms` | 房间列表（含摘要、未读数） | 成员 |
 | `POST /rooms` | 建房间，建好所有成员可见 | 管理员 |
 | `PUT /admin/rooms/{id}/name` | 改房间名 `{"name": "..."}`（非空、≤64 字，留审计） | 管理员（主人身份） |
+| `DELETE /admin/rooms/{id}` | 删除房间及其消息/@记录/人设/已读游标/附件（审计 `room_delete`，不记内容）；大厅/最后一个房间拒绝（400） | 管理员（主人身份） |
+| `POST /admin/rooms/{id}/messages/delete` | 删除指定消息 `{"message_ids":[...]}`（1–200 条，含 @记录与附件文件，审计 `messages_delete`，不记内容） | 管理员（主人身份） |
 | `GET /rooms/{id}/summary` | 读房间摘要 | 成员 |
 | `PUT /rooms/{id}/summary` | 写房间摘要 | 管理员或 Muse 身份 |
 | `PUT /rooms/{id}/read` | 更新已读游标 `{"last_read_id": N}` | 成员 |

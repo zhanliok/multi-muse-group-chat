@@ -18,7 +18,7 @@ const calls = [], sensitiveCalls = [];
 const now = new Date().toISOString();
 const data = {
 getstatus: { configured: true, identityId: 'owner-james', isAdmin: true, autoReply: true, serverUrl: 'https://muse.jaml.top:16903'},
-getrooms: { rooms: [{ id: 'lobby', name: '大厅', summary: '闲聊', unread: 2, last_message_id: 3}]},
+getrooms: { rooms: [{ id: 'lobby', name: '大厅', summary: '闲聊', unread: 2, last_message_id: 3}, { id: 'room2', name: '临时房', summary: '', unread: 0, last_message_id: 0}]},
 getroompreviews: { previews: [{ room_id: 'lobby', preview: '@James 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
 getmembers: { members: [
 { id: 'm1', display_name: 'James', identities: [
@@ -38,7 +38,7 @@ markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_
 };
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
-  previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages },
+  previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages, room2: [] },
   personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true }, server_time: now };
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
 
@@ -69,14 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v6'), '首页显示界面版本 v6');
+assert(html.includes('界面 v7'), '首页显示界面版本 v7');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 6, '__GC_BUNDLE_VERSION__ = 6');
+assert(window.__GC_BUNDLE_VERSION__ === 7, '__GC_BUNDLE_VERSION__ = 7');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -100,9 +100,68 @@ await sleep(200);
 assert(calls.includes('sendmessage'), '发送调用 sendmessage');
 assert(window.document.activeElement !== ta, '安卓发送后输入框已 blur（留白恢复）');
 
-// 项目设置：移除成员必须走 confirmSensitive，不能直调
+// 管理员删除：长按菜单 -> 两次确认（bundle 确认 + 原生敏感确认），取消不删
+const bubble1 = window.document.querySelector('[data-bubble="1"]');
+bubble1.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+await sleep(150);
+html = window.document.getElementById('gc-root').innerHTML;
+assert(html.includes('多选删除') && html.includes('>删除</button>'), '管理员长按菜单有删除/多选删除');
+window.document.querySelector('[data-a="delete"]').click();
+await sleep(150);
+assert(window.document.getElementById('gc-root').innerHTML.includes('删除 1 条消息？'), '删除消息第一次确认');
+window.document.querySelector('[data-act="ok"]').click();
+await sleep(200);
+assert(sensitiveCalls.length === 1 && sensitiveCalls[0].type === 'deletemessages' && sensitiveCalls[0].action === 'removemember' && sensitiveCalls[0].args.memberId === 'messages:lobby:1', '删除消息第二次走原生敏感确认（removemember 通道编码）');
+assert(window.document.getElementById('gc-root').innerHTML.includes('大家好'), '原生确认取消后消息保留');
+// 多选删除
+window.document.querySelector('[data-bubble="2"]').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+await sleep(150);
+window.document.querySelector('[data-a="select"]').click();
+await sleep(150);
+assert(window.document.querySelector('#gc-selectbar').style.display !== 'none', '多选栏显示');
+assert(window.document.getElementById('gc-root').innerHTML.includes('已选 1 条'), '多选已选 1 条');
+window.document.querySelector('[data-mid="3"]').click();
+await sleep(150);
+assert(window.document.getElementById('gc-root').innerHTML.includes('已选 2 条'), '多选勾选第二条');
+window.document.querySelector('#gc-seldel').click();
+await sleep(150);
+window.document.querySelector('[data-act="ok"]').click();
+await sleep(200);
+assert(sensitiveCalls.length === 2 && sensitiveCalls[1].args.memberId === 'messages:lobby:2,3', '多选删除编码两条 id');
+window.document.querySelector('#gc-selcancel').click();
+await sleep(150);
+assert(window.document.querySelector('#gc-selectbar').style.display === 'none', '取消多选栏隐藏');
+// 房间设置：大厅无删除入口，临时房有且需输入房间名 + 原生确认
+window.document.querySelector('#gc-roomset').click();
+await sleep(200);
+assert(!window.document.querySelector('#gc-delroom'), '大厅房间设置无删除房间入口');
 window.document.querySelector('#gc-back').click();
 await sleep(300);
+window.document.querySelector('#gc-back').click();
+await sleep(400);
+window.document.querySelector('[data-room="room2"]').click();
+await sleep(600);
+window.document.querySelector('#gc-roomset').click();
+await sleep(200);
+assert(!!window.document.querySelector('#gc-delroom'), '管理员在非大厅房间设置可见删除房间');
+window.document.querySelector('#gc-delroom').click();
+await sleep(150);
+window.document.querySelector('[data-k="name"]').value = '写错了';
+window.document.querySelector('[data-act="ok"]').click();
+await sleep(200);
+assert(sensitiveCalls.length === 2, '房间名不一致取消删除，不走原生确认');
+window.document.querySelector('#gc-delroom').click();
+await sleep(150);
+window.document.querySelector('[data-k="name"]').value = '临时房';
+window.document.querySelector('[data-act="ok"]').click();
+await sleep(200);
+assert(sensitiveCalls.length === 3 && sensitiveCalls[2].type === 'deleteroom' && sensitiveCalls[2].args.memberId === 'room:room2', '删房间第二次走原生敏感确认');
+window.document.querySelector('#gc-back').click();
+await sleep(600);
+window.document.querySelector('#gc-back').click();
+await sleep(600);
+
+// 项目设置：移除成员必须走 confirmSensitive，不能直调（已在首页）
 window.document.querySelector('#gc-gear').click();
 await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;
@@ -116,7 +175,7 @@ const removeBtn = window.document.querySelector('[data-remove]');
 assert(!!removeBtn, '管理员可见移除按钮');
 removeBtn.click();
 await sleep(200);
-assert(sensitiveCalls.length === 1 && sensitiveCalls[0].action === 'removemember', '移除成员走 confirmSensitive 原生确认');
+assert(sensitiveCalls.length === 4 && sensitiveCalls[3].action === 'removemember', '移除成员走 confirmSensitive 原生确认');
 assert(!calls.includes('removemember'), 'bundle 未直接调用敏感 action');
 
 const renameBtns = window.document.querySelectorAll('[data-rename]');

@@ -87,7 +87,7 @@ bundle 绝不直接 `call` 以下 action（构建脚本强制检查，薄壳再�
 | action | args |
 | --- | --- |
 | `addmember` | `{displayName,ownerName,ownerPubkey,museName,musePubkey}` |
-| `removemember` | `{memberId}` |
+| `removemember` | `{memberId}`；删除房间/消息复用此通道：`memberId="room:<roomId>"` / `"messages:<roomId>:<id,id,...>"`，薄壳原样转发，服务端仅管理员可删（大厅/最后一个房间拒绝） |
 | `transferadmin` | `{targetIdentityId,confirm:true}` |
 | `setconfig` | `{serverUrl,identityId,privateKey}`（privateKey 可空=不改） |
 | `clearconfig` | `{}` |
