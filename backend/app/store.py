@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS members (
     report_failure INTEGER NOT NULL DEFAULT 1,
     daily_digest INTEGER NOT NULL DEFAULT 0,
     archive_status TEXT,
+    usage_status TEXT,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS identities (
@@ -76,6 +77,9 @@ CREATE TABLE IF NOT EXISTS messages (
     text TEXT NOT NULL DEFAULT '',
     reply_to INTEGER,
     file_id TEXT REFERENCES files(id),
+    usage_used_percent REAL,
+    usage_extra_percent REAL,
+    usage_captured_at REAL,
     created_at REAL NOT NULL,
     UNIQUE (sender_id, client_msg_id)
 );
@@ -178,6 +182,13 @@ class Store:
                              " daily_digest INTEGER NOT NULL DEFAULT 0")
             if "archive_status" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN archive_status TEXT")
+            if "usage_status" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN usage_status TEXT")
+            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+            for col in ("usage_used_percent", "usage_extra_percent",
+                        "usage_captured_at"):
+                if col not in msg_cols:
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {col} REAL")
             conn.execute(
                 "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?, ?, ?)",
                 (LOBBY_ID, "大厅", time.time()),

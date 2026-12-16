@@ -23,14 +23,14 @@ getroompreviews: { previews: [{ room_id: 'lobby', preview: '@James 看看这个'
 getmembers: { members: [
 { id: 'm1', display_name: 'James', identities: [
 { id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: []},
-{ id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: []}]},
+{ id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now }}]},
 { id: 'm2', display_name: '成员', identities: [
 { id: 'owner-test', kind: 'owner', display_name: '主人', is_admin: false, online: false, personas: []},
-{ id: 'muse-test', kind: 'muse', display_name: '测试 Muse', is_admin: false, online: true, personas: []}]},
+{ id: 'muse-test', kind: 'muse', display_name: '测试 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: new Date(Date.now()-3*3600e3).toISOString() }}]},
 ]},
 getmessages: { messages: [
 { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '大家好，这是一条很长的被引用消息，用来验证引用条只显示前三十个字左右，不会把全文都贴出来占满聊天记录', mentions: [], reply_to: null, file_id: null, created_at: now},
-{ id: 2, room_id: 'lobby', sender_id: 'muse-james', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true},
+{ id: 2, room_id: 'lobby', sender_id: 'muse-james', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true, usage: { used_percent: 50, extra_percent: 0, captured_at: now }},
 { id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@James 看看这个', mentions: ['owner-james'], reply_to: null, file_id: null, created_at: now},
 ]},
 getpersonas: { personas: [{ muse_identity_id: 'muse-james', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
@@ -69,14 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v9'), '首页显示界面版本 v9');
+assert(html.includes('界面 v10'), '首页显示界面版本 v10');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 9, '__GC_BUNDLE_VERSION__ = 8');
+assert(window.__GC_BUNDLE_VERSION__ === 10, '__GC_BUNDLE_VERSION__ = 10');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -85,10 +85,18 @@ await sleep(500);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大家好') && html.includes('自动回复'), '房间渲染消息与自动回复标识');
 assert(html.includes('阿詹的 Muse'), '房间显示人设昵称');
+assert(html.includes('· 50% · 额外 0%'), 'Muse 回复昵称旁显示当时用量快照');
 assert(html.includes('at me'), '@我 高亮');
 assert(html.includes('gc-quote'), '引用消息渲染');
 assert(html.includes('…') && !html.includes('占满聊天记录</div>'), '引用条截断约 30 字不贴全文');
 assert(window.document.querySelector('#gc-text'), '输入框存在');
+window.document.querySelector('#gc-at').click();
+await sleep(150);
+html = window.document.getElementById('gc-root').innerHTML;
+assert(html.includes('用量剩余 45% · 额外剩余 99%') || html.includes('用量数据已过期'), '@ 浮层 Muse 旁显示用量剩余/过期标注');
+assert(html.includes('用量数据已过期'), '@ 浮层过期用量标注（测试 Muse 3 小时前）');
+window.document.querySelector('.gc-mask').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(100);
 assert(calls.includes('markread'), '进房间后 markread');
 assert(cssText.includes('#gc-root.gc-android .gc-bar{padding-top:4px'), '安卓标题行顶部收紧');
 // 安卓发送后 blur：恢复底部导航留白，输入栏不沉到导航键下
@@ -173,6 +181,7 @@ html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('项目设置') && html.includes('管理员'), '项目设置渲染成员与管理员标识');
 assert(html.includes('提醒设置') && !html.includes('@我时私下提醒'), '项目设置只留提醒设置跳转行');
 assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
+assert(html.includes('用量 剩余 40% · 额外剩余 100%'), '成员列表显示 Muse 最新用量剩余');
 window.document.querySelector('#gc-notify-link').click();
 await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;

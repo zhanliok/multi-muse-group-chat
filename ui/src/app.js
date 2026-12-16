@@ -1,9 +1,9 @@
-/* 多 Muse 群聊界面 bundle v7 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v10 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 9;
+  var BUNDLE_VERSION = 10;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -76,8 +76,8 @@
   function identityMap() {
     var m = {};
     S.members.forEach(function (mem) {
-      arr(mem, ['identities']).forEach(function (i) { m[i.id] = { id: i.id, kind: i.kind, name: i.display_name || i.displayName || i.name || i.id, memberId: mem.id, online: i.online, isAdmin: i.is_admin || i.isAdmin, personas: i.personas || [] }; });
-      if (mem.kind) m[mem.id] = { id: mem.id, kind: mem.kind, name: mem.display_name || mem.displayName || mem.name || mem.id, memberId: mem.member_id || mem.memberId, online: mem.online, isAdmin: mem.is_admin || mem.isAdmin, personas: mem.personas || [] };
+      arr(mem, ['identities']).forEach(function (i) { m[i.id] = { id: i.id, kind: i.kind, name: i.display_name || i.displayName || i.name || i.id, memberId: mem.id, online: i.online, isAdmin: i.is_admin || i.isAdmin, personas: i.personas || [], usage: i.usage || mem.usage || null }; });
+      if (mem.kind) m[mem.id] = { id: mem.id, kind: mem.kind, name: mem.display_name || mem.displayName || mem.name || mem.id, memberId: mem.member_id || mem.memberId, online: mem.online, isAdmin: mem.is_admin || mem.isAdmin, personas: mem.personas || [], usage: mem.usage || null };
     });
     return m;
   }
@@ -88,6 +88,19 @@
   function displayName(id, fallback) {
     var nick = personaNick(id); if (nick) return nick;
     var m = identityMap()[id]; return (m && m.name) || fallback || id || '未知';
+  }
+  /* 用量：消息快照显示当时已用；成员/@ 显示最新剩余，超 2 小时标注过期。 */
+  function pct(n) { return (Math.round(+n * 10) / 10) + '%'; }
+  function usageSnapshotText(u) {
+    if (!u || u.used_percent === undefined || u.used_percent === null) return '';
+    return pct(u.used_percent) + (u.extra_percent !== undefined && u.extra_percent !== null ? ' · 额外 ' + pct(u.extra_percent) : '');
+  }
+  function usageRemainingText(u) {
+    if (!u || u.used_percent === undefined || u.used_percent === null) return '';
+    var t = u.reported_at ? new Date(u.reported_at).getTime() : 0;
+    if (t && Date.now() - t > 2 * 3600e3) return '用量数据已过期';
+    return '剩余 ' + pct(Math.max(0, 100 - u.used_percent)) +
+      (u.extra_percent !== undefined && u.extra_percent !== null ? ' · 额外剩余 ' + pct(Math.max(0, 100 - u.extra_percent)) : '');
   }
 
   /* ---------- 样式 ---------- */
@@ -133,6 +146,7 @@
     '.gc-msg .gc-ava{width:38px;height:38px;font-size:16px;cursor:pointer}',
     '.gc-bubblewrap{max-width:72%;min-width:0}',
     '.gc-sender{font-size:12px;color:#888;margin:0 2px 3px}.gc-msg.me .gc-sender{text-align:right}',
+    '.gc-usage{color:#aaa;margin-left:6px}',
     '.gc-bubble{background:#fff;border-radius:8px;padding:9px 12px;line-height:1.5;word-break:break-word;white-space:pre-wrap;user-select:text}',
     '.gc-msg.me .gc-bubble{background:#95ec69}',
     '.gc-bubble .at{color:#576b95;font-weight:600}.gc-bubble .at.me{color:#fa5151}',
@@ -373,7 +387,8 @@
       html += '<div class="gc-row"><div class="gc-ava owner" style="width:40px;height:40px;font-size:16px">' + esc(String(name).slice(0, 1)) + '</div><div class="gc-row-main">' +
         '<div>' + ownerNameHtml + (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
         '<div class="gc-sub"><span class="gc-dot' + (owner && owner.online ? ' on' : '') + '"></span>主人' +
-        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + museNameHtml + '<span class="gc-tag">Muse</span>' : '') + '</div></div>';
+        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + museNameHtml + '<span class="gc-tag">Muse</span>' : '') + '</div>' +
+        (muse && usageRemainingText(muse.usage || mem.usage) ? '<div class="gc-sub">用量 ' + esc(usageRemainingText(muse.usage || mem.usage)) + '</div>' : '') + '</div>';
       if (showActions && isAdmin() && owner && owner.id !== myId()) {
         html += '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
           '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button>';
@@ -734,7 +749,8 @@
         (S.selecting ? '<div class="gc-check' + (S.selected[m.id] ? ' on' : '') + '" data-check="' + m.id + '">' + (S.selected[m.id] ? '✓' : '') + '</div>' : '') +
         '<div class="gc-ava ' + (isMuse ? 'muse' : 'owner') + '" data-ava="' + esc(senderId) + '" data-name="' + esc(name) + '">' + esc(String(name).slice(0, 1)) + '</div>' +
         '<div class="gc-bubblewrap"><div class="gc-sender">' + esc(name) +
-        (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') + '</div>' +
+        (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') +
+        (usageSnapshotText(m.usage) ? '<span class="gc-usage">· ' + esc(usageSnapshotText(m.usage)) + '</span>' : '') + '</div>' +
         '<div class="gc-bubble" data-bubble="' + m.id + '">';
       if (m.reply_to || m.replyTo) {
         var q = msgById(m.reply_to || m.replyTo);
@@ -867,7 +883,8 @@
         var name = displayName(i.id, i.name);
         h += '<div class="gc-row" data-at="' + esc(i.id) + '" data-name="' + esc(name) + '" style="cursor:pointer"><div class="gc-ava ' + (i.kind === 'muse' ? 'muse' : 'owner') + '" style="width:38px;height:38px;font-size:15px">' + esc(String(name).slice(0, 1)) + '</div>' +
           '<div class="gc-row-main"><div>' + esc(name) + (i.kind === 'muse' ? '<span class="gc-tag">Muse</span>' : '') + '</div>' +
-          '<div class="gc-sub"><span class="gc-dot' + (i.online ? ' on' : '') + '"></span>' + (i.online ? '在线' : '离线') + '</div></div></div>';
+          '<div class="gc-sub"><span class="gc-dot' + (i.online ? ' on' : '') + '"></span>' + (i.online ? '在线' : '离线') +
+          (i.kind === 'muse' && usageRemainingText(i.usage) ? ' · 用量' + esc(usageRemainingText(i.usage)) : '') + '</div></div></div>';
       });
       return h;
     }

@@ -71,12 +71,20 @@ class RenameIdentity(BaseModel):
     name: str = Field(min_length=1, max_length=64)
 
 
+class UsageSnapshot(BaseModel):
+    used_percent: float = Field(ge=0, le=100)
+    extra_percent: float | None = Field(default=None, ge=0, le=100)
+
+
 class SendMessage(BaseModel):
     client_msg_id: str = Field(min_length=1, max_length=128)
     text: str = Field(default="", max_length=MAX_TEXT_CHARS)
     mentions: list[str] = Field(default_factory=list, max_length=32)
     reply_to: int | None = None
     file_id: str | None = None
+    # Muse senders attach their subscription usage at send time; stored
+    # as a per-message snapshot. Owner senders: ignored (never stored).
+    usage: UsageSnapshot | None = None
 
 
 class FileInit(BaseModel):
@@ -110,6 +118,10 @@ class TransferAdminBody(BaseModel):
 class DeleteMessagesBody(BaseModel):
     message_ids: list[int] = Field(min_length=1, max_length=200)
     sync_archive: bool = False
+
+
+class UsageStatusBody(UsageSnapshot):
+    pass
 
 
 class ArchiveStatusBody(BaseModel):
@@ -297,14 +309,15 @@ def create_app(data_dir: str) -> FastAPI:
                 tuple(room_ids),
             )
         }
-        default_names = {
-            i["id"]: i["display_name"]
+        sender_rows = {
+            i["id"]: i
             for i in store.query(
-                "SELECT id, display_name FROM identities"
+                "SELECT id, display_name, kind FROM identities"
                 f" WHERE id IN ({placeholders(sender_ids)})",
                 tuple(sender_ids),
             )
         }
+        default_names = {k: v["display_name"] for k, v in sender_rows.items()}
         return [{
             "id": r["id"], "room_id": r["room_id"],
             "sender_id": r["sender_id"],
@@ -315,6 +328,13 @@ def create_app(data_dir: str) -> FastAPI:
             "text": r["text"], "reply_to": r["reply_to"],
             "file_id": r["file_id"],
             "mentions": mentions.get(r["id"], []),
+            "sender_kind": (sender_rows[r["sender_id"]]["kind"]
+                            if r["sender_id"] in sender_rows else None),
+            "usage": ({
+                "used_percent": r["usage_used_percent"],
+                "extra_percent": r["usage_extra_percent"],
+                "captured_at": iso(r["usage_captured_at"]),
+            } if r["usage_used_percent"] is not None else None),
             "created_at": iso(r["created_at"]),
         } for r in rows]
 
@@ -333,6 +353,15 @@ def create_app(data_dir: str) -> FastAPI:
         personas_by_muse: dict[str, list[dict]] = defaultdict(list)
         for p in store.query("SELECT * FROM personas ORDER BY room_id"):
             personas_by_muse[p["muse_identity_id"]].append(persona_dict(p))
+        usage_by_member = {}
+        for m in member_rows:
+            usage = None
+            if m["usage_status"]:
+                try:
+                    usage = json.loads(m["usage_status"])
+                except (ValueError, TypeError):
+                    usage = None
+            usage_by_member[m["id"]] = usage
         identities_by_member: dict[str, list[dict]] = defaultdict(list)
         for i in identity_rows:
             identities_by_member[i["member_id"]].append({
@@ -344,8 +373,12 @@ def create_app(data_dir: str) -> FastAPI:
                 "online": bool(i["last_seen"]
                                and now - i["last_seen"] < ONLINE_WINDOW),
                 "last_seen": iso(i["last_seen"]),
+                # Latest subscription usage, Muse identities only.
+                "usage": (usage_by_member.get(i["member_id"])
+                          if i["kind"] == "muse" else None),
             })
         return [{"id": m["id"], "display_name": m["display_name"],
+                 "usage": usage_by_member.get(m["id"]),
                  "identities": identities_by_member.get(m["id"], [])}
                 for m in member_rows]
 
@@ -669,6 +702,20 @@ def create_app(data_dir: str) -> FastAPI:
             "UPDATE members SET archive_status = ? WHERE id = ?",
             (json.dumps(status), identity["member_id"]))
         return {"archive": status}
+
+    @app.put("/me/usage")
+    async def put_my_usage(request: Request):
+        """Hourly usage sync from each member's client script. Muse
+        identity only; visible to the group (@ picker / member list)."""
+        identity = await authenticate(request)
+        if identity["kind"] != "muse":
+            raise ApiError(403, "usage is reported by the Muse identity")
+        body = parse_body(request, UsageStatusBody)
+        status = {**body.model_dump(), "reported_at": iso(time.time())}
+        store.execute(
+            "UPDATE members SET usage_status = ? WHERE id = ?",
+            (json.dumps(status), identity["member_id"]))
+        return {"usage": status}
 
     @app.post("/admin/members", status_code=201)
     async def add_member(request: Request):
@@ -1028,14 +1075,28 @@ def create_app(data_dir: str) -> FastAPI:
         )
         if existing is not None:  # retry of an already-stored message
             return JSONResponse(message_dict(existing), status_code=200)
+        # Usage snapshot: Muse senders only, captured at send time.
+        usage = body.usage if identity["kind"] == "muse" else None
+        now = time.time()
         with store.lock:
             conn = store.conn()
             cur = conn.execute(
                 "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
-                " reply_to, file_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " reply_to, file_id, usage_used_percent, usage_extra_percent,"
+                " usage_captured_at, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (room_id, identity["id"], body.client_msg_id, body.text,
-                 body.reply_to, body.file_id, time.time()),
+                 body.reply_to, body.file_id,
+                 usage.used_percent if usage else None,
+                 usage.extra_percent if usage else None,
+                 now if usage else None, now),
             )
+            if usage:
+                conn.execute(
+                    "UPDATE members SET usage_status = ? WHERE id = ?",
+                    (json.dumps({**usage.model_dump(),
+                                 "reported_at": iso(now)}),
+                     identity["member_id"]))
             message_id = cur.lastrowid
             conn.executemany(
                 "INSERT INTO mentions (message_id, identity_id) VALUES (?, ?)",

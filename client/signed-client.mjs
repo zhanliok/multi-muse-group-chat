@@ -6,6 +6,7 @@
 // Key files contain base64 of the 32-byte Ed25519 seed. Never log keys.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { readUsage } from './usage.mjs';
 
 export function loadConfig() {
   const path = process.env.GROUP_CHAT_CONFIG;
@@ -22,6 +23,15 @@ function privateKeyFromSeedFile(keyFile) {
 }
 
 export async function api(config, who, method, path, bodyObj, opts = {}) {
+  // Muse replies carry a usage snapshot taken at send time (script
+  // lookup, no model tokens). Lookup failure => send without usage.
+  if (who === 'muse' && method === 'POST'
+      && /^\/rooms\/[^/]+\/messages$/.test(path)
+      && bodyObj && typeof bodyObj === 'object' && !Buffer.isBuffer(bodyObj)
+      && bodyObj.usage === undefined) {
+    const usage = readUsage();
+    if (usage) bodyObj = { ...bodyObj, usage };
+  }
   const identity = config.identities[who];
   if (!identity) throw new Error(`unknown identity ${who}`);
   const body = bodyObj === undefined ? Buffer.alloc(0)

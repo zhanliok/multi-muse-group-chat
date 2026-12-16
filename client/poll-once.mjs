@@ -31,6 +31,26 @@ function maybeSpawnArchive() {
   } catch {}
 }
 
+// Hourly usage sync: spawn usage-sync.mjs detached (throttled by a
+// stamp file next to the state file) so @ picker / member list show
+// remaining quota. Never delays mention wake-up, no model tokens.
+function maybeSpawnUsageSync() {
+  if (dry) return;
+  try {
+    const dir = path.dirname(process.env.GROUP_CHAT_STATE || '.');
+    const stamp = path.join(dir, '.usage-sync-stamp');
+    try {
+      if (Date.now() - fs.statSync(stamp).mtimeMs < 3600e3) return;
+    } catch {}
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(stamp, String(Date.now()));
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const child = spawn(process.execPath, [path.join(here, 'usage-sync.mjs')],
+      { detached: true, stdio: 'ignore', env: process.env });
+    child.unref();
+  } catch {}
+}
+
 const statePath = process.env.GROUP_CHAT_STATE;
 const config = loadConfig();
 let state = { museAfter: 0, ownerAfter: 0, autoReply: true };
@@ -45,6 +65,7 @@ function poll(who, after, signal) {
 
 try {
   maybeSpawnArchive();
+  maybeSpawnUsageSync();
   // Race the two long polls: whichever returns mentions first wins and
   // aborts the other, instead of waiting out its full 20s timeout.
   // A short grace lets a simultaneous mention of the other identity

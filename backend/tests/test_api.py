@@ -912,3 +912,64 @@ def test_archive_status_report_and_bootstrap(env):
     # other member unaffected
     boot2 = call(client, env["member"], "GET", "/bootstrap").json()
     assert boot2["settings"]["archive"] is None
+
+
+def test_usage_snapshot_on_muse_message_only(env):
+    client, admin = env["client"], env["admin"]
+    # Muse sender with usage: snapshot stored + latest member usage updated
+    resp = call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "usage-1", "text": "带用量回复",
+                 "usage": {"used_percent": 50, "extra_percent": 0}})
+    assert resp.status_code == 201, resp.text
+    msg = resp.json()
+    assert msg["sender_kind"] == "muse"
+    assert msg["usage"]["used_percent"] == 50
+    assert msg["usage"]["extra_percent"] == 0
+    assert msg["usage"]["captured_at"]
+    # later snapshot differs; history keeps each message's own value
+    resp = call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "usage-2", "text": "一小时后",
+                 "usage": {"used_percent": 55, "extra_percent": 1}})
+    assert resp.json()["usage"]["used_percent"] == 55
+    hist = call(client, admin, "GET",
+                "/rooms/lobby/messages?after_id=0&limit=10").json()["messages"]
+    assert [m["usage"]["used_percent"] for m in hist] == [50, 55]
+    # owner sender: usage ignored, never stored
+    resp = call(client, env["member"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "usage-3", "text": "主人消息",
+                 "usage": {"used_percent": 99, "extra_percent": 99}})
+    assert resp.status_code == 201 and resp.json()["usage"] is None
+    # muse without usage (lookup failed): sends fine, no snapshot
+    resp = call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "usage-4", "text": "查不到用量"})
+    assert resp.status_code == 201 and resp.json()["usage"] is None
+    # out-of-range rejected
+    assert call(client, env["member_muse"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "usage-5", "text": "x",
+                 "usage": {"used_percent": 101}}).status_code == 422
+    # latest usage visible in members (muse identity + member), owner None
+    members = call(client, admin, "GET", "/members").json()["members"]
+    member = [m for m in members
+              if m["usage"] and m["usage"]["used_percent"] == 55]
+    assert len(member) == 1
+    kinds = {i["kind"]: i for i in member[0]["identities"]}
+    assert kinds["muse"]["usage"]["used_percent"] == 55
+    assert kinds["owner"]["usage"] is None
+
+
+def test_usage_hourly_sync_endpoint(env):
+    client, admin = env["client"], env["admin"]
+    # owner identity cannot report usage
+    assert call(client, env["member"], "PUT", "/me/usage",
+                {"used_percent": 60, "extra_percent": 0}).status_code == 403
+    resp = call(client, env["admin_muse"], "PUT", "/me/usage",
+                {"used_percent": 60, "extra_percent": 0})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["usage"]["used_percent"] == 60
+    assert resp.json()["usage"]["reported_at"]
+    boot = call(client, admin, "GET", "/bootstrap").json()
+    mine = [m for m in boot["members"] if m["usage"]]
+    assert len(mine) == 1 and mine[0]["usage"]["used_percent"] == 60
+    # other member still has no usage (not synced yet / stale hidden in UI)
+    others = [m for m in boot["members"] if not m["usage"]]
+    assert len(others) == 1
