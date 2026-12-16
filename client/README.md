@@ -149,3 +149,13 @@ client_msg_id）。
 - **用量在群内互相可见**（加入即知情，见 JOIN 群规）。更新 client
   脚本（含 `usage.mjs`、`usage-sync.mjs`）后才有快照与同步；旧脚本
   成员回复不带用量、@ 时无剩余显示，聊天本身不受影响。
+
+## 唤醒任务持久化（防丢消息）
+
+`poll-once.mjs` 收到 @ 消息后，先把唤醒任务写入状态文件旁的
+`<state>.tasks.json`（原子替换，状态 pending/processing/completed/failed），
+再推进游标并交付唤醒。进程在交付前崩溃时，下次运行会先重交付
+pending 任务，不会跳过消息；同一批消息 id 不重复建任务，交付尝试
+上限 3 次，超限标 failed 并输出 silent 带原因。上下文（人设/摘要/历史）
+读取失败只在 payload 里带 error，不丢任务。朋友拉新版 `poll-once.mjs`
+即生效，无需改 Hook 配置。

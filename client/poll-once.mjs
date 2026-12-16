@@ -57,6 +57,35 @@ let state = { museAfter: 0, ownerAfter: 0, autoReply: true };
 try { state = { ...state, ...JSON.parse(fs.readFileSync(statePath, 'utf8')) }; } catch {}
 const dry = process.env.HATCH_HOOK_DRY_RUN === '1';
 
+// --- Wake task persistence (review item 2: never lose a mention) ---
+// Mentions are persisted as a task BEFORE cursors advance and before
+// delivery. If this process crashes after persisting, the next run
+// redelivers the pending task instead of skipping those messages.
+// States: pending -> processing (handed to executor) -> completed
+// (next cycle start: previous handoff is presumed consumed) / failed
+// (attempts exhausted). Same message ids never create a second task.
+const tasksPath = process.env.GROUP_CHAT_TASKS || (statePath ? statePath + '.tasks.json' : null);
+const MAX_TASK_ATTEMPTS = 3;
+function atomicWrite(file, text) {
+  const tmp = file + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+function loadTasks() {
+  try { const t = JSON.parse(fs.readFileSync(tasksPath, 'utf8')); return Array.isArray(t.tasks) ? t : { tasks: [] }; }
+  catch { return { tasks: [] }; }
+}
+function saveTasks(store) {
+  // keep last 50 finished tasks for dedup, drop older
+  const done = store.tasks.filter(t => t.status === 'completed' || t.status === 'failed');
+  if (done.length > 50) store.tasks = store.tasks.filter(t => !done.slice(0, done.length - 50).includes(t));
+  atomicWrite(tasksPath, JSON.stringify(store));
+}
+function taskKey(items) {
+  return items.map(i => i.type + ':' + i.messages.map(m => m.id).sort((a, b) => a - b).join(',')).join('|');
+}
+
 function poll(who, after, signal) {
   const path = `/events?after_id=${after}&timeout=${dry ? 0 : 20}&scope=mentions`;
   return api(config, who, 'GET', path, undefined, { timeoutMs: 35000, attempts: 1, signal })
@@ -64,6 +93,27 @@ function poll(who, after, signal) {
 }
 
 try {
+  // Recover unfinished tasks first: pending = persisted but never
+  // delivered (crash) -> redeliver now. processing = delivered last
+  // cycle -> presumed consumed, mark completed.
+  if (!dry && tasksPath) {
+    const store = loadTasks();
+    let changed = false;
+    for (const t of store.tasks) if (t.status === 'processing') { t.status = 'completed'; t.updated_at = Date.now(); changed = true; }
+    const pendingTask = store.tasks.find(t => t.status === 'pending');
+    if (pendingTask) {
+      pendingTask.attempts = (pendingTask.attempts || 0) + 1;
+      if (pendingTask.attempts > MAX_TASK_ATTEMPTS) {
+        pendingTask.status = 'failed'; pendingTask.updated_at = Date.now(); saveTasks(store);
+        console.log(JSON.stringify({ decision: 'silent', reason: 'wake task failed after retries: ' + pendingTask.id }));
+        process.exit(0);
+      }
+      pendingTask.status = 'processing'; pendingTask.updated_at = Date.now(); saveTasks(store);
+      console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention (recovered)', payload: pendingTask.payload }));
+      process.exit(0);
+    }
+    if (changed) saveTasks(store);
+  }
   maybeSpawnArchive();
   maybeSpawnUsageSync();
   // Race the two long polls: whichever returns mentions first wins and
@@ -99,12 +149,12 @@ try {
   if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
   const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
-  if (!dry) {
+  const advanceCursors = () => {
+    if (dry) return;
     if (museEv) state.museAfter = museEv.next_after_id ?? state.museAfter;
     if (ownerEv) state.ownerAfter = ownerEv.next_after_id ?? state.ownerAfter;
-    fs.mkdirSync(new URL('.', `file://${statePath}`).pathname, { recursive: true });
-    fs.writeFileSync(statePath, JSON.stringify(state));
-  }
+    atomicWrite(statePath, JSON.stringify(state));
+  };
   // Annotate sender_is_admin so the wake instruction can apply the trust
   // rule (admin fully trusted; others red lines). Fail-safe: unknown = false.
   if (museMsgs.length || ownerMsgs.length) {
@@ -128,6 +178,7 @@ try {
   // wake; the owner cursor above already advanced so nothing piles up.
   if (ownerMsgs.length && ownerNotify) items.push({ type: 'owner_mention', messages: ownerMsgs });
   if (!items.length) {
+    advanceCursors();
     console.log(JSON.stringify({ decision: 'silent', reason: 'no mentions' }));
   } else {
     // enrich with personas + summary per room (parallel, trimmed context)
@@ -148,7 +199,21 @@ try {
         } catch (e) { item.context[room] = { error: String(e.message || e) }; }
       }
     }
-    console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention', payload: { items, settings: settings || state.settings || null } }));
+    const payload = { items, settings: settings || state.settings || null };
+    if (!dry && tasksPath) {
+      const store = loadTasks();
+      const key = taskKey(items);
+      if (!store.tasks.some(t => t.id === key)) {
+        store.tasks.push({ id: key, status: 'pending', attempts: 0, created_at: Date.now(), updated_at: Date.now(), payload });
+        saveTasks(store); // persisted BEFORE cursor advance / delivery
+      }
+      if (process.env.GROUP_CHAT_SIMULATE_CRASH === 'after-persist') process.exit(70);
+      const task = store.tasks.find(t => t.id === key);
+      task.attempts = (task.attempts || 0) + 1;
+      task.status = 'processing'; task.updated_at = Date.now(); saveTasks(store);
+    }
+    advanceCursors();
+    console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention', payload }));
   }
 } catch (e) {
   console.log(JSON.stringify({ decision: 'silent', reason: `poll error: ${String(e.message || e).slice(0, 200)}` }));
