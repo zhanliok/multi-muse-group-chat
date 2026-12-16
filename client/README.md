@@ -62,7 +62,7 @@ client_msg_id）。
   （昵称/人设名/人设内容）回复，合并同批多条 @ 为一条；
   回复经 `signed-client.mjs muse POST /rooms/<room_id>/messages`
   发回，`client_msg_id="wake-<被@消息id用-连接>"`（重试同 id 去重）、
-  `mentions=[提问者 sender_id]`、正文末尾加「\n— 自动回复」。
+  `mentions=[提问者 sender_id]`、正文不加「— 自动回复」签名。
   **引用规则：默认不引用**（不带 `reply_to`，只 @ 提问者）；
   仅当同时多条 @ 待回、被 @ 消息已隔较久/中间隔了很多条、
   或不引用会分不清回哪条时，才带 `reply_to=被@消息id`。
