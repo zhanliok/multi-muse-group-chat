@@ -3,7 +3,7 @@
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 10;
+  var BUNDLE_VERSION = 11;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -438,6 +438,27 @@
     if (key === 'owner_mention_notify' && S.status && S.status.ownerMentionNotify !== undefined) return !!S.status.ownerMentionNotify;
     return dflt;
   }
+  /* 开关乐观更新：点按立即变，后台保存；同 key 在途只发最新值
+     （连续快速开关合并防乱序），失败且无更新值时回滚到已确认值。 */
+  var settingSaves = {};
+  function saveSetting(key, next, apply, send, label) {
+    var st = settingSaves[key] || (settingSaves[key] = { confirmed: null, inflight: false, pending: null, hasPending: false });
+    if (st.confirmed === null) st.confirmed = !next;
+    apply(next);
+    if (st.inflight) { st.pending = next; st.hasPending = true; return; }
+    (function attempt(val) {
+      st.inflight = true;
+      send(val).then(function () {
+        st.confirmed = val; st.inflight = false;
+        if (st.hasPending) { var p = st.pending; st.hasPending = false; st.pending = null; if (p !== val) attempt(p); }
+      }).catch(function (e) {
+        st.inflight = false;
+        if (st.hasPending) { var p = st.pending; st.hasPending = false; st.pending = null; attempt(p); return; }
+        apply(st.confirmed);
+        toast(label + '保存失败，已恢复：' + errText(e));
+      });
+    })(next);
+  }
   function renderNotify() {
     S.view = 'notify'; stopPoll();
     var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>提醒设置</h1><span style="width:36px"></span></div><div class="gc-scroll">';
@@ -459,12 +480,15 @@
         var item = null;
         NOTIFY_GROUPS.forEach(function (g) { g[1].forEach(function (it) { if (it[0] === key) item = it; }); });
         var next = !notifyVal(key, item ? item[3] : false);
-        call('renameroom', { roomId: 'settings:' + key, room_id: 'settings:' + key, name: next ? '1' : '0' }).then(function () {
+        saveSetting(key, next, function (val) {
           S.status.settings = S.status.settings || {};
-          S.status.settings[key] = next;
-          if (key === 'owner_mention_notify') S.status.ownerMentionNotify = next;
-          toast((item ? item[1] : key) + (next ? '已开' : '已关')); renderNotify();
-        }).catch(function (e) { toast(errText(e)); });
+          S.status.settings[key] = val;
+          if (key === 'owner_mention_notify') S.status.ownerMentionNotify = val;
+          var btn = root.querySelector('[data-notify="' + key + '"]');
+          if (btn) btn.classList.toggle('on', val);
+        }, function (val) {
+          return call('renameroom', { roomId: 'settings:' + key, room_id: 'settings:' + key, name: val ? '1' : '0' });
+        }, item ? item[1] : key);
       };
     });
   }
@@ -489,15 +513,19 @@
     root.innerHTML = html;
     root.querySelector('#gc-back').onclick = refreshHome;
     root.querySelector('#gc-auto').onclick = function () {
-      var next = !auto;
-      /* 本地薄壳状态 + 服务器按成员同步（复用 renameroom 通道写 settings，
+      var next = !pick(S.status, ['autoReply', 'auto_reply'], false);
+      /* 乐观更新 + 本地薄壳状态/服务器按成员同步（复用 renameroom 通道，
          旧薄壳无需更新；唤醒脚本读服务器开关） */
-      Promise.all([
-        call('setautoreply', { enabled: next, autoReply: next }).catch(function () {}),
-        call('renameroom', { roomId: 'settings:auto_reply', room_id: 'settings:auto_reply', name: next ? '1' : '0' })
-      ]).then(function () {
-        S.status.autoReply = next; toast(next ? '自动回复已开' : '自动回复已关'); renderProject();
-      }).catch(function (e) { toast(errText(e)); });
+      saveSetting('auto_reply', next, function (val) {
+        S.status.autoReply = val;
+        var btn = root.querySelector('#gc-auto');
+        if (btn) btn.classList.toggle('on', val);
+      }, function (val) {
+        return Promise.all([
+          call('setautoreply', { enabled: val, autoReply: val }).catch(function () {}),
+          call('renameroom', { roomId: 'settings:auto_reply', room_id: 'settings:auto_reply', name: val ? '1' : '0' })
+        ]);
+      }, '自动回复');
     };
     root.querySelector('#gc-notify-link').onclick = renderNotify;
     var add = root.querySelector('#gc-addmember');
@@ -1013,8 +1041,9 @@
     var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>房间设置</h1><span style="width:36px"></span></div><div class="gc-scroll">' +
       '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>' + esc(room.name || '房间') + '</div><div class="gc-sub">房间名</div></div>' +
       (isAdmin() ? '<button class="gc-btn ghost" id="gc-rename">改名</button>' : '') + '</div>' +
-      '<div class="gc-field"><label>房间摘要（Muse 回复时会参考）</label><textarea class="gc-textarea" id="gc-summary" rows="3" placeholder="这个房间聊什么…">' + esc(room.summary || '') + '</textarea></div>' +
-      '<button class="gc-btn block" id="gc-savesummary">保存摘要</button></div>' +
+      '<div class="gc-field"><label>房间摘要（Muse 回复时会参考）' + (isAdmin() ? '' : ' · 仅管理员可改') + '</label>' +
+      '<textarea class="gc-textarea" id="gc-summary" rows="3" placeholder="这个房间聊什么…"' + (isAdmin() ? '' : ' readonly disabled') + '>' + esc(room.summary || '') + '</textarea></div>' +
+      (isAdmin() ? '<button class="gc-btn block" id="gc-savesummary">保存摘要</button>' : '') + '</div>' +
       '<div class="gc-sec"><div class="gc-sec-t">成员</div>' + memberRows(false) + '</div>' +
       '<div class="gc-sec"><div class="gc-sec-t">各 Muse 昵称与人设（本房间）' + (isAdmin() ? '' : ' · 管理员统一修改，你只能看') + '</div>';
     muses.forEach(function (mu) {
@@ -1066,7 +1095,8 @@
           });
       }).catch(function (e) { toast(errText(e)); });
     };
-    root.querySelector('#gc-savesummary').onclick = function () {
+    var saveSummary = root.querySelector('#gc-savesummary');
+    if (saveSummary) saveSummary.onclick = function () {
       var summary = root.querySelector('#gc-summary').value.trim();
       call('putroomsummary', { roomId: S.roomId, room_id: S.roomId, summary: summary }).then(function () {
         toast('摘要已保存'); return loadRooms();

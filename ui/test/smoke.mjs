@@ -14,7 +14,7 @@ catch { ({ JSDOM} = require('/tmp/gc-smoke/node_modules/jsdom'));}
 const here = dirname(fileURLToPath(import.meta.url));
 const bundle = readFileSync(join(here, '../dist/bundle.js'), 'utf8');
 
-const calls = [], sensitiveCalls = [];
+const calls = [], sensitiveCalls = [], callArgs = [];
 const now = new Date().toISOString();
 const data = {
 getstatus: { configured: true, identityId: 'owner-james', isAdmin: true, autoReply: true, serverUrl: 'https://muse.jaml.top:16903'},
@@ -49,7 +49,8 @@ const { window} = dom;
 Object.defineProperty(window.navigator, 'userAgent', { value: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
 window.__GC_BRIDGE__ = {
 call(action, args) {
-calls.push(action);
+calls.push(action); callArgs.push([action,args]);
+if (action==='renameroom' && String(args.roomId||'').startsWith('settings:')) { if (args.roomId==='settings:daily_digest') return new Promise((_,rej)=>setTimeout(()=>rej(new Error('mock 保存失败')),50)); return new Promise((r)=>setTimeout(()=>r({}),300)); }
 if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig'].includes(action)) {
 return Promise.reject(new Error('敏感 action 被直接调用: ' + action));
 }
@@ -69,14 +70,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v10'), '首页显示界面版本 v10');
+assert(html.includes('界面 v11'), '首页显示界面版本 v11');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 10, '__GC_BUNDLE_VERSION__ = 10');
+assert(window.__GC_BUNDLE_VERSION__ === 11, '__GC_BUNDLE_VERSION__ = 11');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -182,6 +183,9 @@ assert(html.includes('项目设置') && html.includes('管理员'), '项目设�
 assert(html.includes('提醒设置') && !html.includes('@我时私下提醒'), '项目设置只留提醒设置跳转行');
 assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
 assert(html.includes('用量 剩余 40% · 额外剩余 100%'), '成员列表显示 Muse 最新用量剩余');
+window.document.querySelector('#gc-auto').click();
+assert(!window.document.querySelector('#gc-auto').classList.contains('on'), '自动回复开关乐观更新立即变关');
+await sleep(500);
 window.document.querySelector('#gc-notify-link').click();
 await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;
@@ -191,8 +195,18 @@ assert(window.document.querySelector('[data-notify="owner_mention_notify"]').cla
 assert(!window.document.querySelector('[data-notify="report_auto_reply"]').classList.contains('on'), '回复后汇报默认关');
 assert(window.document.querySelector('[data-notify="report_execution"]').classList.contains('on'), '执行汇报默认开');
 window.document.querySelector('[data-notify="report_auto_reply"]').click();
+assert(window.document.querySelector('[data-notify="report_auto_reply"]').classList.contains('on'), '提醒开关乐观更新：服务器未回已立即变开');
+window.document.querySelector('[data-notify="report_auto_reply"]').click();
+window.document.querySelector('[data-notify="report_auto_reply"]').click();
+assert(window.document.querySelector('[data-notify="report_auto_reply"]').classList.contains('on'), '连续快速开关合并后停在最新值（开）');
+await sleep(800);
+const settingWrites = callArgs.filter(([a,x])=>a==='renameroom'&&x.roomId==='settings:report_auto_reply').map(([,x])=>x.name);
+assert(JSON.stringify(settingWrites)===JSON.stringify(['1','1']) || JSON.stringify(settingWrites)===JSON.stringify(['1']), '快速开关只发首个+最新值，不乱序: '+settingWrites.join(','));
+window.document.querySelector('[data-notify="daily_digest"]').click();
+assert(window.document.querySelector('[data-notify="daily_digest"]').classList.contains('on'), '摘要开关乐观变开');
 await sleep(200);
-assert(calls.includes('renameroom'), '提醒开关经 renameroom 通道写服务器 settings');
+assert(!window.document.querySelector('[data-notify="daily_digest"]').classList.contains('on'), '保存失败开关回滚');
+assert(window.document.getElementById('gc-root').innerHTML.includes('保存失败，已恢复'), '保存失败有回滚提示');
 window.document.querySelector('#gc-back').click();
 await sleep(200);
 const removeBtn = window.document.querySelector('[data-remove]');
@@ -212,6 +226,33 @@ window.document.querySelector('[data-act="ok"]').click();
 await sleep(300);
 assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
 
+// 非管理员只读态：无建房/加人/移除/转让/改名/删房/删消息/改人设/保存摘要入口
+{
+  const data2 = structuredClone(data);
+  data2.getstatus = { ...data2.getstatus, identityId: 'owner-test', isAdmin: false };
+  data2.getcachedbootstrap = { ...structuredClone(data.getcachedbootstrap), status: data2.getstatus };
+  data2.getbootstrap = { ...data2.getcachedbootstrap, cached: false };
+  const dom2 = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
+  dom2.window.__GC_BRIDGE__ = { call(action,args){ if(action==='getbootstrap') return new Promise(r=>setTimeout(()=>r(structuredClone(data2[action])),50)); return Promise.resolve(structuredClone(data2[action]??{})); }, confirmSensitive(){ return Promise.resolve({cancelled:true}); } };
+  dom2.window.eval(bundle);
+  await sleep(300);
+  const d2 = dom2.window.document;
+  assert(!d2.querySelector('#gc-create'), '非管理员首页无建房入口');
+  d2.querySelector('#gc-gear').click(); await sleep(200);
+  assert(!d2.querySelector('#gc-addmember') && !d2.querySelector('[data-remove]') && !d2.querySelector('[data-transfer]') && !d2.querySelector('[data-rename]'), '非管理员项目设置无加人/减人/转让/改显示名入口');
+  d2.querySelector('#gc-back').click(); await sleep(300);
+  d2.querySelector('[data-room="room2"]').click(); await sleep(300);
+  d2.querySelector('[data-bubble="1"]')?.dispatchEvent(new dom2.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true})); await sleep(150);
+  assert(!d2.querySelector('[data-a="delete"]') && !d2.querySelector('[data-a="select"]'), '非管理员长按无删消息入口');
+  d2.querySelector('[data-a="cancel"]')?.click(); await sleep(100);
+  d2.querySelector('#gc-roomset').click(); await sleep(200);
+  assert(!d2.querySelector('#gc-rename') && !d2.querySelector('#gc-delroom') && !d2.querySelector('[data-persona]'), '非管理员房间设置无改房名/删房/改人设入口');
+  assert(!d2.querySelector('#gc-savesummary'), '非管理员无保存摘要按钮');
+  const ta2 = d2.querySelector('#gc-summary');
+  assert(ta2 && ta2.readOnly && ta2.disabled, '非管理员摘要只读禁用');
+  assert(d2.getElementById('gc-root').innerHTML.includes('仅管理员可改'), '非管理员摘要注明仅管理员可改');
+  dom2.window.close();
+}
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');
 window.close();
 process.exit(0);
