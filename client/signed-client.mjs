@@ -1,6 +1,6 @@
 // Signed API client for the multi-Muse group chat backend.
 // Config JSON (path from GROUP_CHAT_CONFIG or ./config.json):
-// { "baseUrl": "https://chat.example.com",
+// { "baseUrl": "https://muse.jaml.top:16903",
 //   "identities": { "owner": {"id": "...", "keyFile": "/abs/path.key"},
 //                   "muse":  {"id": "...", "keyFile": "/abs/path.key"} } }
 // Key files contain base64 of the 32-byte Ed25519 seed. Never log keys.
@@ -59,6 +59,43 @@ export async function api(config, who, method, path, bodyObj, opts = {}) {
       } else return data;
     } catch (e) {
       if (opts.signal?.aborted) throw e;
+      if (e.status && e.status < 500) throw e;
+      lastErr = e;
+    }
+    await new Promise(r => setTimeout(r, 800 * (i + 1)));
+  }
+  throw lastErr;
+}
+
+// Raw variant for attachment downloads (binary body).
+export async function apiRaw(config, who, method, path, opts = {}) {
+  const identity = config.identities[who];
+  if (!identity) throw new Error(`unknown identity ${who}`);
+  const key = privateKeyFromSeedFile(identity.keyFile);
+  let lastErr;
+  for (let i = 0; i < (opts.attempts ?? 3); i++) {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomUUID().replaceAll('-', '');
+    const canonical = [method, path, ts, nonce,
+      crypto.createHash('sha256').update(Buffer.alloc(0)).digest('hex')].join('\n');
+    const sig = crypto.sign(null, Buffer.from(canonical), key).toString('base64');
+    try {
+      const res = await fetch(config.baseUrl + path, {
+        method,
+        headers: { 'x-identity-id': identity.id, 'x-timestamp': ts,
+                   'x-nonce': nonce, 'x-signature': sig },
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 60000),
+      });
+      if (!res.ok) {
+        const err = new Error(`${method} ${path} -> ${res.status}`);
+        err.status = res.status;
+        if (res.status < 500) throw err;
+        lastErr = err;
+      } else {
+        return { buffer: Buffer.from(await res.arrayBuffer()),
+                 headers: res.headers };
+      }
+    } catch (e) {
       if (e.status && e.status < 500) throw e;
       lastErr = e;
     }

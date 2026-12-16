@@ -3,7 +3,7 @@
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 7;
+  var BUNDLE_VERSION = 8;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -187,6 +187,11 @@
     return new Promise(function (resolve) {
       var html = '<h2>' + esc(title) + '</h2>' + (hint ? '<p class="hint">' + esc(hint) + '</p>' : '');
       fields.forEach(function (f) {
+        if (f.checkbox) {
+          html += '<div class="gc-field"><label style="display:flex;gap:8px;align-items:center;font-size:15px;color:#111">' +
+            '<input type="checkbox" data-k="' + f.key + '" data-checkbox="1" style="width:20px;height:20px">' + esc(f.label) + '</label></div>';
+          return;
+        }
         html += '<div class="gc-field"><label>' + esc(f.label) + '</label>' +
           (f.multiline ? '<textarea class="gc-textarea" data-k="' + f.key + '" rows="' + (f.rows || 3) + '" placeholder="' + esc(f.placeholder || '') + '">' + esc(f.value || '') + '</textarea>'
             : '<input class="gc-input" data-k="' + f.key + '" type="' + (f.type || 'text') + '" value="' + esc(f.value || '') + '" placeholder="' + esc(f.placeholder || '') + '">') + '</div>';
@@ -196,7 +201,7 @@
       sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(null); };
       sh.q('[data-act=ok]').onclick = function () {
         var out = {};
-        sh.qa('[data-k]').forEach(function (i) { out[i.getAttribute('data-k')] = i.value.trim(); });
+        sh.qa('[data-k]').forEach(function (i) { out[i.getAttribute('data-k')] = i.getAttribute('data-checkbox') ? !!i.checked : i.value.trim(); });
         sh.close(); resolve(out);
       };
     });
@@ -234,6 +239,7 @@
       S.status = S.status || {};
       if (d.settings.auto_reply !== undefined) { S.status.autoReply = !!d.settings.auto_reply; S.status._serverAuto = true; }
       if (d.settings.owner_mention_notify !== undefined) S.status.ownerMentionNotify = !!d.settings.owner_mention_notify;
+      if (d.settings.archive !== undefined) S.status.archive = d.settings.archive;
     }
     S.members = arr(d, ['members']);
     S.rooms = arr(d, ['rooms']);
@@ -375,6 +381,23 @@
     });
     return html || '<div class="gc-row"><div class="gc-row-main gc-sub">暂无成员信息</div></div>';
   }
+  function archiveSection() {
+    var a = S.status && S.status.archive;
+    var fmtBytes = function (n) {
+      if (!n && n !== 0) return '—';
+      if (n < 1024) return n + ' B';
+      if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+      return (n / 1048576).toFixed(1) + ' MB';
+    };
+    var body = a
+      ? '<div>已归档 ' + esc(a.count) + ' 条 · ' + esc(fmtBytes(a.bytes)) + '</div>' +
+        '<div class="gc-sub">目录：' + esc(a.dir_label || '~/workspace/group-chat-archive') + '</div>' +
+        '<div class="gc-sub">最新消息：' + esc(a.latest_at ? fmtTime(a.latest_at) : '—') +
+        (a.reported_at ? ' · 状态更新 ' + esc(fmtTime(a.reported_at)) : '') + '</div>'
+      : '<div>尚未归档</div><div class="gc-sub">更新 client 脚本（含 archive.mjs）后，唤醒脚本会自动把全部房间记录与附件增量存到 ~/workspace/group-chat-archive，状态会显示在这里。</div>';
+    return '<div class="gc-sec"><div class="gc-sec-t">本地归档</div>' +
+      '<div class="gc-row"><div class="gc-row-main">' + body + '</div></div></div>';
+  }
   function renderProject() {
     S.view = 'project'; stopPoll();
     var auto = !!pick(S.status, ['autoReply', 'auto_reply'], false);
@@ -387,6 +410,7 @@
       '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>@我时私下提醒</div><div class="gc-sub">有人 @ 你本人时，Muse 私下提醒你；默认关</div></div>' +
       '<button class="gc-switch' + (notify ? ' on' : '') + '" id="gc-notify" aria-label="@我私下提醒开关"></button></div></div>' +
+      archiveSection() +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
       '<div class="gc-sub">我的身份：' + esc(myId() || '—') + (isAdmin() ? '（管理员）' : '') + '</div></div></div>' +
@@ -706,25 +730,33 @@
   function exitSelect() { S.selecting = false; S.selected = {}; updateSelectBar(); renderMessages(false); }
   /* 删除走两次确认：先 bundle 红色确认，再薄壳原生敏感确认（复用
      removemember 通道编码目标，旧薄壳无需更新；服务端仅管理员可删）。 */
-  function confirmSheet(title, detail, okText) {
+  function confirmSheet(title, detail, okText, checkboxLabel) {
     return new Promise(function (resolve) {
       var sh = sheet('<h2>' + esc(title) + '</h2><p class="hint">' + esc(detail) + '</p>' +
+        (checkboxLabel ? '<div class="gc-field"><label style="display:flex;gap:8px;align-items:center;font-size:15px">' +
+          '<input type="checkbox" id="gc-confirm-check" style="width:20px;height:20px">' + esc(checkboxLabel) + '</label></div>' : '') +
         '<div style="display:flex;gap:10px;padding:12px 16px 0"><button class="gc-btn ghost" data-act="cancel" style="flex:1">取消</button>' +
         '<button class="gc-btn danger" data-act="ok" style="flex:2">' + esc(okText) + '</button></div>');
-      sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(false); };
-      sh.q('[data-act=ok]').onclick = function () { sh.close(); resolve(true); };
+      sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(checkboxLabel ? { ok: false, checked: false } : false); };
+      sh.q('[data-act=ok]').onclick = function () {
+        var c = sh.q('#gc-confirm-check');
+        var checked = !!(c && c.checked);
+        sh.close(); resolve(checkboxLabel ? { ok: true, checked: checked } : true);
+      };
     });
   }
   function confirmDeleteMessages(ids) {
     if (!isAdmin() || !ids.length) return;
     confirmSheet('删除 ' + ids.length + ' 条消息？',
-      '删除后所有成员都看不到这些消息，附件文件一并删除，不能恢复。', '继续删除').then(function (ok) {
-      if (!ok) return;
+      '删除后所有成员都看不到这些消息，附件文件一并删除，不能恢复。',
+      '继续删除', '同步删除各人本地归档（不勾则本地留底）').then(function (r) {
+      if (!r.ok) return;
+      var target = 'messages:' + S.roomId + ':' + ids.join(',') + (r.checked ? '|sync' : '');
       return confirmSensitive('deletemessages', '再次确认删除消息',
-        '确定删除选中的 ' + ids.length + ' 条聊天记录？此操作不能恢复。',
+        '确定删除选中的 ' + ids.length + ' 条聊天记录？此操作不能恢复。'
+        + (r.checked ? '各人本地归档中的这些记录也会同步删除。' : '各人本地归档保留不删。'),
         'removemember',
-        { memberId: 'messages:' + S.roomId + ':' + ids.join(','),
-          member_id: 'messages:' + S.roomId + ':' + ids.join(',') })
+        { memberId: target, member_id: target })
         .then(function (r) {
           if (r && r.cancelled) return;
           var gone = {};
@@ -947,13 +979,16 @@
     if (delRoom) delRoom.onclick = function () {
       /* 两次确认：先输入房间名，再薄壳原生敏感确认。 */
       formSheet('删除房间', '删除「' + (room.name || '房间') + '」后全部聊天记录、附件和人设一并删除，不能恢复。输入房间名确认：',
-        [{ key: 'name', label: '房间名', placeholder: room.name || '' }], '继续删除').then(function (v) {
+        [{ key: 'name', label: '房间名', placeholder: room.name || '' },
+         { key: 'syncArchive', label: '同步删除各人本地归档（不勾则本地留底）', checkbox: true }], '继续删除').then(function (v) {
         if (!v) return;
         if (v.name !== (room.name || '')) { toast('房间名不一致，已取消删除'); return; }
+        var target = 'room:' + S.roomId + (v.syncArchive ? '|sync' : '');
         return confirmSensitive('deleteroom', '再次确认删除房间',
-          '确定删除房间「' + (room.name || '房间') + '」？全部聊天记录将一并删除，不能恢复。',
+          '确定删除房间「' + (room.name || '房间') + '」？全部聊天记录将一并删除，不能恢复。'
+          + (v.syncArchive ? '各人本地归档中的本房间记录也会同步删除。' : '各人本地归档保留不删。'),
           'removemember',
-          { memberId: 'room:' + S.roomId, member_id: 'room:' + S.roomId })
+          { memberId: target, member_id: target })
           .then(function (r) {
             if (r && r.cancelled) return;
             var goneId = S.roomId;

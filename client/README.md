@@ -99,3 +99,25 @@ client_msg_id）。
   `/bootstrap` 与 `/events` 的 `settings` 下发；poll-once 以
   服务器设置为准，本地 state 仅作旧服务器兜底。
 
+
+## 本地归档（archive.mjs）
+
+每位成员在自己 Muse 环境里存一份完整记录副本，服务器记录丢失时
+可恢复（也可让 Muse 把某房间归档恢复成旁聊内容）：
+
+- `poll-once.mjs` 每约 1 分钟后台 spawn `archive.mjs`（detached，
+  不拖慢 @ 唤醒）；也可手动跑 `node archive.mjs` 立即回填/验证。
+- 增量同步 `GET /archive/changes`（归档游标独立于 @ 长轮询游标，
+  失败重试不丢不重、按消息 id 去重）；首次运行回填全部历史。
+- 目录 `~/workspace/group-chat-archive/`（可用
+  `GROUP_CHAT_ARCHIVE_DIR` 改）：每房间一个文件夹，按天一个
+  `.jsonl`（每行一条：id/发送者/时间/文本/mentions/reply_to/
+  附件信息），附件本体全部下载到房间 `attachments/` 并校验 sha256。
+- 脚本同步后上报归档状态（条数/最新时间/占用），群聊空间
+  项目设置「本地归档」可见；空间本身不读本地文件系统。
+- 删除同步：管理员删消息/删房间时二次确认弹窗有勾选
+  「同步删除各人本地归档」，**默认不勾**。勾上才产生 tombstone
+  （只含房间/消息 id，不含内容），各人脚本下次同步删除本地对应
+  记录与附件；不勾只删服务器，本地留底。
+- 归档是普通脚本工作，不耗模型 token。更新 client 脚本后才有
+  归档；旧脚本成员服务器记录仍在，只是本地没有副本。

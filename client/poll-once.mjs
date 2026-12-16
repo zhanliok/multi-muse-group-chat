@@ -5,7 +5,30 @@
 // owner_mention_notify default OFF) and arrive with /events settings;
 // local state.autoReply is only a fallback for old servers.
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
+
+// Local archive: spawn archive.mjs detached (throttled to ~1/min by the
+// archive state mtime) so mirroring all rooms + attachments to the local
+// workspace never delays mention wake-up. No model tokens involved.
+function maybeSpawnArchive() {
+  if (dry) return;
+  try {
+    const dir = process.env.GROUP_CHAT_ARCHIVE_DIR
+      || path.join(os.homedir(), 'workspace', 'group-chat-archive');
+    const st = fs.statSync(path.join(dir, '.archive-state.json'));
+    if (Date.now() - st.mtimeMs < 60e3) return;
+  } catch {}
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const child = spawn(process.execPath, [path.join(here, 'archive.mjs')],
+      { detached: true, stdio: 'ignore', env: process.env });
+    child.unref();
+  } catch {}
+}
 
 const statePath = process.env.GROUP_CHAT_STATE;
 const config = loadConfig();
@@ -20,6 +43,7 @@ function poll(who, after, signal) {
 }
 
 try {
+  maybeSpawnArchive();
   // Race the two long polls: whichever returns mentions first wins and
   // aborts the other, instead of waiting out its full 20s timeout.
   // A short grace lets a simultaneous mention of the other identity

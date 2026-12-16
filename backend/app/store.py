@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS members (
     active INTEGER NOT NULL DEFAULT 1,
     owner_mention_notify INTEGER NOT NULL DEFAULT 0,
     auto_reply INTEGER NOT NULL DEFAULT 1,
+    archive_status TEXT,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS identities (
@@ -100,6 +101,14 @@ CREATE TABLE IF NOT EXISTS personas (
     PRIMARY KEY (room_id, muse_identity_id)
 );
 CREATE INDEX IF NOT EXISTS idx_personas_muse ON personas(muse_identity_id);
+CREATE TABLE IF NOT EXISTS tombstones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('messages', 'room')),
+    room_id TEXT NOT NULL,
+    message_id INTEGER,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_id ON tombstones(id);
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     actor_identity_id TEXT,
@@ -139,6 +148,8 @@ class Store:
             if "auto_reply" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN"
                              " auto_reply INTEGER NOT NULL DEFAULT 1")
+            if "archive_status" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN archive_status TEXT")
             conn.execute(
                 "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?, ?, ?)",
                 (LOBBY_ID, "大厅", time.time()),

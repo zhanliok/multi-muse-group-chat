@@ -39,7 +39,7 @@ markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
   previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages, room2: [] },
-  personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true }, server_time: now };
+  personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true, archive: { count: 42, bytes: 12345, latest_at: now, reported_at: now, dir_label: '~/workspace/group-chat-archive' } }, server_time: now };
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
@@ -69,14 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v7'), '首页显示界面版本 v7');
+assert(html.includes('界面 v8'), '首页显示界面版本 v7');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 7, '__GC_BUNDLE_VERSION__ = 7');
+assert(window.__GC_BUNDLE_VERSION__ === 8, '__GC_BUNDLE_VERSION__ = 8');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -109,9 +109,12 @@ assert(html.includes('多选删除') && html.includes('>删除</button>'), '管�
 window.document.querySelector('[data-a="delete"]').click();
 await sleep(150);
 assert(window.document.getElementById('gc-root').innerHTML.includes('删除 1 条消息？'), '删除消息第一次确认');
+assert(window.document.getElementById('gc-root').innerHTML.includes('同步删除各人本地归档'), '删除确认有同步归档勾选');
+assert(!window.document.querySelector('#gc-confirm-check').checked, '同步归档勾选默认不勾');
+window.document.querySelector('#gc-confirm-check').checked = true;
 window.document.querySelector('[data-act="ok"]').click();
 await sleep(200);
-assert(sensitiveCalls.length === 1 && sensitiveCalls[0].type === 'deletemessages' && sensitiveCalls[0].action === 'removemember' && sensitiveCalls[0].args.memberId === 'messages:lobby:1', '删除消息第二次走原生敏感确认（removemember 通道编码）');
+assert(sensitiveCalls.length === 1 && sensitiveCalls[0].type === 'deletemessages' && sensitiveCalls[0].action === 'removemember' && sensitiveCalls[0].args.memberId === 'messages:lobby:1|sync', '删除消息第二次走原生敏感确认（removemember 通道编码）');
 assert(window.document.getElementById('gc-root').innerHTML.includes('大家好'), '原生确认取消后消息保留');
 // 多选删除
 window.document.querySelector('[data-bubble="2"]').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
@@ -153,9 +156,11 @@ assert(sensitiveCalls.length === 2, '房间名不一致取消删除，不走原�
 window.document.querySelector('#gc-delroom').click();
 await sleep(150);
 window.document.querySelector('[data-k="name"]').value = '临时房';
+assert(!window.document.querySelector('[data-k="syncArchive"]').checked, '删房间同步勾选默认不勾');
+window.document.querySelector('[data-k="syncArchive"]').checked = true;
 window.document.querySelector('[data-act="ok"]').click();
 await sleep(200);
-assert(sensitiveCalls.length === 3 && sensitiveCalls[2].type === 'deleteroom' && sensitiveCalls[2].args.memberId === 'room:room2', '删房间第二次走原生敏感确认');
+assert(sensitiveCalls.length === 3 && sensitiveCalls[2].type === 'deleteroom' && sensitiveCalls[2].args.memberId === 'room:room2|sync', '删房间第二次走原生敏感确认');
 window.document.querySelector('#gc-back').click();
 await sleep(600);
 window.document.querySelector('#gc-back').click();
@@ -167,6 +172,7 @@ await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('项目设置') && html.includes('管理员'), '项目设置渲染成员与管理员标识');
 assert(html.includes('@我时私下提醒'), '项目设置有 @我私下提醒开关');
+assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
 assert(window.document.querySelector('#gc-notify').classList.contains('on'), '提醒开关读服务器设置（开）');
 window.document.querySelector('#gc-notify').click();
 await sleep(200);

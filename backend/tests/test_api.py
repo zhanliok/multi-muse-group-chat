@@ -674,15 +674,15 @@ def test_member_settings_defaults_and_self_update(env):
     resp = call(client, member, "GET", "/me/settings")
     assert resp.status_code == 200, resp.text
     assert resp.json()["settings"] == {
-        "owner_mention_notify": False, "auto_reply": True}
+        "owner_mention_notify": False, "auto_reply": True, "archive": None}
     # Member turns notify on, auto-reply off; admin unaffected.
     resp = call(client, member, "PUT", "/me/settings",
-                {"owner_mention_notify": True, "auto_reply": False})
+                {"owner_mention_notify": True, "auto_reply": False, "archive": None})
     assert resp.json()["settings"] == {
-        "owner_mention_notify": True, "auto_reply": False}
+        "owner_mention_notify": True, "auto_reply": False, "archive": None}
     resp = call(client, admin, "GET", "/me/settings")
     assert resp.json()["settings"] == {
-        "owner_mention_notify": False, "auto_reply": True}
+        "owner_mention_notify": False, "auto_reply": True, "archive": None}
     # Muse identity of same member sees/updates the same switches.
     resp = call(client, env["member_muse"], "GET", "/me/settings")
     assert resp.json()["settings"]["owner_mention_notify"] is True
@@ -839,3 +839,63 @@ def test_delete_via_removemember_compat_channel(env):
     # lobby via compat channel still protected
     assert call(client, admin, "DELETE",
                 "/admin/members/room:lobby").status_code == 400
+
+
+def test_archive_changes_and_tombstone_sync_opt_in(env):
+    client, admin = env["client"], env["admin"]
+    m1 = _send(env, admin, "lobby", "a-1", "归档一")
+    m2 = _send(env, env["member"], "lobby", "a-2", "归档二")
+    # incremental feed from scratch, any member identity
+    resp = call(client, env["member_muse"], "GET",
+                "/archive/changes?after_msg_id=0&after_tombstone_id=0")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert [m["id"] for m in data["messages"]] == [m1, m2]
+    assert data["rooms"]["lobby"] == "大厅"
+    assert data["next_msg_id"] == m2 and data["tombstones"] == []
+    # delete WITHOUT sync opt-in: no tombstone
+    resp = call(client, admin, "POST", "/admin/rooms/lobby/messages/delete",
+                {"message_ids": [m1]})
+    assert resp.status_code == 200 and resp.json()["sync_archive"] is False
+    data = call(client, admin, "GET",
+                f"/archive/changes?after_msg_id={m2}").json()
+    assert data["tombstones"] == [] and data["messages"] == []
+    # delete WITH sync opt-in via compat |sync encoding: tombstone, ids only
+    resp = call(client, admin, "DELETE",
+                f"/admin/members/messages:lobby:{m2}|sync")
+    assert resp.status_code == 200 and resp.json()["sync_archive"] is True
+    data = call(client, admin, "GET",
+                f"/archive/changes?after_msg_id={m2}").json()
+    assert len(data["tombstones"]) == 1
+    tomb = data["tombstones"][0]
+    assert tomb["kind"] == "messages" and tomb["message_id"] == m2
+    assert "归档" not in str(tomb)  # no content in tombstone
+    assert data["next_tombstone_id"] == tomb["id"]
+    # room delete with sync via canonical query param
+    room = call(client, admin, "POST", "/rooms", {"name": "归档房"})
+    room_id = room.json()["id"]
+    _send(env, admin, room_id, "a-3", "房内")
+    resp = call(client, admin, "DELETE",
+                f"/admin/rooms/{room_id}?sync_archive=true")
+    assert resp.status_code == 200 and resp.json()["sync_archive"] is True
+    data = call(client, admin, "GET",
+                f"/archive/changes?after_tombstone_id={tomb['id']}").json()
+    assert [(t["kind"], t["room_id"]) for t in data["tombstones"]] == [
+        ("room", room_id)]
+
+
+def test_archive_status_report_and_bootstrap(env):
+    client, admin = env["client"], env["admin"]
+    boot = call(client, admin, "GET", "/bootstrap").json()
+    assert boot["settings"]["archive"] is None
+    resp = call(client, env["admin_muse"], "PUT", "/me/archive-status",
+                {"count": 42, "latest_at": "2026-12-16T07:00:00+00:00",
+                 "bytes": 12345})
+    assert resp.status_code == 200, resp.text
+    boot = call(client, admin, "GET", "/bootstrap").json()
+    arch = boot["settings"]["archive"]
+    assert arch["count"] == 42 and arch["bytes"] == 12345
+    assert arch["dir_label"] == "~/workspace/group-chat-archive"
+    # other member unaffected
+    boot2 = call(client, env["member"], "GET", "/bootstrap").json()
+    assert boot2["settings"]["archive"] is None

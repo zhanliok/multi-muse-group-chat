@@ -109,6 +109,14 @@ class TransferAdminBody(BaseModel):
 
 class DeleteMessagesBody(BaseModel):
     message_ids: list[int] = Field(min_length=1, max_length=200)
+    sync_archive: bool = False
+
+
+class ArchiveStatusBody(BaseModel):
+    count: int = Field(ge=0)
+    latest_at: str | None = Field(default=None, max_length=64)
+    bytes: int = Field(ge=0)
+    dir_label: str = Field(default="~/workspace/group-chat-archive", max_length=128)
 
 
 class SettingsBody(BaseModel):
@@ -336,11 +344,18 @@ def create_app(data_dir: str) -> FastAPI:
 
     def member_settings(member_id: str) -> dict:
         row = store.query_one(
-            "SELECT owner_mention_notify, auto_reply FROM members"
-            " WHERE id = ?", (member_id,))
+            "SELECT owner_mention_notify, auto_reply, archive_status"
+            " FROM members WHERE id = ?", (member_id,))
+        archive = None
+        if row and row["archive_status"]:
+            try:
+                archive = json.loads(row["archive_status"])
+            except (ValueError, TypeError):
+                archive = None
         return {
             "owner_mention_notify": bool(row["owner_mention_notify"]) if row else False,
             "auto_reply": bool(row["auto_reply"]) if row else True,
+            "archive": archive,
         }
 
     def update_member_settings(identity: dict, updates: dict) -> dict:
@@ -443,7 +458,8 @@ def create_app(data_dir: str) -> FastAPI:
                           ignore_errors=True)
 
     def delete_messages(identity: dict, room_id: str,
-                        message_ids: list[int]) -> dict:
+                        message_ids: list[int],
+                        sync_archive: bool = False) -> dict:
         get_room(room_id)
         ids = list(dict.fromkeys(int(i) for i in message_ids))
         if not ids or len(ids) > 200 or any(i <= 0 for i in ids):
@@ -470,6 +486,14 @@ def create_app(data_dir: str) -> FastAPI:
             conn.execute(
                 f"DELETE FROM messages WHERE room_id = ? AND id IN ({ph})",
                 (room_id, *found))
+            if sync_archive:
+                # Tombstones carry ids only (no content): member archive
+                # scripts delete their local copies on next sync.
+                conn.executemany(
+                    "INSERT INTO tombstones"
+                    " (kind, room_id, message_id, created_at)"
+                    " VALUES ('messages', ?, ?, ?)",
+                    [(room_id, mid, time.time()) for mid in found])
             conn.execute(
                 "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
                 " action, detail, created_at)"
@@ -480,9 +504,11 @@ def create_app(data_dir: str) -> FastAPI:
             conn.commit()
         cleanup_files(file_ids)
         return {"room_id": room_id, "deleted": found,
-                "missing": [i for i in ids if i not in found]}
+                "missing": [i for i in ids if i not in found],
+                "sync_archive": sync_archive}
 
-    def delete_room(identity: dict, room_id: str) -> dict:
+    def delete_room(identity: dict, room_id: str,
+                    sync_archive: bool = False) -> dict:
         room = get_room(room_id)
         count = store.query_one("SELECT COUNT(*) AS c FROM rooms")["c"]
         if room_id == "lobby" or count <= 1:
@@ -503,6 +529,12 @@ def create_app(data_dir: str) -> FastAPI:
             conn.execute(
                 "DELETE FROM read_cursors WHERE room_id = ?", (room_id,))
             conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+            if sync_archive:
+                conn.execute(
+                    "INSERT INTO tombstones"
+                    " (kind, room_id, message_id, created_at)"
+                    " VALUES ('room', ?, NULL, ?)",
+                    (room_id, time.time()))
             conn.execute(
                 "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
                 " action, detail, created_at)"
@@ -512,7 +544,8 @@ def create_app(data_dir: str) -> FastAPI:
                  f" messages {len(msg_ids)}", time.time()))
             conn.commit()
         cleanup_files(file_ids)
-        return {"deleted_room": room_id, "messages_deleted": len(msg_ids)}
+        return {"deleted_room": room_id, "messages_deleted": len(msg_ids),
+                "sync_archive": sync_archive}
 
     # ---- members --------------------------------------------------------
     @app.get("/members")
@@ -564,6 +597,65 @@ def create_app(data_dir: str) -> FastAPI:
         return {"settings": update_member_settings(
             identity, body.model_dump(exclude_none=True))}
 
+    # ---- local archive sync -------------------------------------------
+    @app.get("/archive/changes")
+    async def archive_changes(request: Request, after_msg_id: int = 0,
+                              after_tombstone_id: int = 0, limit: int = 200):
+        """Incremental feed for each member's local archive script:
+        all rooms' messages after the archive cursor plus delete
+        tombstones (ids only) the admin opted to sync. Independent of
+        the mention long-poll cursors."""
+        await authenticate(request)
+        limit = max(1, min(limit, 500))
+        rows = store.query(
+            "SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (after_msg_id, limit))
+        tombs = store.query(
+            "SELECT * FROM tombstones WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (after_tombstone_id, limit))
+        max_msg = store.query_one(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM messages")["m"]
+        max_tomb = store.query_one(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM tombstones")["m"]
+        rooms = {r["id"]: r["name"] for r in store.query(
+            "SELECT id, name FROM rooms")}
+        # file meta for attachment archiving
+        file_ids = sorted({r["file_id"] for r in rows if r["file_id"]})
+        files = {}
+        if file_ids:
+            ph = ",".join("?" * len(file_ids))
+            for f in store.query(
+                    f"SELECT id, name, size, sha256, mime, status"
+                    f" FROM files WHERE id IN ({ph})", tuple(file_ids)):
+                files[f["id"]] = dict(f)
+        return {
+            "messages": message_dicts(rows),
+            "tombstones": [{
+                "id": t["id"], "kind": t["kind"], "room_id": t["room_id"],
+                "message_id": t["message_id"],
+                "created_at": iso(t["created_at"]),
+            } for t in tombs],
+            "rooms": rooms,
+            "files": files,
+            "next_msg_id": (rows[-1]["id"] if len(rows) == limit
+                            else max(after_msg_id, max_msg)),
+            "next_tombstone_id": (tombs[-1]["id"] if len(tombs) == limit
+                                  else max(after_tombstone_id, max_tomb)),
+            "has_more": len(rows) == limit or len(tombs) == limit,
+        }
+
+    @app.put("/me/archive-status")
+    async def put_archive_status(request: Request):
+        """Archive script reports its local status so the space UI can
+        show count/latest/size without reading the local filesystem."""
+        identity = await authenticate(request)
+        body = parse_body(request, ArchiveStatusBody)
+        status = {**body.model_dump(), "reported_at": iso(time.time())}
+        store.execute(
+            "UPDATE members SET archive_status = ? WHERE id = ?",
+            (json.dumps(status), identity["member_id"]))
+        return {"archive": status}
+
     @app.post("/admin/members", status_code=201)
     async def add_member(request: Request):
         identity = await authenticate(request)
@@ -582,10 +674,16 @@ def create_app(data_dir: str) -> FastAPI:
         # Compat: existing thin shells only expose removemember as a
         # sensitive (native-confirm) action, so bundle v7+ deletes via
         # member_id="room:<room_id>" / "messages:<room_id>:<id,id,...>".
+        # Bundle v8+ appends "|sync" when the admin ticked
+        # "同步删除各人本地归档" (default unticked = no suffix).
         # Same admin check; canonical APIs are DELETE /admin/rooms/{id}
         # and POST /admin/rooms/{id}/messages/delete.
+        sync_archive = member_id.endswith("|sync")
+        if sync_archive:
+            member_id = member_id[: -len("|sync")]
         if member_id.startswith("room:"):
-            return delete_room(identity, member_id[len("room:"):])
+            return delete_room(identity, member_id[len("room:"):],
+                               sync_archive)
         if member_id.startswith("messages:"):
             rest = member_id[len("messages:"):]
             room_id, sep, id_list = rest.rpartition(":")
@@ -595,7 +693,7 @@ def create_app(data_dir: str) -> FastAPI:
                 ids = [int(x) for x in id_list.split(",") if x]
             except ValueError:
                 raise ApiError(422, "bad message id list")
-            return delete_messages(identity, room_id, ids)
+            return delete_messages(identity, room_id, ids, sync_archive)
         if member_id == identity["member_id"]:
             raise ApiError(400, "admin cannot remove themselves")
         target = store.query_one(
@@ -830,17 +928,19 @@ def create_app(data_dir: str) -> FastAPI:
         return {"id": room_id, "name": name, "previous_name": old_name}
 
     @app.delete("/admin/rooms/{room_id}")
-    async def admin_delete_room(request: Request, room_id: str):
+    async def admin_delete_room(request: Request, room_id: str,
+                                sync_archive: bool = False):
         identity = await authenticate(request)
         require_admin(identity)
-        return delete_room(identity, room_id)
+        return delete_room(identity, room_id, sync_archive)
 
     @app.post("/admin/rooms/{room_id}/messages/delete")
     async def admin_delete_messages(request: Request, room_id: str):
         identity = await authenticate(request)
         require_admin(identity)
         body = parse_body(request, DeleteMessagesBody)
-        return delete_messages(identity, room_id, body.message_ids)
+        return delete_messages(identity, room_id, body.message_ids,
+                               body.sync_archive)
 
     @app.get("/rooms/{room_id}/summary")
     async def get_summary(request: Request, room_id: str):
