@@ -40,7 +40,13 @@ MAX_NICKNAME_CHARS = 32
 MAX_PERSONA_NAME_CHARS = 64
 MAX_PERSONA_TEXT_CHARS = 4000
 TIMESTAMP_WINDOW = 300                # seconds, signature freshness
-ONLINE_WINDOW = 40                    # seconds since last_seen => online
+ONLINE_WINDOW = 40                    # owner: seconds since last_seen => online
+# Muse wake hooks are paused by the platform while the owner's Muse is
+# idle (observed bursts every ~15 min with gaps up to ~14 min), so a
+# 40s window flaps offline between bursts even though mentions are
+# still picked up on the next burst. Give muse identities a window
+# covering that cadence; owners (space polling) stay near-real-time.
+MUSE_ONLINE_WINDOW = 16 * 60
 RATE_LIMIT = 240                      # requests per identity per minute
 ALLOWED_MIME = {
     "image/png", "image/jpeg", "image/gif", "image/webp",
@@ -383,8 +389,9 @@ def create_app(data_dir: str) -> FastAPI:
                 "personas": (personas_by_muse.get(i["id"], [])
                              if i["kind"] == "muse" else []),
                 "is_admin": bool(i["is_admin"]),
-                "online": bool(i["last_seen"]
-                               and now - i["last_seen"] < ONLINE_WINDOW),
+                "online": bool(i["last_seen"] and now - i["last_seen"] < (
+                    MUSE_ONLINE_WINDOW if i["kind"] == "muse"
+                    else ONLINE_WINDOW)),
                 "last_seen": iso(i["last_seen"]),
                 # Latest subscription usage, Muse identities only.
                 "usage": (usage_by_member.get(i["member_id"])

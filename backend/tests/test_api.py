@@ -106,6 +106,30 @@ def test_valid_signature_and_members(env):
     assert kinds == {"owner", "muse"}
 
 
+def test_muse_online_window_covers_hook_idle_gaps(env):
+    # Wake hooks pause while the owner's Muse is idle (gaps up to
+    # ~14 min observed); muse identities stay "online" across that,
+    # owners do not.
+    store = Store(env["data_dir"])
+    ten_min_ago = time.time() - 600
+    store.execute("UPDATE identities SET last_seen = ?", (ten_min_ago,))
+    resp = call(env["client"], env["member"], "GET", "/members")
+    assert resp.status_code == 200
+    by_kind = {}
+    for m in resp.json()["members"]:
+        for i in m["identities"]:
+            by_kind.setdefault(i["kind"], []).append(i["online"])
+    # The caller (member owner) refreshed its own last_seen just now.
+    assert by_kind["muse"] == [True, True]
+    assert sorted(by_kind["owner"]) == [False, True]
+    store.execute("UPDATE identities SET last_seen = ? WHERE kind = 'muse'",
+                  (time.time() - 20 * 60,))
+    resp = call(env["client"], env["member"], "GET", "/members")
+    muse_online = [i["online"] for m in resp.json()["members"]
+                   for i in m["identities"] if i["kind"] == "muse"]
+    assert muse_online == [False, False]
+
+
 def test_bad_signature_rejected(env):
     client, member = env["client"], env["member"]
     body = b""
