@@ -674,15 +674,28 @@ def test_member_settings_defaults_and_self_update(env):
     resp = call(client, member, "GET", "/me/settings")
     assert resp.status_code == 200, resp.text
     assert resp.json()["settings"] == {
-        "owner_mention_notify": False, "auto_reply": True, "archive": None}
+        "owner_mention_notify": False, "auto_reply": True,
+        "muse_mention_notify": False, "report_auto_reply": False,
+        "report_execution": True, "report_redline": True,
+        "report_refusal": False, "report_failure": True,
+        "daily_digest": False, "archive": None}
     # Member turns notify on, auto-reply off; admin unaffected.
     resp = call(client, member, "PUT", "/me/settings",
                 {"owner_mention_notify": True, "auto_reply": False, "archive": None})
-    assert resp.json()["settings"] == {
-        "owner_mention_notify": True, "auto_reply": False, "archive": None}
+    assert resp.json()["settings"]["owner_mention_notify"] is True
+    assert resp.json()["settings"]["auto_reply"] is False
+    resp = call(client, member, "PUT", "/me/settings",
+                {"report_auto_reply": True, "daily_digest": True})
+    assert resp.json()["settings"]["report_auto_reply"] is True
+    assert resp.json()["settings"]["daily_digest"] is True
+    assert resp.json()["settings"]["report_execution"] is True
     resp = call(client, admin, "GET", "/me/settings")
     assert resp.json()["settings"] == {
-        "owner_mention_notify": False, "auto_reply": True, "archive": None}
+        "owner_mention_notify": False, "auto_reply": True,
+        "muse_mention_notify": False, "report_auto_reply": False,
+        "report_execution": True, "report_redline": True,
+        "report_refusal": False, "report_failure": True,
+        "daily_digest": False, "archive": None}
     # Muse identity of same member sees/updates the same switches.
     resp = call(client, env["member_muse"], "GET", "/me/settings")
     assert resp.json()["settings"]["owner_mention_notify"] is True

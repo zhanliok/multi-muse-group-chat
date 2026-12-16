@@ -39,7 +39,7 @@ markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
   previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages, room2: [] },
-  personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true, archive: { count: 42, bytes: 12345, latest_at: now, reported_at: now, dir_label: '~/workspace/group-chat-archive' } }, server_time: now };
+  personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true, muse_mention_notify: false, report_auto_reply: false, report_execution: true, report_redline: true, report_refusal: false, report_failure: true, daily_digest: false, archive: { count: 42, bytes: 12345, latest_at: now, reported_at: now, dir_label: '~/workspace/group-chat-archive' } }, server_time: now };
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
@@ -69,14 +69,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v8'), '首页显示界面版本 v7');
+assert(html.includes('界面 v9'), '首页显示界面版本 v9');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 8, '__GC_BUNDLE_VERSION__ = 8');
+assert(window.__GC_BUNDLE_VERSION__ === 9, '__GC_BUNDLE_VERSION__ = 8');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -171,12 +171,21 @@ window.document.querySelector('#gc-gear').click();
 await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('项目设置') && html.includes('管理员'), '项目设置渲染成员与管理员标识');
-assert(html.includes('@我时私下提醒'), '项目设置有 @我私下提醒开关');
+assert(html.includes('提醒设置') && !html.includes('@我时私下提醒'), '项目设置只留提醒设置跳转行');
 assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
-assert(window.document.querySelector('#gc-notify').classList.contains('on'), '提醒开关读服务器设置（开）');
-window.document.querySelector('#gc-notify').click();
+window.document.querySelector('#gc-notify-link').click();
+await sleep(200);
+html = window.document.getElementById('gc-root').innerHTML;
+assert(html.includes('@我时私下提醒') && html.includes('@我的 Muse 时提醒我') && html.includes('回复后汇报') && html.includes('每日群聊摘要'), '提醒独立页分组开关齐全');
+assert(!html.includes('加入') || !html.includes('退出提醒'), '无加入退出提醒');
+assert(window.document.querySelector('[data-notify="owner_mention_notify"]').classList.contains('on'), '提醒开关读服务器设置（开）');
+assert(!window.document.querySelector('[data-notify="report_auto_reply"]').classList.contains('on'), '回复后汇报默认关');
+assert(window.document.querySelector('[data-notify="report_execution"]').classList.contains('on'), '执行汇报默认开');
+window.document.querySelector('[data-notify="report_auto_reply"]').click();
 await sleep(200);
 assert(calls.includes('renameroom'), '提醒开关经 renameroom 通道写服务器 settings');
+window.document.querySelector('#gc-back').click();
+await sleep(200);
 const removeBtn = window.document.querySelector('[data-remove]');
 assert(!!removeBtn, '管理员可见移除按钮');
 removeBtn.click();

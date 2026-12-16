@@ -1,8 +1,9 @@
 // One long-poll cycle for the wake hook. Prints one JSON line:
 // {"decision":"silent"|"wake","reason":...,"payload":{...}}
 // State: GROUP_CHAT_STATE file {museAfter, ownerAfter, autoReply}
-// Switches live on the server per member (auto_reply default on,
-// owner_mention_notify default OFF) and arrive with /events settings;
+// Switches live on the server per member and arrive with /events
+// settings (reminder settings page: @owner/@muse notify, report
+// toggles, daily digest; reading them here costs no model tokens);
 // local state.autoReply is only a fallback for old servers.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -73,7 +74,8 @@ try {
   const settings = museEv?.settings || ownerEv?.settings || null;
   const autoReply = settings ? !!settings.auto_reply : state.autoReply;
   const ownerNotify = settings ? !!settings.owner_mention_notify : false;
-  if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; }
+  const museNotify = settings ? !!settings.muse_mention_notify : false;
+  if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
   const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
   if (!dry) {
@@ -95,7 +97,12 @@ try {
     } catch { for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = false; }
   }
   const items = [];
-  if (museMsgs.length) items.push({ type: autoReply ? 'muse_mention' : 'muse_mention_paused', messages: museMsgs });
+  // @Muse notify coexists with auto-reply in ONE wake: autoReply on ->
+  // muse_mention item carries notify_owner flag; autoReply off but
+  // notify on -> muse_mention_notify (remind only, no group reply);
+  // both off -> muse_mention_paused only if... no: stay silent below.
+  if (museMsgs.length && autoReply) items.push({ type: 'muse_mention', notify_owner: museNotify, messages: museMsgs });
+  else if (museMsgs.length && museNotify) items.push({ type: 'muse_mention_notify', messages: museMsgs });
   // @owner private reminder is opt-in (default off): when off, do not
   // wake; the owner cursor above already advanced so nothing piles up.
   if (ownerMsgs.length && ownerNotify) items.push({ type: 'owner_mention', messages: ownerMsgs });
@@ -120,7 +127,7 @@ try {
         } catch (e) { item.context[room] = { error: String(e.message || e) }; }
       }
     }
-    console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention', payload: { items } }));
+    console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention', payload: { items, settings: settings || state.settings || null } }));
   }
 } catch (e) {
   console.log(JSON.stringify({ decision: 'silent', reason: `poll error: ${String(e.message || e).slice(0, 200)}` }));

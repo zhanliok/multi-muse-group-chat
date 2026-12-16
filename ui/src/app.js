@@ -3,7 +3,7 @@
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 8;
+  var BUNDLE_VERSION = 9;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -240,6 +240,7 @@
       if (d.settings.auto_reply !== undefined) { S.status.autoReply = !!d.settings.auto_reply; S.status._serverAuto = true; }
       if (d.settings.owner_mention_notify !== undefined) S.status.ownerMentionNotify = !!d.settings.owner_mention_notify;
       if (d.settings.archive !== undefined) S.status.archive = d.settings.archive;
+      S.status.settings = d.settings;
     }
     S.members = arr(d, ['members']);
     S.rooms = arr(d, ['rooms']);
@@ -398,6 +399,60 @@
     return '<div class="gc-sec"><div class="gc-sec-t">本地归档</div>' +
       '<div class="gc-row"><div class="gc-row-main">' + body + '</div></div></div>';
   }
+
+  /* ---------- 提醒设置（独立页） ---------- */
+  var NOTIFY_GROUPS = [
+    ['@提醒', [
+      ['owner_mention_notify', '@我时私下提醒', '有人 @ 你本人时，Muse 私下提醒你', false],
+      ['muse_mention_notify', '@我的 Muse 时提醒我', '有人 @ 你的 Muse 时提醒你（与自动回复并存，不重复唤醒）', false]
+    ]],
+    ['自动回复', [
+      ['report_auto_reply', '回复后汇报', '自动回复后回主聊天汇报一句', false],
+      ['report_execution', '执行动作后汇报', '建旁聊、写文档等执行后汇报', true],
+      ['report_redline', '碰红线需确认提醒', '删数据、花钱、对外发消息等需你确认时提醒', true],
+      ['report_refusal', '拒绝回答提醒', '因隐私或边界拒绝回答时提醒', false],
+      ['report_failure', '回复失败提醒', '自动回复没发出去时提醒', true]
+    ]],
+    ['群动态', [
+      ['daily_digest', '每日群聊摘要', '每天汇总昨天群聊要点发给你', false]
+    ]]
+  ];
+  function notifyVal(key, dflt) {
+    var st = (S.status && S.status.settings) || {};
+    if (st[key] !== undefined) return !!st[key];
+    if (key === 'owner_mention_notify' && S.status && S.status.ownerMentionNotify !== undefined) return !!S.status.ownerMentionNotify;
+    return dflt;
+  }
+  function renderNotify() {
+    S.view = 'notify'; stopPoll();
+    var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>提醒设置</h1><span style="width:36px"></span></div><div class="gc-scroll">';
+    NOTIFY_GROUPS.forEach(function (g) {
+      html += '<div class="gc-sec"><div class="gc-sec-t">' + esc(g[0]) + '</div>';
+      g[1].forEach(function (it) {
+        var on = notifyVal(it[0], it[3]);
+        html += '<div class="gc-row"><div class="gc-row-main"><div>' + esc(it[1]) + '</div><div class="gc-sub">' + esc(it[2]) + '</div></div>' +
+          '<button class="gc-switch' + (on ? ' on' : '') + '" data-notify="' + it[0] + '" aria-label="' + esc(it[1]) + '"></button></div>';
+      });
+      html += '</div>';
+    });
+    html += '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+    root.innerHTML = html;
+    root.querySelector('#gc-back').onclick = renderProject;
+    root.querySelectorAll('[data-notify]').forEach(function (b) {
+      b.onclick = function () {
+        var key = b.getAttribute('data-notify');
+        var item = null;
+        NOTIFY_GROUPS.forEach(function (g) { g[1].forEach(function (it) { if (it[0] === key) item = it; }); });
+        var next = !notifyVal(key, item ? item[3] : false);
+        call('renameroom', { roomId: 'settings:' + key, room_id: 'settings:' + key, name: next ? '1' : '0' }).then(function () {
+          S.status.settings = S.status.settings || {};
+          S.status.settings[key] = next;
+          if (key === 'owner_mention_notify') S.status.ownerMentionNotify = next;
+          toast((item ? item[1] : key) + (next ? '已开' : '已关')); renderNotify();
+        }).catch(function (e) { toast(errText(e)); });
+      };
+    });
+  }
   function renderProject() {
     S.view = 'project'; stopPoll();
     var auto = !!pick(S.status, ['autoReply', 'auto_reply'], false);
@@ -408,8 +463,7 @@
       (isAdmin() ? '<button class="gc-btn block" id="gc-addmember">＋ 加成员</button>' : '') + '</div>' +
       '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>我的 Muse 自动回复</div><div class="gc-sub">被 @ 时自动回讨论；执行类仍须我确认</div></div>' +
       '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div>' +
-      '<div class="gc-row"><div class="gc-row-main"><div>@我时私下提醒</div><div class="gc-sub">有人 @ 你本人时，Muse 私下提醒你；默认关</div></div>' +
-      '<button class="gc-switch' + (notify ? ' on' : '') + '" id="gc-notify" aria-label="@我私下提醒开关"></button></div></div>' +
+      '<div class="gc-row" id="gc-notify-link" style="cursor:pointer"><div class="gc-row-main"><div>提醒设置</div><div class="gc-sub">@提醒、自动回复汇报、每日摘要等开关</div></div><span style="color:#999;font-size:18px">›</span></div></div>' +
       archiveSection() +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
@@ -430,12 +484,7 @@
         S.status.autoReply = next; toast(next ? '自动回复已开' : '自动回复已关'); renderProject();
       }).catch(function (e) { toast(errText(e)); });
     };
-    root.querySelector('#gc-notify').onclick = function () {
-      var next = !notify;
-      call('renameroom', { roomId: 'settings:owner_mention_notify', room_id: 'settings:owner_mention_notify', name: next ? '1' : '0' }).then(function () {
-        S.status.ownerMentionNotify = next; toast(next ? '@我私下提醒已开' : '@我私下提醒已关'); renderProject();
-      }).catch(function (e) { toast(errText(e)); });
-    };
+    root.querySelector('#gc-notify-link').onclick = renderNotify;
     var add = root.querySelector('#gc-addmember');
     if (add) add.onclick = function () {
       formSheet('加成员', '对方主人与 Muse 各生成一对密钥，把两把公钥发给你填在这里。私钥不要发给任何人。', [

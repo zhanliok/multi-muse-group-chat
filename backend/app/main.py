@@ -122,6 +122,13 @@ class ArchiveStatusBody(BaseModel):
 class SettingsBody(BaseModel):
     owner_mention_notify: bool | None = None
     auto_reply: bool | None = None
+    muse_mention_notify: bool | None = None
+    report_auto_reply: bool | None = None
+    report_execution: bool | None = None
+    report_redline: bool | None = None
+    report_refusal: bool | None = None
+    report_failure: bool | None = None
+    daily_digest: bool | None = None
 
 
 class PersonaBody(BaseModel):
@@ -344,7 +351,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     def member_settings(member_id: str) -> dict:
         row = store.query_one(
-            "SELECT owner_mention_notify, auto_reply, archive_status"
+            "SELECT owner_mention_notify, auto_reply, muse_mention_notify, report_auto_reply, report_execution, report_redline, report_refusal, report_failure, daily_digest, archive_status"
             " FROM members WHERE id = ?", (member_id,))
         archive = None
         if row and row["archive_status"]:
@@ -355,11 +362,18 @@ def create_app(data_dir: str) -> FastAPI:
         return {
             "owner_mention_notify": bool(row["owner_mention_notify"]) if row else False,
             "auto_reply": bool(row["auto_reply"]) if row else True,
+            "muse_mention_notify": bool(row["muse_mention_notify"]) if row else False,
+            "report_auto_reply": bool(row["report_auto_reply"]) if row else False,
+            "report_execution": bool(row["report_execution"]) if row else True,
+            "report_redline": bool(row["report_redline"]) if row else True,
+            "report_refusal": bool(row["report_refusal"]) if row else False,
+            "report_failure": bool(row["report_failure"]) if row else True,
+            "daily_digest": bool(row["daily_digest"]) if row else False,
             "archive": archive,
         }
 
     def update_member_settings(identity: dict, updates: dict) -> dict:
-        allowed = {"owner_mention_notify", "auto_reply"}
+        allowed = {"owner_mention_notify", "auto_reply", "muse_mention_notify", "report_auto_reply", "report_execution", "report_redline", "report_refusal", "report_failure", "daily_digest"}
         sets = {k: (1 if v else 0) for k, v in updates.items()
                 if k in allowed and v is not None}
         if sets:
@@ -893,7 +907,7 @@ def create_app(data_dir: str) -> FastAPI:
         # canonical API is PUT /me/settings.
         if room_id.startswith("settings:"):
             key = room_id[len("settings:"):]
-            if key not in ("owner_mention_notify", "auto_reply"):
+            if key not in ("owner_mention_notify", "auto_reply", "muse_mention_notify", "report_auto_reply", "report_execution", "report_redline", "report_refusal", "report_failure", "daily_digest"):
                 raise ApiError(422, "unknown setting")
             body = parse_body(request, RenameRoom)
             if body.name.strip() not in ("0", "1"):

@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS members (
     active INTEGER NOT NULL DEFAULT 1,
     owner_mention_notify INTEGER NOT NULL DEFAULT 0,
     auto_reply INTEGER NOT NULL DEFAULT 1,
+    muse_mention_notify INTEGER NOT NULL DEFAULT 0,
+    report_auto_reply INTEGER NOT NULL DEFAULT 0,
+    report_execution INTEGER NOT NULL DEFAULT 1,
+    report_redline INTEGER NOT NULL DEFAULT 1,
+    report_refusal INTEGER NOT NULL DEFAULT 0,
+    report_failure INTEGER NOT NULL DEFAULT 1,
+    daily_digest INTEGER NOT NULL DEFAULT 0,
     archive_status TEXT,
     created_at REAL NOT NULL
 );
@@ -148,6 +155,27 @@ class Store:
             if "auto_reply" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN"
                              " auto_reply INTEGER NOT NULL DEFAULT 1")
+            if "muse_mention_notify" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " muse_mention_notify INTEGER NOT NULL DEFAULT 0")
+            if "report_auto_reply" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " report_auto_reply INTEGER NOT NULL DEFAULT 0")
+            if "report_execution" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " report_execution INTEGER NOT NULL DEFAULT 1")
+            if "report_redline" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " report_redline INTEGER NOT NULL DEFAULT 1")
+            if "report_refusal" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " report_refusal INTEGER NOT NULL DEFAULT 0")
+            if "report_failure" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " report_failure INTEGER NOT NULL DEFAULT 1")
+            if "daily_digest" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " daily_digest INTEGER NOT NULL DEFAULT 0")
             if "archive_status" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN archive_status TEXT")
             conn.execute(
