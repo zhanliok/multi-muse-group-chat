@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
 import { buildWakeItems } from './wake-items.mjs';
+import { effectiveAutoReply } from './rules.mjs';
 import {
   checkStuck, loadRegistry, saveRegistry, stuckThresholdMs, stuckWatchPath,
 } from './stuck-watch.mjs';
@@ -190,10 +191,12 @@ try {
         ? ownerEv.rules_accepted_version : null);
   // Server-side per-member switches (same member either identity).
   const settings = museEv?.settings || ownerEv?.settings || null;
-  const autoReply = settings ? !!settings.auto_reply : state.autoReply;
+  const autoReplySetting = settings ? !!settings.auto_reply : state.autoReply;
+  const autoReply = effectiveAutoReply({ autoReply: autoReplySetting,
+    rulesVersion, rulesAcceptedVersion });
   const ownerNotify = settings ? !!settings.owner_mention_notify : false;
   const museNotify = settings ? !!settings.muse_mention_notify : false;
-  if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
+  if (settings) { state.autoReply = autoReplySetting; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
   // External-model / system senders never raise an owner alert: their
   // @ owner is a plain reply mention (or a system notice to a Muse).

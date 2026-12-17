@@ -370,10 +370,13 @@ def new_id() -> str:
 def get_rules_version(store: Store) -> int:
     row = store.query_one(
         "SELECT value FROM server_settings WHERE key = 'rules_version'")
+    # Fail-closed (plan §5/§7): the row is seeded at init, so a
+    # missing or unparsable value means corruption/tampering --
+    # return 0 (disabled), never silently re-enable direct exec.
     try:
-        return int(row["value"]) if row else 1
+        return int(row["value"]) if row else 0
     except (TypeError, ValueError):
-        return 1
+        return 0
 
 
 def set_rules_version(store: Store, version: int) -> None:

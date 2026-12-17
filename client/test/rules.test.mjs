@@ -3,7 +3,7 @@
 // Run: node --test client/test/rules.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { directExecDecision, wakeClientMsgId } from '../rules.mjs';
+import { directExecDecision, effectiveAutoReply, wakeClientMsgId } from '../rules.mjs';
 
 const ok = { senderIsAdmin: true, rulesVersion: 1, rulesAcceptedVersion: 1 };
 
@@ -70,4 +70,20 @@ test('wake client_msg_id is deterministic, no random suffix', () => {
   assert.equal(wakeClientMsgId([101]), wakeClientMsgId([101]));
   assert.throws(() => wakeClientMsgId([]));
   assert.throws(() => wakeClientMsgId([0]));
+});
+
+test('acceptance 2: never accepted -> auto-reply off (new server)', () => {
+  assert.equal(effectiveAutoReply({ autoReply: true,
+    rulesVersion: 1, rulesAcceptedVersion: null }), false);
+  // Accepted current or older version: chat stays on.
+  assert.equal(effectiveAutoReply({ autoReply: true,
+    rulesVersion: 2, rulesAcceptedVersion: 2 }), true);
+  assert.equal(effectiveAutoReply({ autoReply: true,
+    rulesVersion: 2, rulesAcceptedVersion: 1 }), true);
+  // Old server without rules fields: legacy behaviour.
+  assert.equal(effectiveAutoReply({ autoReply: true,
+    rulesVersion: null, rulesAcceptedVersion: null }), true);
+  // Setting off stays off regardless.
+  assert.equal(effectiveAutoReply({ autoReply: false,
+    rulesVersion: 1, rulesAcceptedVersion: 1 }), false);
 });

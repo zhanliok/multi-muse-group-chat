@@ -141,3 +141,19 @@ def test_existing_members_backfilled_on_migration(tmp_path):
         "SELECT rules_accepted_version FROM members WHERE id = 'm1'")
     assert row["rules_accepted_version"] == 1
     assert get_rules_version(store) == 1
+
+
+def test_rules_version_missing_or_corrupt_fails_closed(tmp_path):
+    # Seeded at init; missing/corrupt afterwards must disable (0),
+    # never silently re-enable direct exec.
+    from app.store import Store, get_rules_version, set_rules_version
+
+    store = Store(str(tmp_path / "db"))
+    assert get_rules_version(store) == 1
+    set_rules_version(store, 0)
+    store.execute(
+        "UPDATE server_settings SET value = 'x'"
+        " WHERE key = 'rules_version'")
+    assert get_rules_version(store) == 0
+    store.execute("DELETE FROM server_settings WHERE key = 'rules_version'")
+    assert get_rules_version(store) == 0

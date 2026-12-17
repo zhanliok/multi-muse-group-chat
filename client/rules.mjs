@@ -38,6 +38,20 @@ export function directExecDecision({
   return { direct: true, reason: 'admin_rules_accepted' };
 }
 
+// Effective auto-reply (plan v3 §2.1, acceptance 2): a member who
+// has NEVER accepted any rules version gets no auto-reply on a new
+// server (integer rules_version + accepted === null), routing to
+// notify/silent instead. Accepted an older version: only direct
+// exec closes, chat stays. Old server (no rules_version field):
+// keep legacy behaviour.
+export function effectiveAutoReply({
+  autoReply, rulesVersion, rulesAcceptedVersion,
+} = {}) {
+  if (Number.isInteger(rulesVersion)
+      && rulesAcceptedVersion === null) return false;
+  return autoReply === true;
+}
+
 // Deterministic client_msg_id for wake replies (plan §5 layer 1):
 // derived only from the mentioned message ids, never random/time.
 export function wakeClientMsgId(messageIds) {

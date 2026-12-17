@@ -109,3 +109,30 @@ test('registry persists reminded before wake (crash-safe dedup)', () => {
   }), []);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('trigger defaults to registrar (sender), not next owner', () => {
+  const reg = { tasks: [] };
+  const t0 = 6_000_000_000;
+  // Sender muse-a registers handoff to muse-b without --trigger.
+  const row = registerTask(reg, { roomId: 'room1', taskMessageId: 202,
+    node: '交接', nextOwnerId: 'muse-b', registrarId: 'muse-a',
+    now: t0 });
+  assert.equal(row.trigger_owner_id, 'muse-a');
+  // Next owner's machine never alerts; sender's does.
+  assert.deepEqual(checkStuck(reg, {
+    now: t0 + 31 * MIN, selfIdentityId: 'muse-b' }), []);
+  assert.equal(checkStuck(reg, {
+    now: t0 + 31 * MIN, selfIdentityId: 'muse-a' }).length, 1);
+});
+
+test('receiving conclusion node closes row, no false stuck alert', () => {
+  const reg = { tasks: [] };
+  const t0 = 7_000_000_000;
+  registerTask(reg, { ...base, now: t0 });
+  const res = registerTask(reg, { ...base, node: '结论',
+    now: t0 + 5 * MIN });
+  assert.equal(res.closed, true);
+  assert.equal(reg.tasks.length, 0);
+  assert.deepEqual(checkStuck(reg, {
+    now: t0 + 36 * MIN, selfIdentityId: 'muse-a' }), []);
+});

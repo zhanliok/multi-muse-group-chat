@@ -9,8 +9,11 @@
 // trigger_owner identity; only that machine's poll-once may fire the
 // stuck_alert. Other copies of the same task are record-only, so the
 // same stall never produces one reminder per machine. Default
-// trigger owner is whoever registered the row (the node sender, or
-// the Muse the handoff was addressed to).
+// trigger owner is the node SENDER: the sender registering its own
+// handoff defaults trigger to itself (the registrar); a receiver
+// registering a copy passes --trigger <sender identity>. Never
+// default to the next owner: if the next owner's machine is down
+// (the typical silent stall) nobody would alert.
 //
 // CLI (for the wake agent registering nodes it sends/receives):
 //   node stuck-watch.mjs register --room R --task 101 --node 交接 \
@@ -61,8 +64,15 @@ export const taskDedupKey = row =>
 // first registration so later copies cannot steal the trigger role.
 export function registerTask(registry, {
   roomId, taskMessageId, node, nextOwnerId, triggerOwnerId,
-  now = Date.now(),
+  registrarId, now = Date.now(),
 }) {
+  // Conclusion node closes the row (plan §6), whoever registers it:
+  // sender or a monitoring copy that received the conclusion.
+  if (node === '结论') {
+    const closed = closeTask(registry, { roomId, taskMessageId });
+    return { closed, room_id: roomId,
+             task_message_id: taskMessageId, node };
+  }
   let row = registry.tasks.find(
     t => t.room_id === roomId && t.task_message_id === taskMessageId);
   if (!row) {
@@ -71,7 +81,7 @@ export function registerTask(registry, {
       task_message_id: taskMessageId,
       node,
       next_owner_id: nextOwnerId,
-      trigger_owner_id: triggerOwnerId || nextOwnerId,
+      trigger_owner_id: triggerOwnerId || registrarId || null,
       last_node_at: now,
       reminded: false,
     };
@@ -146,12 +156,27 @@ if (process.argv[1]
   const registry = loadRegistry(file);
   const now = args.at ? Number(args.at) : Date.now();
   if (cmd === 'register' || cmd === 'update') {
+    // Default trigger = registrar = this machine's Muse identity
+    // from GROUP_CHAT_CONFIG; receivers pass --trigger <sender>.
+    let registrarId = args.registrar;
+    if (!registrarId && process.env.GROUP_CHAT_CONFIG) {
+      try {
+        registrarId = JSON.parse(fs.readFileSync(
+          process.env.GROUP_CHAT_CONFIG, 'utf8'))?.identities?.muse?.id;
+      } catch { /* fall through to the explicit error below */ }
+    }
+    if (args.node !== '结论' && !args.trigger && !registrarId) {
+      console.error('register needs --trigger <sender identity> or '
+        + 'GROUP_CHAT_CONFIG with identities.muse.id');
+      process.exit(2);
+    }
     const row = registerTask(registry, {
       roomId: args.room,
       taskMessageId: Number(args.task),
       node: args.node,
       nextOwnerId: args.owner,
       triggerOwnerId: args.trigger,
+      registrarId,
       now,
     });
     saveRegistry(file, registry);
