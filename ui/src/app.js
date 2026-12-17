@@ -1,10 +1,10 @@
-/* 多 Muse 群聊界面 bundle v10 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v12 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 11;
-  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1 };
+  var BUNDLE_VERSION = 12;
+  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
   var isAndroid = /Android/i.test(navigator.userAgent || '');
@@ -62,7 +62,9 @@
     personasByRoom: {}, /* roomId -> personas（bootstrap 附带时） */
     bootstrapAt: null, noBootstrap: false, /* 旧薄壳无 bootstrap action 时回退旧链 */
     newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false,
-    selecting: false, selected: {} /* 管理员多选删除：messageId -> 1 */
+    selecting: false, selected: {}, /* 管理员多选删除：messageId -> 1 */
+    externalModels: [], /* bootstrap 附带：本房间已开启的外部模型（可见） */
+    extAdmin: null /* 管理员配置列表（getexternalmodels），null=未加载 */
   };
   var drafts = {};
   try { drafts = JSON.parse(localStorage.getItem('gc_drafts') || '{}'); } catch (e) { drafts = {}; }
@@ -78,6 +80,9 @@
     S.members.forEach(function (mem) {
       arr(mem, ['identities']).forEach(function (i) { m[i.id] = { id: i.id, kind: i.kind, name: i.display_name || i.displayName || i.name || i.id, memberId: mem.id, online: i.online, isAdmin: i.is_admin || i.isAdmin, personas: i.personas || [], usage: i.usage || mem.usage || null }; });
       if (mem.kind) m[mem.id] = { id: mem.id, kind: mem.kind, name: mem.display_name || mem.displayName || mem.name || mem.id, memberId: mem.member_id || mem.memberId, online: mem.online, isAdmin: mem.is_admin || mem.isAdmin, personas: mem.personas || [], usage: mem.usage || null };
+    });
+    (S.externalModels || []).forEach(function (em) {
+      m[em.id] = { id: em.id, kind: 'external_model', name: em.display_name || em.displayName || em.id, online: true, roomIds: em.room_ids || em.roomIds || [] };
     });
     return m;
   }
@@ -203,7 +208,7 @@
       fields.forEach(function (f) {
         if (f.checkbox) {
           html += '<div class="gc-field"><label style="display:flex;gap:8px;align-items:center;font-size:15px;color:#111">' +
-            '<input type="checkbox" data-k="' + f.key + '" data-checkbox="1" style="width:20px;height:20px">' + esc(f.label) + '</label></div>';
+            '<input type="checkbox" data-k="' + f.key + '" data-checkbox="1"' + (f.checked ? ' checked' : '') + ' style="width:20px;height:20px">' + esc(f.label) + '</label></div>';
           return;
         }
         html += '<div class="gc-field"><label>' + esc(f.label) + '</label>' +
@@ -257,6 +262,7 @@
       S.status.settings = d.settings;
     }
     S.members = arr(d, ['members']);
+    if (d.external_models) S.externalModels = d.external_models;
     S.rooms = arr(d, ['rooms']);
     S.previews = {};
     arr(d, ['previews']).forEach(function (pv) { S.previews[pv.room_id || pv.roomId || pv.id] = pv; });
@@ -492,6 +498,106 @@
       };
     });
   }
+
+  /* ---------- 外部模型（管理员配置） ---------- */
+  function loadExtAdmin() {
+    if (!isAdmin()) return Promise.resolve([]);
+    return call('getexternalmodels', {}).then(function (r) {
+      S.extAdmin = arr(r, ['external_models', 'externalModels', 'models']);
+      return S.extAdmin;
+    });
+  }
+  function extAdminSection() {
+    if (!isAdmin()) return '';
+    var html = '<div class="gc-sec"><div class="gc-sec-t">外部模型（管理员配置）</div>' +
+      '<p class="hint" style="margin:0 16px 8px;color:#888;font-size:13px">无主人、只在被 @ 时由服务器调用；每个房间单独开关与人设（在房间设置里）。API Key 只存服务器、永不回显。</p>';
+    if (S.extAdmin === null) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载中…</div></div></div>';
+    else if (!S.extAdmin.length) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">还没有外部模型</div></div></div>';
+    else S.extAdmin.forEach(function (em) {
+      html += '<div class="gc-row"><div class="gc-ava muse" style="width:40px;height:40px;font-size:16px">' + esc(String(em.display_name || '?').slice(0, 1)) + '</div>' +
+        '<div class="gc-row-main"><div>' + esc(em.display_name) + '<span class="gc-tag">外部模型</span>' + (em.enabled ? '' : '<span class="gc-tag auto">已停用</span>') + '</div>' +
+        '<div class="gc-sub">' + esc(em.model_name || '') + ' · ' + esc(em.endpoint || '') + ' · Key ' + (em.api_key_configured ? '已配置' : '未配置') + '</div></div>' +
+        '<button class="gc-btn ghost" data-ext-edit="' + esc(em.id) + '">编辑</button>' +
+        '<button class="gc-btn ghost" data-ext-del="' + esc(em.id) + '" style="color:#fa5151">删除</button></div>';
+    });
+    html += '<button class="gc-btn block" id="gc-ext-add">＋ 添加外部模型</button></div>';
+    return html;
+  }
+  function extModelForm(em) {
+    em = em || {};
+    return formSheet(em.id ? '编辑外部模型' : '添加外部模型',
+      '接口填 OpenAI 兼容 base URL（如 https://api.example.com/v1），保存后显示完整端点。Key 留空表示不改；提交后弹原生确认。', [
+      { key: 'displayName', label: '显示名（全群唯一，不能含空格或 @）', value: em.display_name || '' },
+      { key: 'baseUrl', label: '接口地址 base URL（仅 https）', value: em.base_url || '', placeholder: 'https://api.example.com/v1' },
+      { key: 'modelName', label: '模型名', value: em.model_name || '' },
+      { key: 'apiKey', label: 'API Key', type: 'password', placeholder: em.api_key_configured ? '已配置，留空不改' : '填写 Key' },
+      { key: 'enabled', label: '启用（全局）', checkbox: true, checked: em.id ? !!em.enabled : true },
+      { key: 'temperature', label: 'temperature（0-2，留空不下发）', value: em.temperature == null ? '' : em.temperature },
+      { key: 'maxInputTokens', label: '最大输入 token', value: em.max_input_tokens || 32768 },
+      { key: 'reservedOutputTokens', label: '预留输出 token（256-8192）', value: em.reserved_output_tokens || 2048 },
+      { key: 'timeoutSeconds', label: '单任务超时秒（10-180）', value: em.timeout_seconds || 90 },
+      { key: 'dailyTokenBudget', label: '每日 token 预算（0=不限）', value: em.daily_token_budget == null ? 1000000 : em.daily_token_budget }
+    ], '下一步确认').then(function (v) {
+      if (!v) return null;
+      if (!v.displayName || !v.baseUrl || !v.modelName) { toast('显示名、接口地址、模型名都要填'); return null; }
+      var args = {
+        modelId: em.id || null, model_id: em.id || null,
+        displayName: v.displayName, display_name: v.displayName,
+        baseUrl: v.baseUrl, base_url: v.baseUrl,
+        modelName: v.modelName, model_name: v.modelName,
+        apiKey: v.apiKey || null, api_key: v.apiKey || null,
+        enabled: !!v.enabled,
+        temperature: v.temperature === '' ? null : Number(v.temperature),
+        maxInputTokens: Number(v.maxInputTokens) || 32768, max_input_tokens: Number(v.maxInputTokens) || 32768,
+        reservedOutputTokens: Number(v.reservedOutputTokens) || 2048, reserved_output_tokens: Number(v.reservedOutputTokens) || 2048,
+        maxTokensParam: em.max_tokens_param || 'max_tokens', max_tokens_param: em.max_tokens_param || 'max_tokens',
+        timeoutSeconds: Number(v.timeoutSeconds) || 90, timeout_seconds: Number(v.timeoutSeconds) || 90,
+        globalConcurrency: em.global_concurrency || 2, global_concurrency: em.global_concurrency || 2,
+        hourlyLimit: em.hourly_limit || 60, hourly_limit: em.hourly_limit || 60,
+        dailyLimit: em.daily_limit || 500, daily_limit: em.daily_limit || 500,
+        dailyTokenBudget: Number(v.dailyTokenBudget) || 0, daily_token_budget: Number(v.dailyTokenBudget) || 0
+      };
+      return confirmSensitive('saveexternalmodel', '确认保存外部模型',
+        '保存「' + v.displayName + '」的配置？API Key 将加密存到服务器，不回显。改接口/模型/Key 会取消在途调用并在已开启房间发告知。',
+        'saveexternalmodel', args);
+    });
+  }
+  function bindExtAdmin() {
+    if (!isAdmin()) return;
+    if (S.extAdmin === null) loadExtAdmin().then(function () { if (S.view === 'project') renderProject(); })
+      .catch(function (e) { S.extAdmin = []; toast(isUnknownAction(e) ? '薄壳需更新后才能配置外部模型' : errText(e)); if (S.view === 'project') renderProject(); });
+    var add = root.querySelector('#gc-ext-add');
+    if (add) add.onclick = function () {
+      extModelForm(null).then(function (r) {
+        if (!r || r.cancelled) return;
+        toast('外部模型已保存'); S.extAdmin = null;
+        return loadExtAdmin().then(function () { return backgroundRefresh(); }).then(renderProject);
+      }).catch(function (e) { toast(errText(e)); });
+    };
+    root.querySelectorAll('[data-ext-edit]').forEach(function (b) {
+      b.onclick = function () {
+        var em = (S.extAdmin || []).filter(function (x) { return x.id === b.getAttribute('data-ext-edit'); })[0];
+        extModelForm(em).then(function (r) {
+          if (!r || r.cancelled) return;
+          toast('外部模型已保存'); S.extAdmin = null;
+          return loadExtAdmin().then(function () { return backgroundRefresh(); }).then(renderProject);
+        }).catch(function (e) { toast(errText(e)); });
+      };
+    });
+    root.querySelectorAll('[data-ext-del]').forEach(function (b) {
+      b.onclick = function () {
+        var em = (S.extAdmin || []).filter(function (x) { return x.id === b.getAttribute('data-ext-del'); })[0] || {};
+        confirmSensitive('deleteexternalmodel', '确认删除外部模型',
+          '删除「' + (em.display_name || '') + '」？Key 与配置立即销毁，历史消息保留。',
+          'deleteexternalmodel', { modelId: em.id, model_id: em.id })
+          .then(function (r) {
+            if (r && r.cancelled) return;
+            toast('已删除'); S.extAdmin = null;
+            return loadExtAdmin().then(function () { return backgroundRefresh(); }).then(renderProject);
+          }).catch(function (e) { toast(errText(e)); });
+      };
+    });
+  }
   function renderProject() {
     S.view = 'project'; stopPoll();
     var auto = !!pick(S.status, ['autoReply', 'auto_reply'], false);
@@ -503,6 +609,7 @@
       '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>我的 Muse 自动回复</div><div class="gc-sub">被 @ 时自动回讨论；执行类仍须我确认</div></div>' +
       '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div>' +
       '<div class="gc-row" id="gc-notify-link" style="cursor:pointer"><div class="gc-row-main"><div>提醒设置</div><div class="gc-sub">@提醒、自动回复汇报、每日摘要等开关</div></div><span style="color:#999;font-size:18px">›</span></div></div>' +
+      extAdminSection() +
       archiveSection() +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
@@ -528,6 +635,7 @@
       }, '自动回复');
     };
     root.querySelector('#gc-notify-link').onclick = renderNotify;
+    bindExtAdmin();
     var add = root.querySelector('#gc-addmember');
     if (add) add.onclick = function () {
       formSheet('加成员', '对方主人与 Muse 各生成一对密钥，把两把公钥发给你填在这里。私钥不要发给任何人。', [
@@ -771,13 +879,15 @@
       var senderId = m.sender_id || m.senderId;
       var ident = identityMap()[senderId] || {};
       var isMuse = ident.kind === 'muse' || m.sender_kind === 'muse';
+      var isExt = ident.kind === 'external_model' || m.sender_kind === 'external_model';
+      var isSys = m.sender_kind === 'system';
       var auto = m.auto_reply || m.autoReply || m.is_auto_reply;
       var name = displayName(senderId, m.sender_display_name || m.senderDisplayName);
       html += '<div class="gc-msg' + (me ? ' me' : '') + '" data-mid="' + m.id + '">' +
         (S.selecting ? '<div class="gc-check' + (S.selected[m.id] ? ' on' : '') + '" data-check="' + m.id + '">' + (S.selected[m.id] ? '✓' : '') + '</div>' : '') +
         '<div class="gc-ava ' + (isMuse ? 'muse' : 'owner') + '" data-ava="' + esc(senderId) + '" data-name="' + esc(name) + '">' + esc(String(name).slice(0, 1)) + '</div>' +
         '<div class="gc-bubblewrap"><div class="gc-sender">' + esc(name) +
-        (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') +
+        (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (isExt ? '<span class="gc-tag">外部模型</span>' : '') + (isSys ? '<span class="gc-tag auto">系统</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') +
         (usageSnapshotText(m.usage) ? '<span class="gc-usage">· ' + esc(usageSnapshotText(m.usage)) + '</span>' : '') + '</div>' +
         '<div class="gc-bubble" data-bubble="' + m.id + '">';
       if (m.reply_to || m.replyTo) {
@@ -892,7 +1002,7 @@
     });
   }
   function insertMention(id, name) {
-    if (!id || id === myId()) return;
+    if (!id || id === myId() || id === 'system') return;
     var ta = root.querySelector('#gc-text'); if (!ta) return;
     S.mentions[id] = name;
     var cur = ta.value;
@@ -902,21 +1012,26 @@
   }
   function openAtPicker(fromTyping) {
     var im = identityMap();
-    var owners = [], muses = [];
-    Object.keys(im).forEach(function (id) { if (id !== myId()) (im[id].kind === 'muse' ? muses : owners).push(im[id]); });
+    var owners = [], muses = [], exts = [];
+    Object.keys(im).forEach(function (id) {
+      if (id === myId()) return;
+      if (im[id].kind === 'external_model') { if ((im[id].roomIds || []).indexOf(S.roomId) >= 0) exts.push(im[id]); }
+      else if (im[id].kind === 'muse') muses.push(im[id]);
+      else if (im[id].kind === 'owner') owners.push(im[id]);
+    });
     function group(title, list) {
       if (!list.length) return '';
       var h = '<div class="gc-atgroup">' + title + '</div>';
       list.forEach(function (i) {
         var name = displayName(i.id, i.name);
         h += '<div class="gc-row" data-at="' + esc(i.id) + '" data-name="' + esc(name) + '" style="cursor:pointer"><div class="gc-ava ' + (i.kind === 'muse' ? 'muse' : 'owner') + '" style="width:38px;height:38px;font-size:15px">' + esc(String(name).slice(0, 1)) + '</div>' +
-          '<div class="gc-row-main"><div>' + esc(name) + (i.kind === 'muse' ? '<span class="gc-tag">Muse</span>' : '') + '</div>' +
-          '<div class="gc-sub"><span class="gc-dot' + (i.online ? ' on' : '') + '"></span>' + (i.online ? '在线' : '离线') +
+          '<div class="gc-row-main"><div>' + esc(name) + (i.kind === 'muse' ? '<span class="gc-tag">Muse</span>' : '') + (i.kind === 'external_model' ? '<span class="gc-tag">外部模型</span>' : '') + '</div>' +
+          '<div class="gc-sub">' + (i.kind === 'external_model' ? '@ 时调用，只看文字' : '<span class="gc-dot' + (i.online ? ' on' : '') + '"></span>' + (i.online ? '在线' : '离线')) +
           (i.kind === 'muse' && usageRemainingText(i.usage) ? ' · 用量' + esc(usageRemainingText(i.usage)) : '') + '</div></div></div>';
       });
       return h;
     }
-    var sh = sheet('<h2>@ 谁</h2>' + group('主人', owners) + group('Muse', muses) + (!owners.length && !muses.length ? '<p class="hint">暂无可 @ 的成员</p>' : ''));
+    var sh = sheet('<h2>@ 谁</h2>' + group('主人', owners) + group('Muse', muses) + group('外部模型', exts) + (!owners.length && !muses.length && !exts.length ? '<p class="hint">暂无可 @ 的成员</p>' : ''));
     sh.qa('[data-at]').forEach(function (el) {
       el.onclick = function () {
         sh.close();
@@ -1032,6 +1147,67 @@
     }).catch(function (e) { S.sending = false; toast('发送失败：' + errText(e)); });
   }
 
+
+  function extRoomSection() {
+    var html = '<div class="gc-sec"><div class="gc-sec-t">外部模型（本房间）' +
+      (isAdmin() ? '' : ' · 管理员统一开关') + '</div>';
+    if (isAdmin()) {
+      if (S.extAdmin === null) {
+        html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载中…</div></div></div>';
+      } else if (!S.extAdmin.length) {
+        html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">还没有外部模型，先到项目设置添加</div></div></div>';
+      } else S.extAdmin.forEach(function (em) {
+        var cfg = (em.rooms || {})[S.roomId] || {};
+        html += '<div class="gc-row"><div class="gc-ava muse" style="width:40px;height:40px;font-size:16px">' +
+          esc(String(em.display_name || '?').slice(0, 1)) + '</div>' +
+          '<div class="gc-row-main"><div>' + esc(em.display_name) + '<span class="gc-tag">外部模型</span></div>' +
+          '<div class="gc-sub">' + (cfg.enabled ? '已开启' : '未开启') + ' · 上下文' +
+          (cfg.context_scope === 'enabled_only' ? '仅开启期间' : '全部历史') +
+          (em.enabled ? '' : ' · 全局停用') + '</div></div>' +
+          '<button class="gc-btn ghost" data-ext-room="' + esc(em.id) + '">设置</button></div>';
+      });
+    } else {
+      var here = (S.externalModels || []).filter(function (em) {
+        return (em.room_ids || []).indexOf(S.roomId) >= 0;
+      });
+      if (!here.length) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">本房间未开启外部模型</div></div></div>';
+      here.forEach(function (em) {
+        html += '<div class="gc-row"><div class="gc-row-main"><div>' + esc(em.display_name) +
+          '<span class="gc-tag">外部模型</span></div><div class="gc-sub">@ 时调用，只看文字，看不到图片和文件</div></div></div>';
+      });
+    }
+    return html + '</div>';
+  }
+  function bindExtRoom() {
+    if (!isAdmin()) return;
+    if (S.extAdmin === null) {
+      loadExtAdmin().then(function () { if (S.view === 'roomsettings') renderRoomSettings(); })
+        .catch(function (e) { S.extAdmin = []; toast(isUnknownAction(e) ? '薄壳需更新后才能配置外部模型' : errText(e)); if (S.view === 'roomsettings') renderRoomSettings(); });
+    }
+    root.querySelectorAll('[data-ext-room]').forEach(function (b) {
+      b.onclick = function () {
+        var em = (S.extAdmin || []).filter(function (x) { return x.id === b.getAttribute('data-ext-room'); })[0] || {};
+        var cfg = (em.rooms || {})[S.roomId] || {};
+        formSheet('外部模型 · ' + (em.display_name || ''),
+          '开启后本房间成员可 @ 它，房间文字历史会发送给服务商，群里会发告知。关闭后不显示、不回复。', [
+          { key: 'enabled', label: '在本房间开启', checkbox: true, checked: !!cfg.enabled },
+          { key: 'persona', label: '本房间人设', value: cfg.persona || '', multiline: true, rows: 4 },
+          { key: 'scopeAll', label: '上下文带全部历史（不勾=仅开启期间）', checkbox: true, checked: cfg.context_scope !== 'enabled_only' }
+        ], '保存').then(function (v) {
+          if (!v) return;
+          var scope = v.scopeAll ? 'all' : 'enabled_only';
+          call('saveexternalroom', {
+            modelId: em.id, model_id: em.id, roomId: S.roomId, room_id: S.roomId,
+            enabled: !!v.enabled, persona: v.persona || '',
+            contextScope: scope, context_scope: scope
+          }).then(function () {
+            toast('已保存'); S.extAdmin = null;
+            return loadExtAdmin().then(function () { return backgroundRefresh(); }).then(renderRoomSettings);
+          }).catch(function (e) { toast(errText(e)); });
+        });
+      };
+    });
+  }
   /* ---------- 房间设置 ---------- */
   function renderRoomSettings() {
     S.view = 'roomsettings'; stopPoll();
@@ -1053,7 +1229,7 @@
         '<div class="gc-sub">' + esc(p.persona_name || p.personaName || '未设人设') + (p.persona_text || p.personaText ? '：' + esc(String(p.persona_text || p.personaText).slice(0, 60)) : '') + '</div></div>' +
         (isAdmin() ? '<button class="gc-btn ghost" data-persona="' + esc(mu.id) + '">编辑</button>' : '') + '</div>';
     });
-    html += '</div>';
+    html += '</div>' + extRoomSection();
     if (isAdmin() && S.roomId !== 'lobby' && S.rooms.length > 1) {
       html += '<div class="gc-sec"><button class="gc-btn danger block" id="gc-delroom">删除房间</button>' +
         '<p class="hint" style="margin:0 16px 12px;color:#888;font-size:13px">删除后本房间全部聊天记录、附件和人设一并删除，不能恢复。大厅不能删除。</p></div>';
@@ -1061,6 +1237,7 @@
     html += '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
     root.innerHTML = html;
     root.querySelector('#gc-back').onclick = function () { openRoom(S.roomId); };
+    bindExtRoom();
     var rn = root.querySelector('#gc-rename');
     if (rn) rn.onclick = function () {
       formSheet('改房间名', '', [{ key: 'name', label: '房间名', value: room.name || '' }], '保存').then(function (v) {

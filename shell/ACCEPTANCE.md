@@ -49,6 +49,7 @@
 - [ ] `window.__GC_BRIDGE__` 在 bundle 执行前已挂载，挂载点为 `#gc-root`。
 - [ ] `bridge.call` 只放行 SPEC 第 3 节白名单；白名单外 action 被拒绝。
 - [ ] 敏感 action（addmember/removemember/transferadmin/setconfig/
+      saveexternalmodel/deleteexternalmodel/
       clearconfig）经 `call` 直接调用被拒绝。
 - [ ] 敏感操作弹出薄壳原生确认（非 bundle 渲染），展示标题与详情；
       点取消后不执行且 bundle 静默返回（resolve `{cancelled:true}`）。
@@ -98,3 +99,13 @@
 
 - [ ] 向管理员报告：界面版本号 v___、薄壳/脚本版本或提交哈希、
       上面未通过项（如有）与现象。管理员确认后再正式使用。
+
+## 外部模型（界面 v12 起）
+
+- [ ] 管理员在项目设置能添加/编辑/删除外部模型（走原生敏感确认），
+      Key 保存后任何界面不回显；非管理员看不到配置入口。
+- [ ] 房间设置里管理员能逐房间开关外部模型、设人设与上下文范围；
+      开启/关闭后房间内有系统告知。
+- [ ] 已开启房间 @ 选择器显示外部模型，未开启房间不显示；
+      @ 后模型以独立身份回复并带「外部模型」标识。
+- [ ] 旧薄壳（无新 action）打开新界面不白屏，配置入口提示薄壳需更新。

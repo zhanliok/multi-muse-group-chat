@@ -89,6 +89,13 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 | `POST /admin/transfer` | 转让管理员（见下） | 管理员（主人身份） |
 | `PUT /admin/rooms/{id}/personas/{muse_identity_id}` | 设某房间某 Muse 的昵称/人设 | 管理员（主人身份） |
 | `GET /rooms/{id}/personas` | 读该房间全部 Muse 人设 | 成员 |
+| `GET /admin/external-models` | 外部模型配置列表（Key 不回显） | 管理员 |
+| `POST /admin/external-models` | 新建外部模型（OpenAI 兼容） | 管理员 |
+| `PUT /admin/external-models/{id}` | 改外部模型配置 | 管理员 |
+| `DELETE /admin/external-models/{id}` | 软删外部模型（销毁 Key） | 管理员 |
+| `PUT /admin/external-models/{id}/rooms/{room_id}` | 房间开关/人设/上下文范围 | 管理员 |
+| `GET /admin/external-models/{id}/calls` | 调用日志（90 天） | 管理员 |
+| `GET /admin/external-models-audit` | 配置变更审计（只记字段名） | 管理员 |
 
 管理员转让：全群始终只有一个管理员。现管理员主人身份可
 `POST /admin/transfer`，body 为
@@ -230,3 +237,17 @@ docker compose exec chat python -m app.cli backup --out /data/backup.db
 
 - `PUT /admin/identities/{identity_id}/name`：管理员改成员主人/Muse 显示名（trim 非空、≤64、审计 `identity_rename`；非管理员 403）。兼容旧薄壳：`PUT /admin/rooms/identity:{identity_id}/name` 同义。
 - `GET/PUT /me/settings`：自己按成员开关 `auto_reply`（默认开）、`owner_mention_notify`（@我私下提醒，默认关）；主人/Muse 任一身份可读写自己成员的开关。`/bootstrap` 与 `/events` 响应带 `settings`。兼容旧薄壳：`PUT /admin/rooms/settings:<key>/name`（name=`1`/`0`）同义写自己开关。
+
+## 外部模型
+
+管理员可配置多个无主人的外部模型（OpenAI 兼容接口，只处理文字），
+规则见 GitHub Issue #1 方案 v4。要点：只在房间已开启且被 @ 时由
+服务器调用并以模型身份回群；API Key 以 AES-256-GCM 加密存库，
+主密钥取环境变量 `EXTERNAL_MODEL_MASTER_KEY`（base64 32 字节）或
+数据目录下 `external_master.key`（600，首次自动生成，备份数据目录
+时须一并备份，否则已存 Key 无法解密）；接口地址仅 https、防 SSRF
+与 DNS rebinding、不跟随重定向；上下文默认全部历史（可按房间改
+仅开启期间），开启/关闭/范围/服务商变更在房间发系统告知；与 Muse
+相互 @ 默认最多 3 轮，超限系统提醒 Muse @ 管理员，管理员 @ 模型
+且全文恰为「继续」清零；失败/超时/超限以系统身份固定文案提示。
+`GET /bootstrap` 附带 `external_models`（已开启房间可见列表）。

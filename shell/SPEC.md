@@ -45,6 +45,7 @@ getstatus getcachedbootstrap getbootstrap getrooms getroompreviews getmembers ge
 sendmessage markread getpersonas putpersona putroomsummary
 createroom renameroom setautoreply
 initupload uploadchunk completeupload getfile getfilemeta
+getexternalmodels saveexternalroom
 ```
 
 每个 action 的 args 与期望返回形状见下表（与 `../ui/BRIDGE.md`
@@ -73,6 +74,8 @@ initupload uploadchunk completeupload getfile getfilemeta
 | `completeupload` | `{fileId}` | 任意（服务端校验哈希） |
 | `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}` |
 | `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}` |
+| `getexternalmodels` | `{}` | 外部模型管理员配置列表（仅管理员，Key 不回显，见 BRIDGE） |
+| `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员） |
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
 薄壳后端转发时用主人私钥按后端签名协议签名（canonical string 五段，
@@ -91,6 +94,8 @@ bundle 绝不直接 `call` 以下 action（构建脚本强制检查，薄壳再�
 | `transferadmin` | `{targetIdentityId,confirm:true}` |
 | `setconfig` | `{serverUrl,identityId,privateKey}`（privateKey 可空=不改） |
 | `clearconfig` | `{}` |
+| `saveexternalmodel` | `{modelId,displayName,baseUrl,modelName,apiKey,enabled,...限额}`；转发 POST/PUT `/admin/external-models[/{id}]`，apiKey 不得记日志 |
+| `deleteexternalmodel` | `{modelId}`；转发 DELETE `/admin/external-models/{id}` |
 
 薄壳职责：
 
@@ -216,8 +221,10 @@ manifest 格式：
 getRoomPreviews / getMembers / getMessages /
 sendMessage / markRead / getPersonas / putPersona / putRoomSummary /
 createRoom / renameRoom / setAutoReply / initUpload / uploadChunk /
-completeUpload / getFile / getFileMeta`（非敏感，与第 3 节一一对应）；
-`addMember / removeMember / transferAdmin / setConfig / clearConfig`
+completeUpload / getFile / getFileMeta / getExternalModels /
+saveExternalRoom`（非敏感，与第 3 节一一对应）；
+`addMember / removeMember / transferAdmin / setConfig / clearConfig /
+saveExternalModel / deleteExternalModel`
 （敏感，只能由 confirmSensitive 确认后触发）；
 另加界面下发三件：`fetchUiBundle`（并行拉 manifest/sig 原文 +
 已缓存最高版本号；传 knownVersion/knownSha256 时同版或回滚跳过
@@ -227,7 +234,7 @@ bundle 下载、返回 bundleText=null 与 upToDate 标记，见第 6 节）、
 
 `setConfig` 语义：`privateKey` 为 base64 的 32 字节 Ed25519 seed，
 只存空间后端、不回传；留空表示不改已存私钥（未配置时必填）；
-bootstrap 的 `settings`（auto_reply/owner_mention_notify）须原样透传给 bundle；`identityId`/`serverUrl` 可选、未填保留现有值；`serverUrl` 必须
+bootstrap 的 `settings` 与 `external_models` 须原样透传给 bundle；`identityId`/`serverUrl` 可选、未填保留现有值；`serverUrl` 必须
 `https://` 开头（本机回环测试地址除外）。`clearConfig` 清除全部配置。
 `transferAdmin` 若 bundle 传主人 identity id、后端 action 要
 memberId，薄壳负责经成员列表换算。

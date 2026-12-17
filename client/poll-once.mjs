@@ -148,7 +148,11 @@ try {
   const museNotify = settings ? !!settings.muse_mention_notify : false;
   if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
-  const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
+  // External-model / system senders never raise an owner alert: their
+  // @ owner is a plain reply mention (or a system notice to a Muse).
+  const ownerMsgs = (ownerEv?.messages || []).filter(m =>
+    m.sender_id !== config.identities.owner.id
+    && m.sender_kind !== 'external_model' && m.sender_kind !== 'system');
   const advanceCursors = () => {
     if (dry) return;
     if (museEv) state.museAfter = museEv.next_after_id ?? state.museAfter;
