@@ -2132,7 +2132,7 @@ def create_app(data_dir: str) -> FastAPI:
             conn, task["room_id"], texts.get(kind, texts["failed"]),
             f"ext-fail-{task['id']}", reply_to=task["trigger_msg_id"])
 
-    async def run_ext_task(task_id):
+    async def _run_ext_task(task_id):
         # Claim gate: per model+room concurrency 1, global per config;
         # queue timeout 5 minutes.
         deadline_queue = time.monotonic() + 300
@@ -2217,6 +2217,9 @@ def create_app(data_dir: str) -> FastAPI:
                 notify_new_message()
                 return
             msgs, est_input = assemble_messages(snapshot, model)
+            api_key = ext.decrypt_api_key(
+                app.state.external_master_key, bytes(model["api_key_cipher"]),
+                bytes(model["api_key_nonce"]))
             reserved = est_input + model["reserved_output_tokens"]
             now = time.time()
             hour_count = conn.execute(
@@ -2252,9 +2255,6 @@ def create_app(data_dir: str) -> FastAPI:
                 "UPDATE external_model_tasks SET reserved_tokens=?"
                 " WHERE id=?", (reserved, task_id))
             conn.commit()
-            api_key = ext.decrypt_api_key(
-                app.state.external_master_key, bytes(model["api_key_cipher"]),
-                bytes(model["api_key_nonce"]))
             endpoint = model["endpoint"]
             model_name = model["model_name"]
             display_name = model["display_name"]
@@ -2294,8 +2294,8 @@ def create_app(data_dir: str) -> FastAPI:
                     transport, endpoint, ips[0],
                     {"Authorization": f"Bearer {api_key}",
                      "Content-Type": "application/json"},
-                    body, min(10.0, remaining) if not request_sent
-                    else remaining)
+                    body, remaining,
+                    connect_timeout=min(10.0, remaining))
                 request_sent = True
             except ext.ExternalError as e:
                 if e.kind == "connect" and not connect_retried:
@@ -2393,13 +2393,17 @@ def create_app(data_dir: str) -> FastAPI:
                 content += "\n（输出达到上限，已截断）"
             if len(content) > 8000:
                 content = content[:8000] + "\n（输出过长，已截断）"
-            # Mention routing: at most one Muse + the requester (owner
-            # requester gets a plain reply mention, never an owner alert;
-            # poll-once filters external/system senders for owner wakes).
+            # Mention routing (v4 §4/§7): at most ONE Muse is woken --
+            # the first valid Muse mention. A Muse requester counts
+            # toward that single slot, so it is only added when it is
+            # that first Muse; an owner requester additionally gets a
+            # plain reply mention (never an owner alert; poll-once
+            # filters external/system senders for owner wakes).
             name_map = {k: v for k, v in snapshot["name_map"].items()}
             parsed = ext.parse_mentions(content, name_map)
             mentions = []
             muse_mentioned = None
+            requester_is_muse = snapshot.get("requester_kind") == "muse"
             for pid in parsed:
                 prow = conn.execute(
                     "SELECT kind FROM identities WHERE id=?",
@@ -2409,8 +2413,9 @@ def create_app(data_dir: str) -> FastAPI:
                 if prow["kind"] == "muse" and muse_mentioned is None:
                     muse_mentioned = pid
                     mentions.append(pid)
-                elif pid == snapshot["requester_id"] \
-                        and pid not in mentions:
+                elif (pid == snapshot["requester_id"]
+                        and not requester_is_muse
+                        and pid not in mentions):
                     mentions.append(pid)
             cur = conn.execute(
                 "INSERT INTO messages (room_id, sender_id, client_msg_id,"
@@ -2451,8 +2456,73 @@ def create_app(data_dir: str) -> FastAPI:
             conn.commit()
         notify_new_message()
 
+    async def run_ext_task(task_id):
+        """Top-level guard: any unexpected error (key decrypt failure,
+        snapshot assembly, ...) must land the task as failed with a
+        notice instead of leaving it 'running' forever and holding the
+        per-model+room concurrency slot."""
+        try:
+            await _run_ext_task(task_id)
+        except Exception:
+            try:
+                with store.lock:
+                    conn = store.conn()
+                    task = conn.execute(
+                        "SELECT * FROM external_model_tasks WHERE id=?",
+                        (task_id,)).fetchone()
+                    if task is None or task["status"] not in (
+                            "queued", "running"):
+                        return
+                    model = ext_model_row(conn, task["model_id"])
+                    landed = conn.execute(
+                        "SELECT id FROM messages WHERE sender_id=?"
+                        " AND client_msg_id=?",
+                        (task["model_id"], f"ext-{task_id}")).fetchone()
+                    reserved = task["reserved_tokens"] or 0
+                    if landed:
+                        finish_task(conn, task_id, "done",
+                                    settled=reserved, counted=True,
+                                    sent=True)
+                        log_call(conn, task, "done", estimated=True)
+                    else:
+                        # reserved_tokens is only set right before the
+                        # request goes out; settle it conservatively.
+                        finish_task(conn, task_id, "failed",
+                                    settled=reserved,
+                                    counted=bool(reserved),
+                                    sent=bool(reserved))
+                        log_call(conn, task, "failed",
+                                 estimated=bool(reserved))
+                        fail_notice(
+                            conn, task,
+                            model["display_name"] if model else "外部模型",
+                            "failed")
+                    conn.commit()
+                notify_new_message()
+            except Exception:
+                pass
+
     @app.on_event("startup")
     async def recover_external_tasks():
+        # Leftover 'running' tasks belong to a dead process; fail them
+        # (never rerun -- the request may already have been billed) so
+        # the concurrency slot frees and the room gets a notice.
+        with store.lock:
+            conn = store.conn()
+            stuck = conn.execute(
+                "SELECT * FROM external_model_tasks"
+                " WHERE status='running'").fetchall()
+            for task in stuck:
+                model = ext_model_row(conn, task["model_id"])
+                reserved = task["reserved_tokens"] or 0
+                finish_task(conn, task["id"], "failed", settled=reserved,
+                            counted=bool(reserved), sent=bool(reserved))
+                log_call(conn, task, "failed", estimated=bool(reserved))
+                fail_notice(conn, task,
+                            model["display_name"] if model else "外部模型",
+                            "failed")
+            if stuck:
+                conn.commit()
         rows = store.query(
             "SELECT id FROM external_model_tasks WHERE status='queued'")
         for r in rows:

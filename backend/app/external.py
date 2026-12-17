@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import ssl
+import time
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -153,18 +154,24 @@ def resolve_public_ips(host: str, resolver=None) -> list[str]:
 
 
 def pinned_https_post(endpoint: str, ip: str, headers: dict,
-                      body: bytes, timeout: float):
+                      body: bytes, timeout: float,
+                      connect_timeout: float = 10.0):
     """POST to a pre-validated IP; TLS SNI/cert check uses the hostname,
     so DNS rebinding between validation and connect cannot redirect us.
-    Returns (status, headers-lower-dict, body-bytes capped at 2MB)."""
+    ``timeout`` is the remaining total budget for this attempt (connect
+    + read); connecting (TCP+TLS) is capped separately at
+    ``connect_timeout`` so a slow-but-healthy generation is not cut
+    off by the connect limit. Returns (status, headers, body<=2MB)."""
     parts = urlsplit(endpoint)
     host = parts.hostname
     port = parts.port or 443
     path = parts.path or "/"
     ctx = ssl.create_default_context()
     raw_sock = None
+    deadline = time.monotonic() + timeout
     try:
-        raw_sock = socket.create_connection((ip, port), timeout=timeout)
+        raw_sock = socket.create_connection(
+            (ip, port), timeout=min(connect_timeout, timeout))
         sock = ctx.wrap_socket(raw_sock, server_hostname=host)
         raw_sock = None
     except Exception as exc:
@@ -172,8 +179,9 @@ def pinned_https_post(endpoint: str, ip: str, headers: dict,
             raw_sock.close()
         raise ExternalError("connect", f"连接失败: {type(exc).__name__}")
     try:
-        sock.settimeout(timeout)
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        read_timeout = max(0.001, deadline - time.monotonic())
+        sock.settimeout(read_timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=read_timeout)
         conn.sock = sock
         hdrs = dict(headers)
         host_hdr = f"[{host}]" if ":" in host else host

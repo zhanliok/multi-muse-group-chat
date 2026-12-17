@@ -18,9 +18,11 @@ class MockProvider:
         self.replies = list(replies)
         self.requests = []
 
-    def __call__(self, endpoint, ip, headers, body, timeout):
+    def __call__(self, endpoint, ip, headers, body, timeout,
+                 connect_timeout=None):
         self.requests.append({
             "endpoint": endpoint, "ip": ip, "headers": headers,
+            "timeout": timeout, "connect_timeout": connect_timeout,
             "body": json.loads(body)})
         item = self.replies.pop(0) if self.replies else (
             200, {}, {"choices": [{"message": {"content": "默认回复"},
@@ -427,3 +429,148 @@ def test_old_db_identities_migration(tmp_path):
         "INSERT INTO identities (id, member_id, kind, display_name,"
         " public_key, created_at) VALUES ('e1',NULL,'external_model',"
         " '外部甲',NULL,0)")
+
+
+# ---- PR #2 code-review blockers (regression) ---------------------------
+
+def test_muse_requester_model_mentions_other_muse_first(ext_env):
+    """Blocker 1: Muse asks, model @s another Muse first, then the
+    requester -- only the first Muse is mentioned/woken, and the
+    chain is recorded against that Muse (not double wake)."""
+    env = ext_env
+    model = create_model(env)
+    env["mock"].replies = [ok_reply("@Admin Muse @Friend Muse 两位看看")]
+    send(env, env["member_muse"], "@外部甲 问", [model["id"]], "dual-1")
+    reply = wait_for(env, lambda m: m["sender_id"] == model["id"])
+    assert reply["mentions"] == [env["admin_muse"].id]
+    chains = env["app"].state.store.query(
+        "SELECT muse_id, model_mentioned FROM external_chains")
+    assert [(c["muse_id"], c["model_mentioned"]) for c in chains] == [
+        (env["admin_muse"].id, 1)]
+
+
+def test_muse_requester_mentioned_first_still_woken(ext_env):
+    """Blocker 1 counterpart: model @s the requesting Muse first --
+    it is the single woken Muse and its chain counts."""
+    env = ext_env
+    model = create_model(env)
+    env["mock"].replies = [ok_reply("@Friend Muse @Admin Muse 看看")]
+    send(env, env["member_muse"], "@外部甲 问", [model["id"]], "dual-2")
+    reply = wait_for(env, lambda m: m["sender_id"] == model["id"])
+    assert reply["mentions"] == [env["member_muse"].id]
+
+
+def test_connect_and_read_timeouts_split(ext_env):
+    """Blocker 2: first attempt gets connect=10s but read budget is
+    the remaining total deadline (~90s default), not 10s."""
+    env = ext_env
+    model = create_model(env)
+    env["mock"].replies = [ok_reply("慢回复也行")]
+    send(env, env["admin"], "@外部甲 问", [model["id"]], "to-1")
+    wait_for(env, lambda m: m["sender_id"] == model["id"])
+    req = env["mock"].requests[0]
+    assert req["connect_timeout"] == 10.0
+    assert req["timeout"] > 60  # remaining total, not capped at 10
+
+
+def test_pinned_transport_connect_capped_read_uses_total(monkeypatch):
+    """Blocker 2 transport layer: TCP connect uses connect_timeout,
+    socket read timeout uses the total budget."""
+    from app import external as ext
+    seen = {}
+
+    class FakeSock:
+        def settimeout(self, value):
+            seen["read_timeout"] = value
+
+        def close(self):
+            pass
+
+    class FakeCtx:
+        def wrap_socket(self, raw, server_hostname=None):
+            seen["sni"] = server_hostname
+            return FakeSock()
+
+    def fake_create_connection(addr, timeout=None):
+        seen["connect_timeout"] = timeout
+        return FakeSock()
+
+    class FakeResp:
+        status = 200
+
+        def getheaders(self):
+            return []
+
+        def read(self, n):
+            return b"{}"
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None):
+            seen["conn_timeout"] = timeout
+            self.sock = None
+
+        def request(self, method, path, body=None, headers=None):
+            seen["path"] = path
+
+        def getresponse(self):
+            return FakeResp()
+
+    monkeypatch.setattr(ext.socket, "create_connection",
+                        fake_create_connection)
+    monkeypatch.setattr(ext.ssl, "create_default_context",
+                        lambda: FakeCtx())
+    monkeypatch.setattr(ext.http.client, "HTTPConnection", FakeConn)
+    status, _, data = ext.pinned_https_post(
+        "https://api.example.com/v1/chat/completions", "93.184.216.34",
+        {}, b"{}", timeout=90.0, connect_timeout=10.0)
+    assert status == 200 and data == b"{}"
+    assert seen["connect_timeout"] == 10.0
+    assert seen["read_timeout"] > 60
+    assert seen["sni"] == "api.example.com"
+
+
+def test_decrypt_failure_fails_task_with_notice(ext_env):
+    """Blocker 3: corrupted key cipher -> task failed (not stuck
+    running), fixed failure notice, slot freed for the next call."""
+    env = ext_env
+    model = create_model(env)
+    env["app"].state.store.execute(
+        "UPDATE external_models SET api_key_cipher=? WHERE id=?",
+        (b"\x00" * 32, model["id"]))
+    send(env, env["admin"], "@外部甲 问", [model["id"]], "dec-1")
+    notice = wait_for(env, lambda m: m["sender_kind"] == "system"
+                      and "调用失败" in m["text"])
+    assert notice["mentions"] == []
+    tasks = env["app"].state.store.query(
+        "SELECT status, settled_tokens FROM external_model_tasks")
+    assert [(t["status"], t["settled_tokens"]) for t in tasks] == [
+        ("failed", 0)]
+    assert env["mock"].requests == []
+
+
+def test_startup_recovers_stuck_running_task(ext_env):
+    """Blocker 3: leftover 'running' task at startup is failed with a
+    notice (not rerun, slot freed), settled at its reservation."""
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    env = ext_env
+    model = create_model(env)
+    trigger = send(env, env["admin"], "占位", [], "stuck-0")
+    env["app"].state.store.execute(
+        "INSERT INTO external_model_tasks (id, trigger_msg_id, model_id,"
+        " room_id, requester_id, status, snapshot, config_version,"
+        " reserved_tokens, created_at, started_at)"
+        " VALUES ('stuck-task', ?, ?, 'lobby', ?, 'running', '{}', 1,"
+        " 100, ?, ?)",
+        (trigger["id"], model["id"], env["admin"].id,
+         time.time() - 600, time.time() - 600))
+    with TestClient(create_app(env["data_dir"])):
+        pass  # startup recovery runs on enter
+    tasks = env["app"].state.store.query(
+        "SELECT status, settled_tokens FROM external_model_tasks"
+        " WHERE id='stuck-task'")
+    assert [(t["status"], t["settled_tokens"]) for t in tasks] == [
+        ("failed", 100)]
+    notice = [m for m in messages(env) if m["sender_kind"] == "system"
+              and "调用失败" in m["text"]]
+    assert notice
