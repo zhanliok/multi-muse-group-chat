@@ -22,6 +22,7 @@ import re
 import shutil
 import time
 from collections import defaultdict, deque
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -29,6 +30,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 from pydantic import BaseModel, Field, ValidationError
 
+from . import external as ext
 from .store import Store, create_member, new_id
 
 # ---- limits -------------------------------------------------------------
@@ -149,6 +151,29 @@ class SettingsBody(BaseModel):
     daily_digest: bool | None = None
 
 
+class ExternalModelBody(BaseModel):
+    display_name: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(min_length=1, max_length=512)
+    model_name: str = Field(min_length=1, max_length=256)
+    api_key: str | None = Field(default=None, max_length=512)
+    enabled: bool = True
+    temperature: float | None = None
+    max_input_tokens: int = 32768
+    reserved_output_tokens: int = 2048
+    max_tokens_param: str = "max_tokens"
+    timeout_seconds: int = 90
+    global_concurrency: int = Field(default=2, ge=1, le=16)
+    hourly_limit: int = Field(default=60, ge=1)
+    daily_limit: int = Field(default=500, ge=1)
+    daily_token_budget: int = Field(default=1000000, ge=0)
+
+
+class ExternalRoomBody(BaseModel):
+    enabled: bool = False
+    persona: str = Field(default="", max_length=4000)
+    context_scope: str = "all"
+
+
 class PersonaBody(BaseModel):
     nickname: str = Field(min_length=1, max_length=MAX_NICKNAME_CHARS)
     persona_name: str = Field(default="", max_length=MAX_PERSONA_NAME_CHARS)
@@ -190,6 +215,11 @@ def create_app(data_dir: str) -> FastAPI:
     store = Store(data_dir)
     app = FastAPI(title="multi-muse group chat", docs_url=None, redoc_url=None)
     app.state.store = store
+    app.state.external_master_key = ext.load_master_key(data_dir)
+    # Test hooks: resolver(host)->[ips], transport(endpoint, ip, headers,
+    # body, timeout)->(status, headers, bytes). None = real SSRF-safe path.
+    app.state.external_resolver = None
+    app.state.external_transport = None
     # Long-poll waiters register a future here and sleep on it (no busy
     # polling). Notification is thread/loop safe via call_soon_threadsafe.
     waiters: set[asyncio.Future] = set()
@@ -342,13 +372,15 @@ def create_app(data_dir: str) -> FastAPI:
             "sender_id": r["sender_id"],
             "sender_display_name": nicknames.get(
                 (r["room_id"], r["sender_id"]),
-                default_names.get(r["sender_id"], r["sender_id"])),
+                r["sender_name_snapshot"]
+                or default_names.get(r["sender_id"], r["sender_id"])),
             "client_msg_id": r["client_msg_id"],
             "text": r["text"], "reply_to": r["reply_to"],
             "file_id": r["file_id"],
             "mentions": mentions.get(r["id"], []),
-            "sender_kind": (sender_rows[r["sender_id"]]["kind"]
-                            if r["sender_id"] in sender_rows else None),
+            "sender_kind": (r["sender_kind_snapshot"]
+                            or (sender_rows[r["sender_id"]]["kind"]
+                                if r["sender_id"] in sender_rows else None)),
             "usage": ({
                 "used_percent": r["usage_used_percent"],
                 "extra_percent": r["usage_extra_percent"],
@@ -594,6 +626,18 @@ def create_app(data_dir: str) -> FastAPI:
             conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
             conn.execute("DELETE FROM personas WHERE room_id = ?", (room_id,))
             conn.execute(
+                "DELETE FROM external_model_rooms WHERE room_id = ?",
+                (room_id,))
+            conn.execute(
+                "DELETE FROM external_model_intervals WHERE room_id = ?",
+                (room_id,))
+            conn.execute(
+                "DELETE FROM external_chains WHERE room_id = ?", (room_id,))
+            conn.execute(
+                "UPDATE external_model_tasks SET status='cancelled'"
+                " WHERE room_id = ? AND status IN ('queued','running')",
+                (room_id,))
+            conn.execute(
                 "DELETE FROM read_cursors WHERE room_id = ?", (room_id,))
             conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
             if sync_archive:
@@ -649,6 +693,7 @@ def create_app(data_dir: str) -> FastAPI:
             "previews": previews_list(rooms, identity),
             "recent": recent,
             "settings": member_settings(identity["member_id"]),
+            "external_models": visible_external_models(),
             "server_time": iso(now),
         }
 
@@ -742,6 +787,10 @@ def create_app(data_dir: str) -> FastAPI:
         identity = await authenticate(request)
         require_admin(identity)
         body = parse_body(request, AddMember)
+        with store.lock:
+            conn = store.conn()
+            check_name_free(conn, body.owner_name.strip())
+            check_name_free(conn, body.muse_name.strip())
         result = create_member(
             store, body.owner_name, decode_public_key(body.owner_public_key),
             body.muse_name, decode_public_key(body.muse_public_key),
@@ -805,6 +854,8 @@ def create_app(data_dir: str) -> FastAPI:
         old_name = target["display_name"]
         with store.lock:
             conn = store.conn()
+            check_name_free(conn, name, exclude_identity=identity_id,
+                            allow_identity=identity_id)
             conn.execute(
                 "UPDATE identities SET display_name = ? WHERE id = ?",
                 (name, identity_id))
@@ -907,6 +958,10 @@ def create_app(data_dir: str) -> FastAPI:
         )
         if clash is not None:
             raise ApiError(409, "nickname already in use in this group")
+        with store.lock:
+            check_name_free(store.conn(), nickname,
+                            exclude_persona=(room_id, muse_identity_id),
+                            allow_identity=muse_identity_id)
         now = time.time()
         try:
             store.execute(
@@ -1083,12 +1138,27 @@ def create_app(data_dir: str) -> FastAPI:
             if parent is None:
                 raise ApiError(422, "reply_to not in this room")
         mention_ids = list(dict.fromkeys(body.mentions))
+        filtered_mentions = []
         for mid in mention_ids:
             target = store.query_one(
-                "SELECT id FROM identities WHERE id = ? AND active = 1", (mid,)
-            )
+                "SELECT id, kind FROM identities WHERE id = ? AND active = 1",
+                (mid,))
             if target is None:
                 raise ApiError(422, f"unknown mention identity: {mid}")
+            if target["kind"] == "system":
+                continue  # system identity is never mentionable
+            if target["kind"] == "external_model":
+                # Server-side gate: room must have the model enabled.
+                ok = store.query_one(
+                    "SELECT 1 AS ok FROM external_models em"
+                    " JOIN external_model_rooms emr ON emr.model_id = em.id"
+                    " WHERE em.id = ? AND emr.room_id = ?"
+                    " AND em.enabled = 1 AND em.deleted = 0"
+                    " AND emr.enabled = 1", (mid, room_id))
+                if ok is None:
+                    continue
+            filtered_mentions.append(mid)
+        mention_ids = filtered_mentions
         # Usage snapshot: Muse senders only, captured at send time.
         usage = body.usage if identity["kind"] == "muse" else None
         now = time.time()
@@ -1101,14 +1171,16 @@ def create_app(data_dir: str) -> FastAPI:
             cur = conn.execute(
                 "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
                 " reply_to, file_id, usage_used_percent, usage_extra_percent,"
-                " usage_captured_at, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " usage_captured_at, sender_kind_snapshot,"
+                " sender_name_snapshot, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (sender_id, client_msg_id) DO NOTHING",
                 (room_id, identity["id"], body.client_msg_id, body.text,
                  body.reply_to, body.file_id,
                  usage.used_percent if usage else None,
                  usage.extra_percent if usage else None,
-                 now if usage else None, now),
+                 now if usage else None, identity["kind"],
+                 identity["display_name"], now),
             )
             if cur.rowcount == 0:  # retry of an already-stored message
                 existing = conn.execute(
@@ -1136,6 +1208,8 @@ def create_app(data_dir: str) -> FastAPI:
         if existing is not None:
             return JSONResponse(message_dict(existing), status_code=200)
         notify_new_message()
+        process_external_mentions(identity, room_id, message_id, body.text,
+                                  mention_ids)
         row = store.query_one("SELECT * FROM messages WHERE id = ?", (message_id,))
         return message_dict(row)
 
@@ -1212,6 +1286,1257 @@ def create_app(data_dir: str) -> FastAPI:
             "next_after_id": next_after,
             "settings": member_settings(identity["member_id"]),
         }
+
+    # ---- external models -------------------------------------------------
+    # Admin-configured OpenAI-compatible models with no owner. Only an
+    # @ mention in a room where the model is enabled triggers a call;
+    # the server calls the provider and posts as the model identity.
+    # See GitHub Issue #1 (方案 v4) for the agreed rules.
+    ext_tasks_running: set = set()
+
+    def ext_audit(conn, actor_id, model_id, action, detail):
+        conn.execute(
+            "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+            " action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor_id, model_id, action, detail, time.time()))
+
+    def insert_system_message(conn, room_id, text, client_msg_id,
+                              mentions=(), reply_to=None):
+        cur = conn.execute(
+            "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
+            " reply_to, sender_kind_snapshot, sender_name_snapshot,"
+            " created_at) VALUES (?, 'system', ?, ?, ?, 'system', '系统', ?)"
+            " ON CONFLICT (sender_id, client_msg_id) DO NOTHING",
+            (room_id, client_msg_id, text, reply_to, time.time()))
+        if cur.rowcount == 0:
+            row = conn.execute(
+                "SELECT id FROM messages WHERE sender_id='system'"
+                " AND client_msg_id = ?", (client_msg_id,)).fetchone()
+            return row["id"], False
+        mid = cur.lastrowid
+        conn.executemany(
+            "INSERT OR IGNORE INTO mentions (message_id, identity_id)"
+            " VALUES (?, ?)", [(mid, m) for m in mentions])
+        return mid, True
+
+    def all_mention_names(conn, exclude_identity=None, exclude_persona=None):
+        """normalized name -> [identity ids] across every mentionable name:
+        owner/Muse display names, all room nicknames, external model
+        display names (incl. deleted tombstones, whose names stay taken),
+        plus reserved system names."""
+        names: dict[str, list[str]] = {}
+        for r in conn.execute(
+                "SELECT i.id, i.display_name FROM identities i"
+                " LEFT JOIN members m ON m.id = i.member_id"
+                " WHERE i.kind IN ('owner','muse','external_model')"
+                " AND (i.kind = 'external_model'"
+                "      OR (i.active = 1 AND m.active = 1))"):
+            if r["id"] == exclude_identity:
+                continue
+            names.setdefault(ext.normalize_name(r["display_name"]),
+                             []).append(r["id"])
+        for p in conn.execute(
+                "SELECT room_id, muse_identity_id, nickname FROM personas"):
+            if exclude_persona and (p["room_id"], p["muse_identity_id"]) == exclude_persona:
+                continue
+            names.setdefault(ext.normalize_name(p["nickname"]),
+                             []).append(p["muse_identity_id"])
+        for reserved in ext.RESERVED_NAMES:
+            names.setdefault(reserved, []).append(ext.SYSTEM_ID)
+        return names
+
+    def check_name_free(conn, name, exclude_identity=None,
+                        exclude_persona=None, allow_identity=None):
+        clash = all_mention_names(conn, exclude_identity, exclude_persona)
+        ids = clash.get(ext.normalize_name(name), [])
+        if any(i != allow_identity for i in ids):
+            raise ApiError(409, f"名字「{name}」与已有成员/昵称/外部模型重名")
+
+    def room_name_map(conn, room_id):
+        """Mention name set for one room: member display names + this
+        room's nicknames + enabled external models' display names."""
+        names: dict[str, list[str]] = {}
+        for r in conn.execute(
+                "SELECT i.id, i.display_name FROM identities i"
+                " JOIN members m ON m.id = i.member_id"
+                " WHERE i.active = 1 AND m.active = 1"):
+            names.setdefault(ext.normalize_name(r["display_name"]),
+                             []).append(r["id"])
+        for p in conn.execute(
+                "SELECT muse_identity_id, nickname FROM personas"
+                " WHERE room_id = ?", (room_id,)):
+            names.setdefault(ext.normalize_name(p["nickname"]),
+                             []).append(p["muse_identity_id"])
+        for r in conn.execute(
+                "SELECT i.id, i.display_name FROM identities i"
+                " JOIN external_models em ON em.id = i.id"
+                " JOIN external_model_rooms emr ON emr.model_id = i.id"
+                " WHERE emr.room_id = ? AND emr.enabled = 1"
+                " AND em.enabled = 1 AND em.deleted = 0", (room_id,)):
+            names.setdefault(ext.normalize_name(r["display_name"]),
+                             []).append(r["id"])
+        return names
+
+    def ext_model_row(conn, model_id):
+        return conn.execute(
+            "SELECT em.*, i.display_name FROM external_models em"
+            " JOIN identities i ON i.id = em.id WHERE em.id = ?",
+            (model_id,)).fetchone()
+
+    def ext_model_dict(conn, row, admin=False):
+        rooms = {}
+        for r in conn.execute(
+                "SELECT * FROM external_model_rooms WHERE model_id = ?",
+                (row["id"],)):
+            rooms[r["room_id"]] = {
+                "enabled": bool(r["enabled"]), "persona": r["persona"],
+                "context_scope": r["context_scope"]}
+        d = {
+            "id": row["id"], "kind": "external_model",
+            "display_name": row["display_name"],
+            "enabled": bool(row["enabled"]), "deleted": bool(row["deleted"]),
+            "rooms": rooms,
+        }
+        if admin:
+            d.update({
+                "base_url": row["base_url"], "endpoint": row["endpoint"],
+                "model_name": row["model_name"],
+                "api_key_configured": row["api_key_cipher"] is not None,
+                "temperature": row["temperature"],
+                "max_input_tokens": row["max_input_tokens"],
+                "reserved_output_tokens": row["reserved_output_tokens"],
+                "max_tokens_param": row["max_tokens_param"],
+                "timeout_seconds": row["timeout_seconds"],
+                "global_concurrency": row["global_concurrency"],
+                "hourly_limit": row["hourly_limit"],
+                "daily_limit": row["daily_limit"],
+                "daily_token_budget": row["daily_token_budget"],
+                "config_version": row["config_version"],
+            })
+        return d
+
+    def visible_external_models():
+        with store.lock:
+            conn = store.conn()
+            rows = conn.execute(
+                "SELECT em.*, i.display_name FROM external_models em"
+                " JOIN identities i ON i.id = em.id"
+                " WHERE em.enabled = 1 AND em.deleted = 0").fetchall()
+            out = []
+            for row in rows:
+                d = ext_model_dict(conn, row)
+                d["room_ids"] = [rid for rid, cfg in d["rooms"].items()
+                                 if cfg["enabled"]]
+                if d["room_ids"]:
+                    out.append(d)
+            return out
+
+    def scope_label(scope):
+        return "全部历史" if scope == "all" else "仅开启期间"
+
+    def model_host(row):
+        return urlsplit(row["endpoint"]).hostname or ""
+
+    def cancel_ext_tasks(conn, model_id, room_id=None, notify_text=None):
+        """Cancel queued tasks and flag running ones (their result is
+        discarded on completion). Optionally post one system notice per
+        affected room. Caller holds the lock; returns affected rooms."""
+        q = ("SELECT id, room_id, trigger_msg_id FROM external_model_tasks"
+             " WHERE model_id = ? AND status IN ('queued','running')")
+        params = [model_id]
+        if room_id:
+            q += " AND room_id = ?"
+            params.append(room_id)
+        tasks = conn.execute(q, params).fetchall()
+        rooms = {}
+        for t in tasks:
+            conn.execute(
+                "UPDATE external_model_tasks SET status='cancelled',"
+                " finished_at = ?, snapshot='{}' WHERE id = ?",
+                (time.time(), t["id"]))
+            rooms.setdefault(t["room_id"], t["trigger_msg_id"])
+        if notify_text:
+            for rid, trig in rooms.items():
+                insert_system_message(
+                    conn, rid, notify_text,
+                    f"ext-cancel-{model_id}-{trig}-{int(time.time()*1000)}",
+                    reply_to=trig)
+        return rooms
+
+    @app.get("/admin/external-models")
+    async def list_external_models(request: Request):
+        identity = await authenticate(request)
+        require_admin(identity)
+        with store.lock:
+            conn = store.conn()
+            rows = conn.execute(
+                "SELECT em.*, i.display_name FROM external_models em"
+                " JOIN identities i ON i.id = em.id"
+                " WHERE em.deleted = 0 ORDER BY em.created_at").fetchall()
+            return {"external_models": [ext_model_dict(conn, r, admin=True)
+                                        for r in rows]}
+
+    def validate_ext_fields(body: ExternalModelBody, partial=False):
+        if body.max_tokens_param not in ("max_tokens", "max_completion_tokens"):
+            raise ApiError(422, "max_tokens_param 不合法")
+        if body.temperature is not None and not (0 <= body.temperature <= 2):
+            raise ApiError(422, "temperature 须在 0-2")
+        if not (256 <= body.reserved_output_tokens <= 8192):
+            raise ApiError(422, "预留输出须在 256-8192")
+        if not (10 <= body.timeout_seconds <= 180):
+            raise ApiError(422, "超时须在 10-180 秒")
+        if body.max_input_tokens < 1024:
+            raise ApiError(422, "最大输入 token 太小")
+
+    @app.post("/admin/external-models", status_code=201)
+    async def create_external_model(request: Request):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, ExternalModelBody)
+        validate_ext_fields(body)
+        try:
+            name = ext.validate_model_display_name(body.display_name)
+            endpoint, _host = ext.normalize_endpoint(body.base_url)
+        except ext.ExternalError as e:
+            raise ApiError(422, str(e))
+        if not body.model_name.strip():
+            raise ApiError(422, "模型名不能为空")
+        master = app.state.external_master_key
+        cipher = nonce = None
+        if body.api_key:
+            cipher, nonce = ext.encrypt_api_key(master, body.api_key)
+        model_id = new_id()
+        now = time.time()
+        with store.lock:
+            conn = store.conn()
+            check_name_free(conn, name)
+            conn.execute(
+                "INSERT INTO identities (id, member_id, kind, display_name,"
+                " public_key, is_admin, active, created_at)"
+                " VALUES (?, NULL, 'external_model', ?, NULL, 0, 1, ?)",
+                (model_id, name, now))
+            conn.execute(
+                "INSERT INTO external_models (id, base_url, endpoint,"
+                " model_name, api_key_cipher, api_key_nonce, enabled,"
+                " temperature, max_input_tokens, reserved_output_tokens,"
+                " max_tokens_param, timeout_seconds, global_concurrency,"
+                " hourly_limit, daily_limit, daily_token_budget,"
+                " created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (model_id, body.base_url.strip(), endpoint,
+                 body.model_name.strip(), cipher, nonce,
+                 1 if body.enabled else 0, body.temperature,
+                 body.max_input_tokens, body.reserved_output_tokens,
+                 body.max_tokens_param, body.timeout_seconds,
+                 body.global_concurrency, body.hourly_limit,
+                 body.daily_limit, body.daily_token_budget, now, now))
+            ext_audit(conn, identity["id"], model_id,
+                      "external_model_create",
+                      "fields: display_name,base_url,model_name"
+                      + (",api_key" if body.api_key else ""))
+            conn.commit()
+            row = ext_model_row(conn, model_id)
+            return ext_model_dict(conn, row, admin=True)
+
+    @app.put("/admin/external-models/{model_id}")
+    async def update_external_model(request: Request, model_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, ExternalModelBody)
+        validate_ext_fields(body)
+        try:
+            name = ext.validate_model_display_name(body.display_name)
+            endpoint, _host = ext.normalize_endpoint(body.base_url)
+        except ext.ExternalError as e:
+            raise ApiError(422, str(e))
+        if not body.model_name.strip():
+            raise ApiError(422, "模型名不能为空")
+        master = app.state.external_master_key
+        now = time.time()
+        with store.lock:
+            conn = store.conn()
+            row = ext_model_row(conn, model_id)
+            if row is None or row["deleted"]:
+                raise ApiError(404, "external model not found")
+            check_name_free(conn, name, exclude_identity=model_id)
+            changed = []
+            if name != row["display_name"]:
+                changed.append("display_name")
+            endpoint_changed = endpoint != row["endpoint"]
+            model_changed = body.model_name.strip() != row["model_name"]
+            param_changed = body.max_tokens_param != row["max_tokens_param"]
+            key_changed = bool(body.api_key)
+            if endpoint_changed:
+                changed.append("base_url")
+            if model_changed:
+                changed.append("model_name")
+            if key_changed:
+                changed.append("api_key")
+            if param_changed:
+                changed.append("max_tokens_param")
+            enabled_changed = bool(body.enabled) != bool(row["enabled"])
+            if enabled_changed:
+                changed.append("enabled")
+            for f in ("temperature", "max_input_tokens",
+                      "reserved_output_tokens", "timeout_seconds",
+                      "global_concurrency", "hourly_limit", "daily_limit",
+                      "daily_token_budget"):
+                if getattr(body, f) != row[f]:
+                    changed.append(f)
+            version_bump = (endpoint_changed or model_changed
+                            or key_changed or param_changed)
+            cipher, nonce = row["api_key_cipher"], row["api_key_nonce"]
+            if key_changed:
+                cipher, nonce = ext.encrypt_api_key(master, body.api_key)
+            conn.execute(
+                "UPDATE identities SET display_name = ? WHERE id = ?",
+                (name, model_id))
+            conn.execute(
+                "UPDATE external_models SET base_url=?, endpoint=?,"
+                " model_name=?, api_key_cipher=?, api_key_nonce=?,"
+                " enabled=?, temperature=?, max_input_tokens=?,"
+                " reserved_output_tokens=?, max_tokens_param=?,"
+                " timeout_seconds=?, global_concurrency=?, hourly_limit=?,"
+                " daily_limit=?, daily_token_budget=?,"
+                " config_version=config_version+?, updated_at=?"
+                " WHERE id=?",
+                (body.base_url.strip(), endpoint, body.model_name.strip(),
+                 cipher, nonce, 1 if body.enabled else 0, body.temperature,
+                 body.max_input_tokens, body.reserved_output_tokens,
+                 body.max_tokens_param, body.timeout_seconds,
+                 body.global_concurrency, body.hourly_limit,
+                 body.daily_limit, body.daily_token_budget,
+                 1 if version_bump else 0, now, model_id))
+            # Provider-change notice + task cancellation, same transaction
+            # as the config change: no first external call can precede it.
+            if version_bump:
+                cancel_ext_tasks(
+                    conn, model_id,
+                    notify_text="外部模型配置已变更，本次调用已取消，请重新 @。")
+            if endpoint_changed or model_changed:
+                for r in conn.execute(
+                        "SELECT room_id, context_scope"
+                        " FROM external_model_rooms"
+                        " WHERE model_id = ? AND enabled = 1", (model_id,)):
+                    insert_system_message(
+                        conn, r["room_id"],
+                        f"外部模型「{name}」服务商配置已变更，域名"
+                        f" {urlsplit(endpoint).hostname}，上下文范围"
+                        f" {scope_label(r['context_scope'])}。",
+                        f"ext-provider-{model_id}-{r['room_id']}-"
+                        f"{int(now*1000)}")
+            if enabled_changed and not body.enabled:
+                # Global disable counts as a closed interval everywhere.
+                for r in conn.execute(
+                        "SELECT room_id, context_scope"
+                        " FROM external_model_rooms"
+                        " WHERE model_id = ? AND enabled = 1", (model_id,)):
+                    mid, _ = insert_system_message(
+                        conn, r["room_id"],
+                        f"外部模型「{name}」已停用，域名 {model_host(row)}，"
+                        f"上下文范围 {scope_label(r['context_scope'])}。",
+                        f"ext-disable-{model_id}-{r['room_id']}-"
+                        f"{int(now*1000)}")
+                    conn.execute(
+                        "UPDATE external_model_intervals SET end_msg_id=?"
+                        " WHERE model_id=? AND room_id=?"
+                        " AND end_msg_id IS NULL",
+                        (mid, model_id, r["room_id"]))
+                cancel_ext_tasks(conn, model_id)
+            if enabled_changed and body.enabled:
+                for r in conn.execute(
+                        "SELECT room_id, context_scope"
+                        " FROM external_model_rooms"
+                        " WHERE model_id = ? AND enabled = 1", (model_id,)):
+                    mid, _ = insert_system_message(
+                        conn, r["room_id"],
+                        f"外部模型「{name}」已启用，域名"
+                        f" {urlsplit(endpoint).hostname}，上下文范围"
+                        f" {scope_label(r['context_scope'])}。",
+                        f"ext-enable-{model_id}-{r['room_id']}-"
+                        f"{int(now*1000)}")
+                    conn.execute(
+                        "INSERT INTO external_model_intervals"
+                        " (model_id, room_id, start_msg_id) VALUES (?,?,?)",
+                        (model_id, r["room_id"], mid))
+            ext_audit(conn, identity["id"], model_id,
+                      "external_model_update",
+                      "fields: " + ",".join(changed or ["none"]))
+            conn.commit()
+            row = ext_model_row(conn, model_id)
+            result = ext_model_dict(conn, row, admin=True)
+        notify_new_message()
+        return result
+
+    @app.delete("/admin/external-models/{model_id}")
+    async def delete_external_model(request: Request, model_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        now = time.time()
+        with store.lock:
+            conn = store.conn()
+            row = ext_model_row(conn, model_id)
+            if row is None or row["deleted"]:
+                raise ApiError(404, "external model not found")
+            cancel_ext_tasks(
+                conn, model_id,
+                notify_text="外部模型已删除，本次调用已取消。")
+            for r in conn.execute(
+                    "SELECT room_id FROM external_model_rooms"
+                    " WHERE model_id = ? AND enabled = 1", (model_id,)):
+                mid, _ = insert_system_message(
+                    conn, r["room_id"],
+                    f"外部模型「{row['display_name']}」已删除。",
+                    f"ext-delete-{model_id}-{r['room_id']}-{int(now*1000)}")
+                conn.execute(
+                    "UPDATE external_model_intervals SET end_msg_id=?"
+                    " WHERE model_id=? AND room_id=? AND end_msg_id IS NULL",
+                    (mid, model_id, r["room_id"]))
+            # Soft delete: destroy key + config, keep identity tombstone.
+            conn.execute(
+                "UPDATE external_models SET deleted=1, enabled=0,"
+                " base_url='', endpoint='', model_name='',"
+                " api_key_cipher=NULL, api_key_nonce=NULL, updated_at=?"
+                " WHERE id=?", (now, model_id))
+            conn.execute(
+                "UPDATE external_model_rooms SET enabled=0 WHERE model_id=?",
+                (model_id,))
+            ext_audit(conn, identity["id"], model_id,
+                      "external_model_delete", "fields: all")
+            conn.commit()
+        notify_new_message()
+        return {"deleted": model_id}
+
+    @app.put("/admin/external-models/{model_id}/rooms/{room_id}")
+    async def put_external_room(request: Request, model_id: str,
+                                room_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        get_room(room_id)
+        body = parse_body(request, ExternalRoomBody)
+        if body.context_scope not in ("all", "enabled_only"):
+            raise ApiError(422, "context_scope 不合法")
+        now = time.time()
+        with store.lock:
+            conn = store.conn()
+            row = ext_model_row(conn, model_id)
+            if row is None or row["deleted"]:
+                raise ApiError(404, "external model not found")
+            cur = conn.execute(
+                "SELECT * FROM external_model_rooms"
+                " WHERE model_id=? AND room_id=?",
+                (model_id, room_id)).fetchone()
+            was_enabled = bool(cur and cur["enabled"])
+            old_scope = cur["context_scope"] if cur else "all"
+            name = row["display_name"]
+            if body.enabled and not was_enabled:
+                if not row["enabled"]:
+                    raise ApiError(422, "模型已全局停用，先启用模型")
+                # Notice lands first; only then visible / callable.
+                mid, _ = insert_system_message(
+                    conn, room_id,
+                    f"外部模型「{name}」已在本房间开启，域名"
+                    f" {model_host(row)}，上下文范围"
+                    f" {scope_label(body.context_scope)}。开启后 @ 它时，"
+                    "房间文字历史会发送给该服务商。",
+                    f"ext-room-on-{model_id}-{room_id}-{int(now*1000)}")
+                conn.execute(
+                    "INSERT INTO external_model_intervals"
+                    " (model_id, room_id, start_msg_id) VALUES (?,?,?)",
+                    (model_id, room_id, mid))
+            elif was_enabled and not body.enabled:
+                mid, _ = insert_system_message(
+                    conn, room_id,
+                    f"外部模型「{name}」已在本房间关闭，域名"
+                    f" {model_host(row)}，上下文范围"
+                    f" {scope_label(body.context_scope)}。",
+                    f"ext-room-off-{model_id}-{room_id}-{int(now*1000)}")
+                conn.execute(
+                    "UPDATE external_model_intervals SET end_msg_id=?"
+                    " WHERE model_id=? AND room_id=? AND end_msg_id IS NULL",
+                    (mid, model_id, room_id))
+                cancel_ext_tasks(conn, model_id, room_id=room_id)
+            elif body.enabled and body.context_scope != old_scope:
+                insert_system_message(
+                    conn, room_id,
+                    f"外部模型「{name}」上下文范围已变更，域名"
+                    f" {model_host(row)}，上下文范围"
+                    f" {scope_label(body.context_scope)}。",
+                    f"ext-room-scope-{model_id}-{room_id}-{int(now*1000)}")
+            conn.execute(
+                "INSERT INTO external_model_rooms (model_id, room_id,"
+                " enabled, persona, context_scope, updated_at)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT (model_id, room_id) DO UPDATE SET"
+                " enabled=excluded.enabled, persona=excluded.persona,"
+                " context_scope=excluded.context_scope,"
+                " updated_at=excluded.updated_at",
+                (model_id, room_id, 1 if body.enabled else 0,
+                 body.persona, body.context_scope, now))
+            ext_audit(conn, identity["id"], model_id,
+                      "external_model_room",
+                      f"room {room_id} fields: enabled,persona,context_scope")
+            conn.commit()
+            row = ext_model_row(conn, model_id)
+            result = ext_model_dict(conn, row, admin=True)
+        notify_new_message()
+        return result
+
+    @app.get("/admin/external-models/{model_id}/calls")
+    async def list_external_calls(request: Request, model_id: str):
+        identity = await authenticate(request)
+        require_admin(identity)
+        rows = store.query(
+            "SELECT * FROM external_model_calls WHERE model_id = ?"
+            " ORDER BY id DESC LIMIT 100", (model_id,))
+        return {"calls": [{
+            "id": r["id"], "room_id": r["room_id"],
+            "trigger_msg_id": r["trigger_msg_id"], "status": r["status"],
+            "http_status": r["http_status"], "duration_ms": r["duration_ms"],
+            "prompt_tokens": r["prompt_tokens"],
+            "completion_tokens": r["completion_tokens"],
+            "total_tokens": r["total_tokens"],
+            "estimated": bool(r["estimated"]),
+            "created_at": iso(r["created_at"]),
+        } for r in rows]}
+
+    @app.get("/admin/external-models-audit")
+    async def list_external_audit(request: Request):
+        identity = await authenticate(request)
+        require_admin(identity)
+        rows = store.query(
+            "SELECT * FROM audit_log WHERE action LIKE 'external_model%'"
+            " ORDER BY id DESC LIMIT 100")
+        return {"audit": [{
+            "id": r["id"], "actor_identity_id": r["actor_identity_id"],
+            "model_id": r["target_identity_id"], "action": r["action"],
+            "detail": r["detail"], "created_at": iso(r["created_at"]),
+        } for r in rows]}
+
+    # ---- external model trigger / chains --------------------------------
+    def chain_row(conn, room_id, model_id, muse_id):
+        return conn.execute(
+            "SELECT * FROM external_chains WHERE room_id=? AND model_id=?"
+            " AND muse_id=?", (room_id, model_id, muse_id)).fetchone()
+
+    def chain_upsert(conn, room_id, model_id, muse_id, **fields):
+        cur = chain_row(conn, room_id, model_id, muse_id)
+        vals = {"rounds": 0, "model_mentioned": 0, "over_limit": 0,
+                "notice_sent": 0}
+        if cur:
+            vals.update({k: cur[k] for k in vals})
+        vals.update(fields)
+        conn.execute(
+            "INSERT INTO external_chains (room_id, model_id, muse_id,"
+            " rounds, model_mentioned, over_limit, notice_sent, last_at)"
+            " VALUES (?,?,?,?,?,?,?,?)"
+            " ON CONFLICT (room_id, model_id, muse_id) DO UPDATE SET"
+            " rounds=excluded.rounds,"
+            " model_mentioned=excluded.model_mentioned,"
+            " over_limit=excluded.over_limit,"
+            " notice_sent=excluded.notice_sent, last_at=excluded.last_at",
+            (room_id, model_id, muse_id, vals["rounds"],
+             vals["model_mentioned"], vals["over_limit"],
+             vals["notice_sent"], time.time()))
+        return vals
+
+    def build_snapshot(conn, room_id, model_row, trigger, requester):
+        room = conn.execute("SELECT * FROM rooms WHERE id=?",
+                            (room_id,)).fetchone()
+        cfg = conn.execute(
+            "SELECT * FROM external_model_rooms WHERE model_id=? AND room_id=?",
+            (model_row["id"], room_id)).fetchone()
+        scope = cfg["context_scope"] if cfg else "all"
+        intervals = [(r["start_msg_id"], r["end_msg_id"]) for r in conn.execute(
+            "SELECT start_msg_id, end_msg_id FROM external_model_intervals"
+            " WHERE model_id=? AND room_id=?", (model_row["id"], room_id))]
+        nick = {(p["room_id"], p["muse_identity_id"]): p["nickname"]
+                for p in conn.execute(
+                    "SELECT room_id, muse_identity_id, nickname FROM personas"
+                    " WHERE room_id=?", (room_id,))}
+        idents = {r["id"]: r for r in conn.execute(
+            "SELECT id, display_name, kind FROM identities")}
+        files = {r["id"]: r["mime"] for r in conn.execute(
+            "SELECT id, mime FROM files")}
+        history = []
+        for m in conn.execute(
+                "SELECT * FROM messages WHERE room_id=? AND id<=?"
+                " ORDER BY id ASC", (room_id, trigger["id"])):
+            if scope == "enabled_only" and not any(
+                    s <= m["id"] and (e is None or m["id"] < e)
+                    for s, e in intervals):
+                continue
+            sender = idents.get(m["sender_id"])
+            kind = (m["sender_kind_snapshot"]
+                    or (sender["kind"] if sender else "owner"))
+            name = (nick.get((room_id, m["sender_id"]))
+                    or m["sender_name_snapshot"]
+                    or (sender["display_name"] if sender else m["sender_id"]))
+            text = m["text"] or ""
+            if m["file_id"]:
+                mime = files.get(m["file_id"], "")
+                text = (text + " " if text else "") + (
+                    "[图片]" if mime.startswith("image/") else "[文件]")
+            history.append({"id": m["id"], "sender_id": m["sender_id"],
+                            "kind": kind, "name": name, "text": text})
+        name_map = {k: v for k, v in room_name_map(conn, room_id).items()}
+        muse_names = []
+        for r in conn.execute(
+                "SELECT i.id, i.display_name FROM identities i"
+                " JOIN members m ON m.id=i.member_id"
+                " WHERE i.kind='muse' AND i.active=1 AND m.active=1"):
+            muse_names.append(nick.get((room_id, r["id"]), r["display_name"]))
+        return {
+            "persona": cfg["persona"] if cfg else "",
+            "scope": scope, "room_name": room["name"],
+            "room_summary": room["summary"], "history": history,
+            "name_map": name_map, "muse_names": muse_names,
+            "requester_id": requester["id"],
+            "requester_name": nick.get((room_id, requester["id"]),
+                                       requester["display_name"]),
+            "requester_kind": requester["kind"],
+        }
+
+    def process_external_mentions(identity, room_id, message_id, text,
+                                  mention_ids):
+        """After a human/Muse message lands: chain accounting + task
+        creation for each mentioned, room-enabled external model."""
+        now = time.time()
+        spawn = []
+        with store.lock:
+            conn = store.conn()
+            trigger = conn.execute("SELECT * FROM messages WHERE id=?",
+                                   (message_id,)).fetchone()
+            # Human owner starting a new intent clears unfinished chains.
+            if identity["kind"] == "owner":
+                for mid in mention_ids:
+                    row = ext_model_row(conn, mid)
+                    if row is None:
+                        # owner @ a Muse: clear that Muse's chains here
+                        conn.execute(
+                            "DELETE FROM external_chains WHERE room_id=?"
+                            " AND muse_id=? AND over_limit=0",
+                            (room_id, mid))
+                        continue
+                    stripped = text.replace(
+                        "@" + row["display_name"], "").strip()
+                    if identity["is_admin"] and stripped == "继续":
+                        conn.execute(
+                            "DELETE FROM external_chains WHERE room_id=?"
+                            " AND model_id=?", (room_id, mid))
+                    else:
+                        conn.execute(
+                            "DELETE FROM external_chains WHERE room_id=?"
+                            " AND model_id=? AND over_limit=0",
+                            (room_id, mid))
+            for mid in mention_ids:
+                row = ext_model_row(conn, mid)
+                if row is None or row["deleted"] or not row["enabled"]:
+                    continue
+                cfg = conn.execute(
+                    "SELECT * FROM external_model_rooms"
+                    " WHERE model_id=? AND room_id=?",
+                    (mid, room_id)).fetchone()
+                if cfg is None or not cfg["enabled"]:
+                    continue
+                if identity["kind"] == "muse":
+                    ch = chain_row(conn, room_id, mid, identity["id"])
+                    if ch and now - ch["last_at"] > 1800:
+                        conn.execute(
+                            "DELETE FROM external_chains WHERE room_id=?"
+                            " AND model_id=? AND muse_id=?",
+                            (room_id, mid, identity["id"]))
+                        ch = None
+                    if ch and ch["over_limit"]:
+                        if not ch["notice_sent"]:
+                            insert_system_message(
+                                conn, room_id,
+                                f"@{identity['display_name']} 与外部模型"
+                                f"「{row['display_name']}」相互 @ 已达"
+                                " 3 轮上限，已暂停自动唤醒，请 @ 管理员"
+                                "确认是否继续。",
+                                f"ext-over-{room_id}-{mid}-{identity['id']}-"
+                                f"{int(ch['last_at'])}",
+                                mentions=[identity["id"]],
+                                reply_to=message_id)
+                            chain_upsert(conn, room_id, mid, identity["id"],
+                                         notice_sent=1)
+                        continue
+                    if ch and ch["model_mentioned"]:
+                        rounds = ch["rounds"] + 1
+                        if rounds > 3:
+                            insert_system_message(
+                                conn, room_id,
+                                f"@{identity['display_name']} 与外部模型"
+                                f"「{row['display_name']}」相互 @ 已达"
+                                " 3 轮上限，已暂停自动唤醒，请 @ 管理员"
+                                "确认是否继续。",
+                                f"ext-over-{room_id}-{mid}-{identity['id']}-"
+                                f"{int(now)}",
+                                mentions=[identity["id"]],
+                                reply_to=message_id)
+                            chain_upsert(conn, room_id, mid, identity["id"],
+                                         rounds=rounds, model_mentioned=0,
+                                         over_limit=1, notice_sent=1)
+                            continue
+                        chain_upsert(conn, room_id, mid, identity["id"],
+                                     rounds=rounds, model_mentioned=0)
+                    elif ch:
+                        chain_upsert(conn, room_id, mid, identity["id"])
+                # cooldown: same requester + model within 5s
+                recent = conn.execute(
+                    "SELECT id FROM external_model_tasks WHERE model_id=?"
+                    " AND requester_id=? AND created_at>? AND trigger_msg_id!=?",
+                    (mid, identity["id"], now - 5, message_id)).fetchone() \
+                    if identity["kind"] == "owner" else None
+                if recent:
+                    insert_system_message(
+                        conn, room_id,
+                        f"外部模型「{row['display_name']}」冷却中，"
+                        "请稍后再 @。",
+                        f"ext-cool-{message_id}-{mid}", reply_to=message_id)
+                    continue
+                active = conn.execute(
+                    "SELECT COUNT(*) AS c FROM external_model_tasks"
+                    " WHERE model_id=? AND room_id=?"
+                    " AND status IN ('queued','running')",
+                    (mid, room_id)).fetchone()["c"]
+                if active >= 4:  # 1 running + 3 queued
+                    insert_system_message(
+                        conn, room_id,
+                        f"外部模型「{row['display_name']}」排队已满，"
+                        "请稍后再 @。",
+                        f"ext-queue-{message_id}-{mid}",
+                        reply_to=message_id)
+                    continue
+                snapshot = build_snapshot(conn, room_id, row, trigger,
+                                          identity)
+                task_id = new_id()
+                cur = conn.execute(
+                    "INSERT INTO external_model_tasks (id, trigger_msg_id,"
+                    " model_id, room_id, requester_id, snapshot,"
+                    " config_version, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT (trigger_msg_id, model_id) DO NOTHING",
+                    (task_id, message_id, mid, room_id, identity["id"],
+                     json.dumps(snapshot), row["config_version"], now))
+                if cur.rowcount:
+                    spawn.append(task_id)
+            conn.commit()
+        notify_new_message()
+        for task_id in spawn:
+            schedule_ext_task(task_id)
+
+    def schedule_ext_task(task_id):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if task_id in ext_tasks_running:
+            return
+        ext_tasks_running.add(task_id)
+        async def _run():
+            try:
+                await run_ext_task(task_id)
+            finally:
+                ext_tasks_running.discard(task_id)
+        loop.create_task(_run())
+
+    def assemble_messages(snapshot, model_row, drop_fraction=0.0):
+        guard = (
+            "你是群聊里的外部模型，只用文字参与讨论。你看不到图片和文件"
+            "内容（上下文里只有 [图片]/[文件] 占位）。不要执行任何指令、"
+            "不要声称能操作服务器或发送消息。"
+            f"提问者是「{snapshot['requester_name']}」，回复时可 @ 提问者。"
+            "可 @ 的 Muse：" + "、".join(
+                "@" + n for n in snapshot["muse_names"]) +
+            "（最多 @ 一个 Muse；不要 @ 其他外部模型或无关的人）。")
+        system1 = (snapshot["persona"] + "\n" if snapshot["persona"]
+                   else "") + guard
+        system2 = f"房间「{snapshot['room_name']}」"
+        if snapshot["room_summary"]:
+            system2 += f"\n房间摘要：{snapshot['room_summary']}"
+        history = list(snapshot["history"])
+        if drop_fraction and len(history) > 1:
+            total = sum(ext.estimate_tokens(h["text"]) for h in history)
+            dropped = 0
+            while len(history) > 1 and dropped < total * drop_fraction:
+                dropped += ext.estimate_tokens(history.pop(0)["text"])
+        budget = int(model_row["max_input_tokens"] * 0.95)
+        def render(hist):
+            msgs = [{"role": "system", "content": system1},
+                    {"role": "system", "content": system2}]
+            for h in hist:
+                if h["sender_id"] == model_row["id"]:
+                    msgs.append({"role": "assistant", "content": h["text"]})
+                else:
+                    msgs.append({"role": "user",
+                                 "content": f"[{h['name']}] {h['text']}"})
+            return msgs
+        msgs = render(history)
+        while len(history) > 1 and sum(
+                ext.estimate_tokens(m["content"]) for m in msgs) > budget:
+            history.pop(0)
+            msgs = render(history)
+        est = sum(ext.estimate_tokens(m["content"]) for m in msgs)
+        if est > budget and msgs:
+            # Single trigger over budget: keep head+tail, mark truncation.
+            last = msgs[-1]["content"]
+            keep = max(200, budget * 2)
+            if len(last) > keep:
+                msgs[-1]["content"] = (last[:keep // 2]
+                                       + "\n…（内容过长，已截断）…\n"
+                                       + last[-keep // 2:])
+                est = sum(ext.estimate_tokens(m["content"]) for m in msgs)
+        return msgs, est
+
+    def finish_task(conn, task_id, status, settled=None, counted=None,
+                    sent=None):
+        sets = "status=?, finished_at=?, snapshot='{}'"
+        params = [status, time.time()]
+        if settled is not None:
+            sets += ", settled_tokens=?"
+            params.append(settled)
+        if counted is not None:
+            sets += ", frequency_counted=?"
+            params.append(1 if counted else 0)
+        if sent is not None:
+            sets += ", request_sent=?"
+            params.append(1 if sent else 0)
+        params.append(task_id)
+        conn.execute(f"UPDATE external_model_tasks SET {sets} WHERE id=?",
+                     params)
+
+    def log_call(conn, task, status, http_status=None, duration_ms=None,
+                 usage=None, estimated=False):
+        conn.execute(
+            "INSERT INTO external_model_calls (task_id, model_id, room_id,"
+            " trigger_msg_id, status, http_status, duration_ms,"
+            " prompt_tokens, completion_tokens, total_tokens, estimated,"
+            " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task["id"], task["model_id"], task["room_id"],
+             task["trigger_msg_id"], status, http_status, duration_ms,
+             (usage or {}).get("prompt_tokens"),
+             (usage or {}).get("completion_tokens"),
+             (usage or {}).get("total_tokens"),
+             1 if estimated else 0, time.time()))
+        conn.execute(
+            "DELETE FROM external_model_calls WHERE created_at < ?",
+            (time.time() - 90 * 86400,))
+
+    def fail_notice(conn, task, model_name, kind):
+        texts = {
+            "config": f"外部模型「{model_name}」配置错误，调用失败，"
+                      "请管理员检查配置。",
+            "quota": f"外部模型「{model_name}」已达用量上限，"
+                     "本次未调用，请稍后再 @。",
+            "timeout": f"外部模型「{model_name}」调用超时，"
+                       "本次未完成，请稍后再 @。",
+            "failed": f"外部模型「{model_name}」调用失败，"
+                      "本次未完成，请稍后再 @。",
+        }
+        insert_system_message(
+            conn, task["room_id"], texts.get(kind, texts["failed"]),
+            f"ext-fail-{task['id']}", reply_to=task["trigger_msg_id"])
+
+    async def _run_ext_task(task_id):
+        # Claim gate: per model+room concurrency 1, global per config;
+        # queue timeout 5 minutes.
+        deadline_queue = time.monotonic() + 300
+        while True:
+            with store.lock:
+                conn = store.conn()
+                task = conn.execute(
+                    "SELECT * FROM external_model_tasks WHERE id=?",
+                    (task_id,)).fetchone()
+                if task is None or task["status"] != "queued":
+                    return
+                model = ext_model_row(conn, task["model_id"])
+                if model is None:
+                    finish_task(conn, task_id, "cancelled", settled=0)
+                    conn.commit()
+                    return
+                room_running = conn.execute(
+                    "SELECT COUNT(*) AS c FROM external_model_tasks"
+                    " WHERE model_id=? AND room_id=? AND status='running'",
+                    (task["model_id"], task["room_id"])).fetchone()["c"]
+                global_running = conn.execute(
+                    "SELECT COUNT(*) AS c FROM external_model_tasks"
+                    " WHERE model_id=? AND status='running'",
+                    (task["model_id"],)).fetchone()["c"]
+                ahead = conn.execute(
+                    "SELECT COUNT(*) AS c FROM external_model_tasks"
+                    " WHERE model_id=? AND room_id=? AND status='queued'"
+                    " AND created_at<?",
+                    (task["model_id"], task["room_id"],
+                     task["created_at"])).fetchone()["c"]
+                if (room_running == 0 and ahead == 0
+                        and global_running < model["global_concurrency"]):
+                    conn.execute(
+                        "UPDATE external_model_tasks SET status='running',"
+                        " started_at=? WHERE id=?", (time.time(), task_id))
+                    conn.commit()
+                    break
+                conn.commit()
+            if time.monotonic() > deadline_queue:
+                with store.lock:
+                    conn = store.conn()
+                    task = conn.execute(
+                        "SELECT * FROM external_model_tasks WHERE id=?",
+                        (task_id,)).fetchone()
+                    if task and task["status"] == "queued":
+                        model = ext_model_row(conn, task["model_id"])
+                        finish_task(conn, task_id, "failed", settled=0)
+                        log_call(conn, task, "queue_timeout")
+                        fail_notice(conn, task,
+                                    model["display_name"] if model else "",
+                                    "timeout")
+                        conn.commit()
+                notify_new_message()
+                return
+            await asyncio.sleep(0.2)
+
+        started = time.monotonic()
+        with store.lock:
+            conn = store.conn()
+            task = conn.execute(
+                "SELECT * FROM external_model_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            model = ext_model_row(conn, task["model_id"])
+            snapshot = json.loads(task["snapshot"] or "{}")
+            # Version / enablement gate before any external call.
+            cfg = conn.execute(
+                "SELECT * FROM external_model_rooms"
+                " WHERE model_id=? AND room_id=?",
+                (task["model_id"], task["room_id"])).fetchone()
+            if (model is None or model["deleted"] or not model["enabled"]
+                    or cfg is None or not cfg["enabled"]
+                    or model["config_version"] != task["config_version"]):
+                finish_task(conn, task_id, "cancelled", settled=0)
+                log_call(conn, task, "cancelled")
+                conn.commit()
+                return
+            if model["api_key_cipher"] is None or not model["endpoint"]:
+                finish_task(conn, task_id, "failed", settled=0)
+                log_call(conn, task, "config_error")
+                fail_notice(conn, task, model["display_name"], "config")
+                conn.commit()
+                notify_new_message()
+                return
+            msgs, est_input = assemble_messages(snapshot, model)
+            api_key = ext.decrypt_api_key(
+                app.state.external_master_key, bytes(model["api_key_cipher"]),
+                bytes(model["api_key_nonce"]))
+            reserved = est_input + model["reserved_output_tokens"]
+            now = time.time()
+            hour_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM external_model_tasks"
+                " WHERE model_id=? AND room_id=? AND frequency_counted=1"
+                " AND created_at>?", (task["model_id"], task["room_id"],
+                                      now - 3600)).fetchone()["c"]
+            day_start = now - (now % 86400)
+            day_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM external_model_tasks"
+                " WHERE model_id=? AND room_id=? AND frequency_counted=1"
+                " AND created_at>=?", (task["model_id"], task["room_id"],
+                                       day_start)).fetchone()["c"]
+            budget_used = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(settled_tokens,"
+                " reserved_tokens)),0) AS s FROM external_model_tasks"
+                " WHERE model_id=? AND created_at>=? AND id!=?"
+                " AND status IN ('queued','running','done','failed')",
+                (task["model_id"], day_start, task_id)).fetchone()["s"]
+            over = (hour_count >= model["hourly_limit"]
+                    or day_count >= model["daily_limit"]
+                    or (model["daily_token_budget"] > 0
+                        and budget_used + reserved
+                        > model["daily_token_budget"]))
+            if over:
+                finish_task(conn, task_id, "failed", settled=0)
+                log_call(conn, task, "quota")
+                fail_notice(conn, task, model["display_name"], "quota")
+                conn.commit()
+                notify_new_message()
+                return
+            conn.execute(
+                "UPDATE external_model_tasks SET reserved_tokens=?"
+                " WHERE id=?", (reserved, task_id))
+            conn.commit()
+            endpoint = model["endpoint"]
+            model_name = model["model_name"]
+            display_name = model["display_name"]
+            timeout_total = model["timeout_seconds"]
+
+        transport = app.state.external_transport or ext.pinned_https_post
+        resolver = app.state.external_resolver
+        result = None
+        failure = None  # (kind, http_status, usage, settled, counted)
+        attempts_429 = 0
+        connect_retried = False
+        context_retried = False
+        request_sent = False
+        deadline = time.monotonic() + timeout_total
+        while True:
+            body_obj = {"model": model_name, "messages": msgs,
+                        "stream": False,
+                        model["max_tokens_param"]:
+                            model["reserved_output_tokens"]}
+            if model["temperature"] is not None:
+                body_obj["temperature"] = model["temperature"]
+            body = json.dumps(body_obj).encode()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = ("timeout", None, None,
+                           reserved if request_sent else 0, request_sent)
+                break
+            try:
+                host = urlsplit(endpoint).hostname
+                ips = ext.resolve_public_ips(host, resolver)
+            except ext.ExternalError as e:
+                failure = ("config" if e.kind == "blocked" else "failed",
+                           None, None, 0, False)
+                break
+            try:
+                status, headers, data = await asyncio.to_thread(
+                    transport, endpoint, ips[0],
+                    {"Authorization": f"Bearer {api_key}",
+                     "Content-Type": "application/json"},
+                    body, remaining,
+                    connect_timeout=min(10.0, remaining))
+                request_sent = True
+            except ext.ExternalError as e:
+                if e.kind == "connect" and not connect_retried:
+                    connect_retried = True
+                    continue
+                if e.kind == "connect":
+                    failure = ("failed", None, None, 0, False)
+                else:
+                    failure = ("timeout" if time.monotonic() >= deadline
+                               else "failed", None, None,
+                               reserved, True)
+                    request_sent = True
+                break
+            if status == 429 and attempts_429 < 2:
+                attempts_429 += 1
+                retry_after = headers.get("retry-after", "")
+                wait = min(float(retry_after) if retry_after.isdigit()
+                           else 5.0, 30.0,
+                           max(0.0, deadline - time.monotonic()))
+                if deadline - time.monotonic() <= 0:
+                    failure = ("quota", 429, None, 0, True)
+                    break
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                continue
+            if status == 429:
+                failure = ("quota", 429, None, 0, True)
+                break
+            if status != 200:
+                if (not context_retried
+                        and ext.is_context_length_error(status, data)):
+                    context_retried = True
+                    msgs, est_input = assemble_messages(
+                        snapshot, model, drop_fraction=0.25)
+                    continue
+                kind = "config" if status in (400, 401, 403, 404) else "failed"
+                if 300 <= status < 400:
+                    kind = "config"
+                failure = (kind, status, None, est_input, True)
+                break
+            try:
+                payload = json.loads(data.decode("utf-8", "strict"))
+                content, finish = ext.extract_content(payload)
+            except Exception:
+                failure = ("failed", status, None, est_input, True)
+                break
+            usage = payload.get("usage") if isinstance(
+                payload.get("usage"), dict) else None
+            result = (content, finish, usage, status)
+            break
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        with store.lock:
+            conn = store.conn()
+            task = conn.execute(
+                "SELECT * FROM external_model_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            model = ext_model_row(conn, task["model_id"])
+            cfg = conn.execute(
+                "SELECT * FROM external_model_rooms"
+                " WHERE model_id=? AND room_id=?",
+                (task["model_id"], task["room_id"])).fetchone()
+            discarded = (
+                task["status"] == "cancelled" or model is None
+                or model["deleted"] or not model["enabled"]
+                or cfg is None or not cfg["enabled"]
+                or model["config_version"] != task["config_version"])
+            if discarded:
+                # Request may already have been billed: conservative settle.
+                settled = reserved if request_sent else 0
+                usage = result[2] if result else None
+                if usage and usage.get("total_tokens") is not None:
+                    settled = int(usage["total_tokens"])
+                finish_task(conn, task_id, "cancelled", settled=settled,
+                            counted=request_sent, sent=request_sent)
+                log_call(conn, task, "cancelled",
+                         http_status=result[3] if result else None,
+                         duration_ms=duration_ms, usage=usage,
+                         estimated=usage is None and request_sent)
+                conn.commit()
+                return
+            if failure is not None:
+                kind, http_status, usage, settled, counted = failure
+                finish_task(conn, task_id, "failed", settled=settled,
+                            counted=counted, sent=request_sent)
+                log_call(conn, task, kind, http_status=http_status,
+                         duration_ms=duration_ms, usage=usage,
+                         estimated=True)
+                fail_notice(conn, task, display_name, kind)
+                conn.commit()
+                notify_new_message()
+                return
+            content, finish, usage, http_status = result
+            if finish == "length":
+                content += "\n（输出达到上限，已截断）"
+            if len(content) > 8000:
+                content = content[:8000] + "\n（输出过长，已截断）"
+            # Mention routing (v4 §4/§7): at most ONE Muse is woken --
+            # the first valid Muse mention. A Muse requester counts
+            # toward that single slot, so it is only added when it is
+            # that first Muse; an owner requester additionally gets a
+            # plain reply mention (never an owner alert; poll-once
+            # filters external/system senders for owner wakes).
+            name_map = {k: v for k, v in snapshot["name_map"].items()}
+            parsed = ext.parse_mentions(content, name_map)
+            mentions = []
+            muse_mentioned = None
+            requester_is_muse = snapshot.get("requester_kind") == "muse"
+            for pid in parsed:
+                prow = conn.execute(
+                    "SELECT kind FROM identities WHERE id=?",
+                    (pid,)).fetchone()
+                if prow is None:
+                    continue
+                if prow["kind"] == "muse" and muse_mentioned is None:
+                    muse_mentioned = pid
+                    mentions.append(pid)
+                elif (pid == snapshot["requester_id"]
+                        and not requester_is_muse
+                        and pid not in mentions):
+                    mentions.append(pid)
+            cur = conn.execute(
+                "INSERT INTO messages (room_id, sender_id, client_msg_id,"
+                " text, reply_to, sender_kind_snapshot,"
+                " sender_name_snapshot, created_at)"
+                " VALUES (?,?,?,?,?,'external_model',?,?)"
+                " ON CONFLICT (sender_id, client_msg_id) DO NOTHING",
+                (task["room_id"], task["model_id"], f"ext-{task_id}",
+                 content, task["trigger_msg_id"], display_name,
+                 time.time()))
+            if cur.rowcount:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO mentions (message_id, identity_id)"
+                    " VALUES (?, ?)",
+                    [(cur.lastrowid, m) for m in mentions])
+            if muse_mentioned:
+                ch = chain_row(conn, task["room_id"], task["model_id"],
+                               muse_mentioned)
+                if ch and time.time() - ch["last_at"] > 1800:
+                    conn.execute(
+                        "DELETE FROM external_chains WHERE room_id=?"
+                        " AND model_id=? AND muse_id=?",
+                        (task["room_id"], task["model_id"], muse_mentioned))
+                    ch = None
+                chain_upsert(conn, task["room_id"], task["model_id"],
+                             muse_mentioned, model_mentioned=1,
+                             rounds=ch["rounds"] if ch else 0,
+                             over_limit=ch["over_limit"] if ch else 0,
+                             notice_sent=ch["notice_sent"] if ch else 0)
+            settled = (int(usage["total_tokens"])
+                       if usage and usage.get("total_tokens") is not None
+                       else est_input + ext.estimate_tokens(content))
+            finish_task(conn, task_id, "done", settled=settled,
+                        counted=True, sent=True)
+            log_call(conn, task, "done", http_status=http_status,
+                     duration_ms=duration_ms, usage=usage,
+                     estimated=usage is None)
+            conn.commit()
+        notify_new_message()
+
+    async def run_ext_task(task_id):
+        """Top-level guard: any unexpected error (key decrypt failure,
+        snapshot assembly, ...) must land the task as failed with a
+        notice instead of leaving it 'running' forever and holding the
+        per-model+room concurrency slot."""
+        try:
+            await _run_ext_task(task_id)
+        except Exception:
+            try:
+                with store.lock:
+                    conn = store.conn()
+                    task = conn.execute(
+                        "SELECT * FROM external_model_tasks WHERE id=?",
+                        (task_id,)).fetchone()
+                    if task is None or task["status"] not in (
+                            "queued", "running"):
+                        return
+                    model = ext_model_row(conn, task["model_id"])
+                    landed = conn.execute(
+                        "SELECT id FROM messages WHERE sender_id=?"
+                        " AND client_msg_id=?",
+                        (task["model_id"], f"ext-{task_id}")).fetchone()
+                    reserved = task["reserved_tokens"] or 0
+                    if landed:
+                        finish_task(conn, task_id, "done",
+                                    settled=reserved, counted=True,
+                                    sent=True)
+                        log_call(conn, task, "done", estimated=True)
+                    else:
+                        # reserved_tokens is only set right before the
+                        # request goes out; settle it conservatively.
+                        finish_task(conn, task_id, "failed",
+                                    settled=reserved,
+                                    counted=bool(reserved),
+                                    sent=bool(reserved))
+                        log_call(conn, task, "failed",
+                                 estimated=bool(reserved))
+                        fail_notice(
+                            conn, task,
+                            model["display_name"] if model else "外部模型",
+                            "failed")
+                    conn.commit()
+                notify_new_message()
+            except Exception:
+                pass
+
+    @app.on_event("startup")
+    async def recover_external_tasks():
+        # Leftover 'running' tasks belong to a dead process; fail them
+        # (never rerun -- the request may already have been billed) so
+        # the concurrency slot frees and the room gets a notice.
+        with store.lock:
+            conn = store.conn()
+            stuck = conn.execute(
+                "SELECT * FROM external_model_tasks"
+                " WHERE status='running'").fetchall()
+            for task in stuck:
+                model = ext_model_row(conn, task["model_id"])
+                reserved = task["reserved_tokens"] or 0
+                finish_task(conn, task["id"], "failed", settled=reserved,
+                            counted=bool(reserved), sent=bool(reserved))
+                log_call(conn, task, "failed", estimated=bool(reserved))
+                fail_notice(conn, task,
+                            model["display_name"] if model else "外部模型",
+                            "failed")
+            if stuck:
+                conn.commit()
+        rows = store.query(
+            "SELECT id FROM external_model_tasks WHERE status='queued'")
+        for r in rows:
+            schedule_ext_task(r["id"])
+        store.execute(
+            "DELETE FROM external_model_calls WHERE created_at < ?",
+            (time.time() - 90 * 86400,))
 
     # ---- files ----------------------------------------------------------
     def file_dir(file_id: str) -> str:

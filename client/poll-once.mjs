@@ -11,6 +11,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
+import { buildWakeItems } from './wake-items.mjs';
 
 // Local archive: spawn archive.mjs detached (throttled to ~1/min by the
 // archive state mtime) so mirroring all rooms + attachments to the local
@@ -148,7 +149,11 @@ try {
   const museNotify = settings ? !!settings.muse_mention_notify : false;
   if (settings) { state.autoReply = autoReply; state.ownerMentionNotify = ownerNotify; state.settings = settings; }
   const museMsgs = (museEv?.messages || []).filter(m => m.sender_id !== config.identities.muse.id);
-  const ownerMsgs = (ownerEv?.messages || []).filter(m => m.sender_id !== config.identities.owner.id);
+  // External-model / system senders never raise an owner alert: their
+  // @ owner is a plain reply mention (or a system notice to a Muse).
+  const ownerMsgs = (ownerEv?.messages || []).filter(m =>
+    m.sender_id !== config.identities.owner.id
+    && m.sender_kind !== 'external_model' && m.sender_kind !== 'system');
   const advanceCursors = () => {
     if (dry) return;
     if (museEv) state.museAfter = museEv.next_after_id ?? state.museAfter;
@@ -167,16 +172,13 @@ try {
       for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = adminIds.has(msg.sender_id);
     } catch { for (const msg of [...museMsgs, ...ownerMsgs]) msg.sender_is_admin = false; }
   }
-  const items = [];
   // @Muse notify coexists with auto-reply in ONE wake: autoReply on ->
   // muse_mention item carries notify_owner flag; autoReply off but
-  // notify on -> muse_mention_notify (remind only, no group reply);
-  // both off -> muse_mention_paused only if... no: stay silent below.
-  if (museMsgs.length && autoReply) items.push({ type: 'muse_mention', notify_owner: museNotify, messages: museMsgs });
-  else if (museMsgs.length && museNotify) items.push({ type: 'muse_mention_notify', messages: museMsgs });
-  // @owner private reminder is opt-in (default off): when off, do not
-  // wake; the owner cursor above already advanced so nothing piles up.
-  if (ownerMsgs.length && ownerNotify) items.push({ type: 'owner_mention', messages: ownerMsgs });
+  // notify on -> muse_mention_notify (remind only, no group reply).
+  // External-model/system @ Muse never becomes a notify (v4 §7);
+  // see wake-items.mjs. @owner reminder is opt-in (default off).
+  const items = buildWakeItems({ museMsgs, ownerMsgs, autoReply,
+                                 museNotify, ownerNotify });
   if (!items.length) {
     advanceCursors();
     console.log(JSON.stringify({ decision: 'silent', reason: 'no mentions' }));

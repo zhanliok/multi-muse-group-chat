@@ -40,7 +40,9 @@ data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
   previews: data.getroompreviews.previews, recent: { lobby: data.getmessages.messages, room2: [] },
   personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true, muse_mention_notify: false, report_auto_reply: false, report_execution: true, report_redline: true, report_refusal: false, report_failure: true, daily_digest: false, archive: { count: 42, bytes: 12345, latest_at: now, reported_at: now, dir_label: '~/workspace/group-chat-archive' } }, server_time: now };
+data.getcachedbootstrap.external_models = [{ id: 'ext-1', kind: 'external_model', display_name: '外部甲', enabled: true, room_ids: ['lobby'], rooms: { lobby: { enabled: true, persona: '', context_scope: 'all' } } }];
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
+data.getexternalmodels = { external_models: [{ id: 'ext-1', display_name: '外部甲', enabled: true, base_url: 'https://api.example.com/v1', endpoint: 'https://api.example.com/v1/chat/completions', model_name: 'mock-1', api_key_configured: true, rooms: { lobby: { enabled: true, persona: '', context_scope: 'all' } } }] };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
 url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true, userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
@@ -51,7 +53,7 @@ window.__GC_BRIDGE__ = {
 call(action, args) {
 calls.push(action); callArgs.push([action,args]);
 if (action==='renameroom' && String(args.roomId||'').startsWith('settings:')) { if (args.roomId==='settings:daily_digest') return new Promise((_,rej)=>setTimeout(()=>rej(new Error('mock 保存失败')),50)); return new Promise((r)=>setTimeout(()=>r({}),300)); }
-if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig'].includes(action)) {
+if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig', 'saveexternalmodel', 'deleteexternalmodel'].includes(action)) {
 return Promise.reject(new Error('敏感 action 被直接调用: ' + action));
 }
 if (action === 'getmessages' && args.afterId) return new Promise((r)=>setTimeout(()=>r({ messages: []}),400));
@@ -70,14 +72,14 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v11'), '首页显示界面版本 v11');
+assert(html.includes('界面 v12'), '首页显示界面版本 v12');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
 assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
 assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 11, '__GC_BUNDLE_VERSION__ = 11');
+assert(window.__GC_BUNDLE_VERSION__ === 12, '__GC_BUNDLE_VERSION__ = 12');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -96,6 +98,7 @@ await sleep(150);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('用量剩余 45% · 额外剩余 99%') || html.includes('用量数据已过期'), '@ 浮层 Muse 旁显示用量剩余/过期标注');
 assert(html.includes('用量数据已过期'), '@ 浮层过期用量标注（测试 Muse 3 小时前）');
+assert(html.includes('外部模型') && html.includes('外部甲'), '@ 浮层显示本房间已开启外部模型');
 window.document.querySelector('.gc-mask').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(100);
 assert(calls.includes('markread'), '进房间后 markread');
@@ -180,6 +183,9 @@ window.document.querySelector('#gc-gear').click();
 await sleep(200);
 html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('项目设置') && html.includes('管理员'), '项目设置渲染成员与管理员标识');
+await sleep(300); html = window.document.getElementById('gc-root').innerHTML;
+assert(html.includes('外部模型（管理员配置）') && html.includes('外部甲') && html.includes('Key 已配置'), '项目设置显示外部模型配置（不回显 Key）');
+assert(calls.includes('getexternalmodels'), '项目设置拉外部模型配置');
 assert(html.includes('提醒设置') && !html.includes('@我时私下提醒'), '项目设置只留提醒设置跳转行');
 assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
 assert(html.includes('用量 剩余 40% · 额外剩余 100%'), '成员列表显示 Muse 最新用量剩余');

@@ -32,10 +32,10 @@ CREATE TABLE IF NOT EXISTS members (
 );
 CREATE TABLE IF NOT EXISTS identities (
     id TEXT PRIMARY KEY,
-    member_id TEXT NOT NULL REFERENCES members(id),
-    kind TEXT NOT NULL CHECK (kind IN ('owner', 'muse')),
+    member_id TEXT REFERENCES members(id),
+    kind TEXT NOT NULL CHECK (kind IN ('owner', 'muse', 'external_model', 'system')),
     display_name TEXT NOT NULL,
-    public_key BLOB NOT NULL,
+    public_key BLOB,
     is_admin INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     last_seen REAL,
@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS messages (
     usage_used_percent REAL,
     usage_extra_percent REAL,
     usage_captured_at REAL,
+    sender_kind_snapshot TEXT,
+    sender_name_snapshot TEXT,
     created_at REAL NOT NULL,
     UNIQUE (sender_id, client_msg_id)
 );
@@ -127,6 +129,97 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS external_models (
+    id TEXT PRIMARY KEY REFERENCES identities(id),
+    base_url TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    api_key_cipher BLOB,
+    api_key_nonce BLOB,
+    key_version INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    temperature REAL,
+    max_input_tokens INTEGER NOT NULL DEFAULT 32768,
+    reserved_output_tokens INTEGER NOT NULL DEFAULT 2048,
+    max_tokens_param TEXT NOT NULL DEFAULT 'max_tokens',
+    timeout_seconds INTEGER NOT NULL DEFAULT 90,
+    global_concurrency INTEGER NOT NULL DEFAULT 2,
+    hourly_limit INTEGER NOT NULL DEFAULT 60,
+    daily_limit INTEGER NOT NULL DEFAULT 500,
+    daily_token_budget INTEGER NOT NULL DEFAULT 1000000,
+    config_version INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS external_model_rooms (
+    model_id TEXT NOT NULL REFERENCES external_models(id),
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    persona TEXT NOT NULL DEFAULT '',
+    context_scope TEXT NOT NULL DEFAULT 'all'
+        CHECK (context_scope IN ('all', 'enabled_only')),
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (model_id, room_id)
+);
+CREATE TABLE IF NOT EXISTS external_model_intervals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    start_msg_id INTEGER NOT NULL,
+    end_msg_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ext_intervals
+    ON external_model_intervals(model_id, room_id, start_msg_id);
+CREATE TABLE IF NOT EXISTS external_model_tasks (
+    id TEXT PRIMARY KEY,
+    trigger_msg_id INTEGER NOT NULL,
+    model_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','done','failed','cancelled')),
+    snapshot TEXT NOT NULL DEFAULT '{}',
+    config_version INTEGER NOT NULL,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    settled_tokens INTEGER,
+    frequency_counted INTEGER NOT NULL DEFAULT 0,
+    request_sent INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    UNIQUE (trigger_msg_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ext_tasks_model
+    ON external_model_tasks(model_id, room_id, created_at);
+CREATE TABLE IF NOT EXISTS external_model_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT,
+    model_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    trigger_msg_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    http_status INTEGER,
+    duration_ms INTEGER,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    total_tokens INTEGER,
+    estimated INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ext_calls_created
+    ON external_model_calls(created_at);
+CREATE TABLE IF NOT EXISTS external_chains (
+    room_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    muse_id TEXT NOT NULL,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    model_mentioned INTEGER NOT NULL DEFAULT 0,
+    over_limit INTEGER NOT NULL DEFAULT 0,
+    notice_sent INTEGER NOT NULL DEFAULT 0,
+    last_at REAL NOT NULL,
+    PRIMARY KEY (room_id, model_id, muse_id)
 );
 """
 
@@ -189,6 +282,43 @@ class Store:
                         "usage_captured_at"):
                 if col not in msg_cols:
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {col} REAL")
+            for col in ("sender_kind_snapshot", "sender_name_snapshot"):
+                if col not in msg_cols:
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
+            # Migrate identities: external_model / system kinds have no
+            # member and no signing key, so member_id/public_key must be
+            # nullable and the kind CHECK must admit the new kinds.
+            ident_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table'"
+                " AND name='identities'").fetchone()
+            if ident_sql and "external_model" not in (ident_sql[0] or ""):
+                conn.execute("PRAGMA foreign_keys=OFF")
+                conn.execute(
+                    "CREATE TABLE identities_new ("
+                    " id TEXT PRIMARY KEY,"
+                    " member_id TEXT REFERENCES members(id),"
+                    " kind TEXT NOT NULL CHECK (kind IN"
+                    "   ('owner','muse','external_model','system')),"
+                    " display_name TEXT NOT NULL,"
+                    " public_key BLOB,"
+                    " is_admin INTEGER NOT NULL DEFAULT 0,"
+                    " active INTEGER NOT NULL DEFAULT 1,"
+                    " last_seen REAL,"
+                    " created_at REAL NOT NULL,"
+                    " UNIQUE (member_id, kind))")
+                conn.execute(
+                    "INSERT INTO identities_new SELECT id, member_id, kind,"
+                    " display_name, public_key, is_admin, active, last_seen,"
+                    " created_at FROM identities")
+                conn.execute("DROP TABLE identities")
+                conn.execute("ALTER TABLE identities_new RENAME TO identities")
+                conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(
+                "INSERT OR IGNORE INTO identities"
+                " (id, member_id, kind, display_name, public_key, is_admin,"
+                "  active, created_at)"
+                " VALUES ('system', NULL, 'system', '系统', NULL, 0, 1, ?)",
+                (time.time(),))
             conn.execute(
                 "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?, ?, ?)",
                 (LOBBY_ID, "大厅", time.time()),

@@ -1,6 +1,6 @@
 # 薄壳 ↔ 界面 bundle 契约（BRIDGE）
 
-界面 bundle（`dist/bundle.js`，当前 v3）由薄壳空间从服务器拉取、验签后注入页面运行。
+界面 bundle（`dist/bundle.js`，当前 v12）由薄壳空间从服务器拉取、验签后注入页面运行。
 bundle 本身不持有任何密钥、不直连群聊服务器；所有数据经薄壳的 bridge 走空间 action。
 
 ## 注入方式
@@ -44,6 +44,12 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 | `completeupload` | `{fileId}` | 任意（服务端校验哈希） |
 | `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}` |
 | `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}` |
+| `getexternalmodels` | `{}` | `{external_models:[{id,display_name,enabled,base_url,endpoint,model_name,api_key_configured,rooms:{roomId:{enabled,persona,context_scope}},...限额}]}`（仅管理员；Key 永不回显，只给 `api_key_configured`） |
+| `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员；开关/范围变更服务端在房间发告知） |
+
+`getbootstrap`/`getcachedbootstrap` 返回另含 `external_models`
+（本群已开启房间可见的外部模型：`[{id,display_name,enabled,room_ids,rooms}]`，
+薄壳须原样透传；@ 选择器按 `room_ids` 过滤，未开启房间不显示）。
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
 
@@ -64,6 +70,8 @@ snake_case 两种键名，薄壳取其一即可；返回值字段 bundle 做防�
 - `transferadmin`：args `{targetIdentityId,confirm:true}`
 - `setconfig`：args `{serverUrl,identityId,privateKey}`（privateKey 可空=不改）
 - `clearconfig`：args `{}`
+- `saveexternalmodel`：args `{modelId(空=新建),displayName,baseUrl,modelName,apiKey(空=不改),enabled,temperature,maxInputTokens,reservedOutputTokens,maxTokensParam,timeoutSeconds,globalConcurrency,hourlyLimit,dailyLimit,dailyTokenBudget}`；薄壳转发 `POST /admin/external-models`（新建）或 `PUT /admin/external-models/{modelId}`（编辑），apiKey 只经此通道、不得记录日志
+- `deleteexternalmodel`：args `{modelId}`；薄壳转发 `DELETE /admin/external-models/{modelId}`（软删，Key 销毁）
 
 薄壳职责：用**原生界面**（不经 bundle 渲染）向主人展示 `title`/`detail` 并取得
 明确确认；确认后才以 `args` 执行空间 action `action`，把结果 resolve 回 bundle；
