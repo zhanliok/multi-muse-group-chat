@@ -12,6 +12,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
 import { buildWakeItems } from './wake-items.mjs';
+import {
+  checkStuck, loadRegistry, saveRegistry, stuckThresholdMs, stuckWatchPath,
+} from './stuck-watch.mjs';
 
 // Local archive: spawn archive.mjs detached (throttled to ~1/min by the
 // archive state mtime) so mirroring all rooms + attachments to the local
@@ -115,6 +118,37 @@ try {
     }
     if (changed) saveTasks(store);
   }
+  // Stuck check (plan v3 §6): scan the local open-task registry
+  // every cycle so a silent stall alerts even with no @ mentions.
+  // Only rows whose trigger_owner is this Muse fire here (single
+  // trigger owner); reminded is persisted BEFORE the wake is
+  // delivered so it can never double-alert.
+  if (!dry) {
+    const watchPath = stuckWatchPath();
+    if (watchPath) {
+      const registry = loadRegistry(watchPath);
+      const alerts = checkStuck(registry, {
+        thresholdMs: stuckThresholdMs(),
+        selfIdentityId: config.identities.muse.id,
+      });
+      if (alerts.length) {
+        saveRegistry(watchPath, registry);
+        const payload = { items: alerts, settings: state.settings || null };
+        if (tasksPath) {
+          const store = loadTasks();
+          const key = alerts.map(a => 'stuck_alert:' + a.dedup_key).join('|');
+          if (!store.tasks.some(t => t.id === key)) {
+            store.tasks.push({ id: key, status: 'processing', attempts: 1,
+              created_at: Date.now(), updated_at: Date.now(), payload });
+            saveTasks(store);
+          }
+        }
+        console.log(JSON.stringify(
+          { decision: 'wake', reason: 'stuck task alert', payload }));
+        process.exit(0);
+      }
+    }
+  }
   maybeSpawnArchive();
   maybeSpawnUsageSync();
   // Race the two long polls: whichever returns mentions first wins and
@@ -142,6 +176,18 @@ try {
     }
   }
   const museEv = results.muse, ownerEv = results.owner;
+  // Rules sync (plan v3 §2.1): server-issued version + this member's
+  // accepted version ride along in the payload. Missing on an old
+  // server stays null and the wake decision fails closed.
+  const rulesVersion = Number.isInteger(museEv?.rules_version)
+    ? museEv.rules_version
+    : (Number.isInteger(ownerEv?.rules_version)
+      ? ownerEv.rules_version : null);
+  const rulesAcceptedVersion =
+    Number.isInteger(museEv?.rules_accepted_version)
+      ? museEv.rules_accepted_version
+      : (Number.isInteger(ownerEv?.rules_accepted_version)
+        ? ownerEv.rules_accepted_version : null);
   // Server-side per-member switches (same member either identity).
   const settings = museEv?.settings || ownerEv?.settings || null;
   const autoReply = settings ? !!settings.auto_reply : state.autoReply;
@@ -201,11 +247,20 @@ try {
         } catch (e) { item.context[room] = { error: String(e.message || e) }; }
       }
     }
-    const payload = { items, settings: settings || state.settings || null };
+    const payload = { items, settings: settings || state.settings || null,
+      rules_version: rulesVersion,
+      rules_accepted_version: rulesAcceptedVersion };
     if (!dry && tasksPath) {
       const store = loadTasks();
       const key = taskKey(items);
-      if (!store.tasks.some(t => t.id === key)) {
+      const existing = store.tasks.find(t => t.id === key);
+      if (existing && existing.status === 'completed') {
+        advanceCursors();
+        console.log(JSON.stringify(
+          { decision: 'silent', reason: 'duplicate wake already handled' }));
+        process.exit(0);
+      }
+      if (!existing) {
         store.tasks.push({ id: key, status: 'pending', attempts: 0, created_at: Date.now(), updated_at: Date.now(), payload });
         saveTasks(store); // persisted BEFORE cursor advance / delivery
       }

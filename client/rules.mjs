@@ -1,0 +1,49 @@
+// Admin direct-exec decision (three-issues plan v3 §2.1/§5/§6).
+// Pure function, unit-tested in client/test/rules.test.mjs.
+//
+// Fail-closed: anything missing, non-boolean, disabled (version 0),
+// unknown (newer than this template knows), or not yet accepted by
+// this member means NO direct execution; treat as an ordinary member
+// request and ask the owner. Owner stop overrides everything.
+export const KNOWN_RULES_VERSION = 1;
+
+export function directExecDecision({
+  senderIsAdmin,
+  rulesVersion,
+  rulesAcceptedVersion,
+  ownerStopped = false,
+  knownRulesVersion = KNOWN_RULES_VERSION,
+} = {}) {
+  if (ownerStopped === true) {
+    return { direct: false, reason: 'owner_stopped' };
+  }
+  if (senderIsAdmin !== true) {
+    return { direct: false, reason: 'not_admin' };
+  }
+  if (!Number.isInteger(rulesVersion)) {
+    return { direct: false, reason: 'rules_version_missing' };
+  }
+  if (rulesVersion === 0) {
+    return { direct: false, reason: 'rules_disabled' };
+  }
+  if (rulesVersion < 0 || rulesVersion > knownRulesVersion) {
+    return { direct: false, reason: 'rules_version_unknown' };
+  }
+  // Rollback: a member who accepted a newer version need not
+  // re-accept an older one (plan §7), so >= current is accepted.
+  if (!Number.isInteger(rulesAcceptedVersion)
+      || rulesAcceptedVersion < rulesVersion) {
+    return { direct: false, reason: 'rules_not_accepted' };
+  }
+  return { direct: true, reason: 'admin_rules_accepted' };
+}
+
+// Deterministic client_msg_id for wake replies (plan §5 layer 1):
+// derived only from the mentioned message ids, never random/time.
+export function wakeClientMsgId(messageIds) {
+  const ids = [...new Set(messageIds)].sort((a, b) => a - b);
+  if (!ids.length || ids.some(id => !Number.isInteger(id) || id <= 0)) {
+    throw new Error('wakeClientMsgId needs positive integer message ids');
+  }
+  return 'wake-' + ids.join('-');
+}

@@ -657,7 +657,8 @@ def test_bootstrap_shape_previews_and_mentioned(env):
     assert resp.status_code == 200, resp.text
     data = resp.json()
     assert set(data) == {"members", "rooms", "previews", "recent",
-                         "settings", "server_time", "external_models"}
+                         "settings", "server_time", "external_models",
+                         "rules_version", "rules_accepted_version"}
     assert data["server_time"].endswith("Z")
     # members/rooms match the standalone endpoints
     assert data["members"] == call(

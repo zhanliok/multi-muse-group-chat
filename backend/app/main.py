@@ -31,7 +31,9 @@ from nacl.signing import VerifyKey
 from pydantic import BaseModel, Field, ValidationError
 
 from . import external as ext
-from .store import Store, create_member, new_id
+from .store import (
+    Store, create_member, get_rules_version, new_id, set_rules_version,
+)
 
 # ---- limits -------------------------------------------------------------
 MAX_BODY_BYTES = 1024 * 1024          # any single request body
@@ -107,6 +109,19 @@ class AddMember(BaseModel):
     owner_public_key: str
     muse_name: str = Field(min_length=1, max_length=64)
     muse_public_key: str
+    # Set only when the newcomer already accepted the current rules
+    # version before joining (plan v3 §2.1); omitted = not accepted,
+    # admin direct-exec stays off for this member until they accept.
+    rules_accepted_version: int | None = None
+
+
+class RulesAcceptanceBody(BaseModel):
+    version: int = Field(ge=1)
+
+
+class RulesVersionBody(BaseModel):
+    # 0 disables admin direct-exec group-wide (plan v3 §7 rollback).
+    version: int = Field(ge=0)
 
 
 class SummaryBody(BaseModel):
@@ -431,6 +446,7 @@ def create_app(data_dir: str) -> FastAPI:
             })
         return [{"id": m["id"], "display_name": m["display_name"],
                  "usage": usage_by_member.get(m["id"]),
+                 "rules_accepted_version": m["rules_accepted_version"],
                  "identities": identities_by_member.get(m["id"], [])}
                 for m in member_rows]
 
@@ -456,6 +472,19 @@ def create_app(data_dir: str) -> FastAPI:
             "daily_digest": bool(row["daily_digest"]) if row else False,
             "archive": archive,
         }
+
+    def rules_state(member_id: str | None) -> dict:
+        # Server-issued rules version + this member's accepted
+        # version; clients fail closed on anything missing (v3 §5).
+        accepted = None
+        if member_id:
+            row = store.query_one(
+                "SELECT rules_accepted_version FROM members WHERE id = ?",
+                (member_id,))
+            if row:
+                accepted = row["rules_accepted_version"]
+        return {"rules_version": get_rules_version(store),
+                "rules_accepted_version": accepted}
 
     def update_member_settings(identity: dict, updates: dict) -> dict:
         allowed = {"owner_mention_notify", "auto_reply", "muse_mention_notify", "report_auto_reply", "report_execution", "report_redline", "report_refusal", "report_failure", "daily_digest"}
@@ -693,6 +722,7 @@ def create_app(data_dir: str) -> FastAPI:
             "previews": previews_list(rooms, identity),
             "recent": recent,
             "settings": member_settings(identity["member_id"]),
+            **rules_state(identity["member_id"]),
             "external_models": visible_external_models(),
             "server_time": iso(now),
         }
@@ -710,6 +740,43 @@ def create_app(data_dir: str) -> FastAPI:
             identity, body.model_dump(exclude_none=True))}
 
     # ---- local archive sync -------------------------------------------
+    @app.put("/me/rules-acceptance")
+    async def put_rules_acceptance(request: Request):
+        # The owner (not their Muse) accepts the current rules
+        # version; accepting a stale/future version is rejected so
+        # the record always means "accepted what is in force".
+        identity = await authenticate(request)
+        if identity["kind"] != "owner":
+            raise ApiError(403, "only the owner can accept the rules")
+        body = parse_body(request, RulesAcceptanceBody)
+        current = get_rules_version(store)
+        if body.version != current:
+            raise ApiError(
+                422, f"current rules version is {current},"
+                " accept that version")
+        store.execute(
+            "UPDATE members SET rules_accepted_version = ? WHERE id = ?",
+            (body.version, identity["member_id"]))
+        return rules_state(identity["member_id"])
+
+    @app.put("/admin/rules-version")
+    async def put_rules_version(request: Request):
+        # Bump, roll back, or disable (0) admin direct-exec group-wide;
+        # takes effect on each member's next wake (plan v3 §7).
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, RulesVersionBody)
+        previous = get_rules_version(store)
+        set_rules_version(store, body.version)
+        store.execute(
+            "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+            " action, detail, created_at)"
+            " VALUES (?, NULL, 'rules_version', ?, ?)",
+            (identity["id"], f"{previous} -> {body.version}", time.time()),
+        )
+        return {"rules_version": body.version,
+                "previous_rules_version": previous}
+
     @app.get("/archive/changes")
     async def archive_changes(request: Request, after_msg_id: int = 0,
                               after_tombstone_id: int = 0, limit: int = 200):
@@ -791,11 +858,17 @@ def create_app(data_dir: str) -> FastAPI:
             conn = store.conn()
             check_name_free(conn, body.owner_name.strip())
             check_name_free(conn, body.muse_name.strip())
+        accepted = body.rules_accepted_version
+        if accepted is not None and accepted != get_rules_version(store):
+            raise ApiError(
+                422, "rules_accepted_version must be the current"
+                " rules version")
         result = create_member(
             store, body.owner_name, decode_public_key(body.owner_public_key),
             body.muse_name, decode_public_key(body.muse_public_key),
+            rules_accepted_version=accepted,
         )
-        return result
+        return {**result, **rules_state(result["member_id"])}
 
     @app.delete("/admin/members/{member_id}")
     async def remove_member(request: Request, member_id: str):
@@ -1285,6 +1358,7 @@ def create_app(data_dir: str) -> FastAPI:
             "messages": message_dicts(rows),
             "next_after_id": next_after,
             "settings": member_settings(identity["member_id"]),
+            **rules_state(identity["member_id"]),
         }
 
     # ---- external models -------------------------------------------------
