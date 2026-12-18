@@ -61,7 +61,7 @@ getexternalmodels saveexternalroom
 | `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
 | `getmembers` | `{}` | `{members:[{id,display_name,identities:[{id,kind:owner\|muse,display_name,is_admin,online,personas}]}]}` |
 | `getmessages` | `{roomId, limit}` 初载最新；`{roomId, afterId, limit}` 增量；`{roomId, beforeId, limit}` 上滑历史 | `{messages:[{id,room_id,sender_id,sender_display_name,text,mentions:[identityId],reply_to,file_id,created_at,auto_reply?}]}` 按 id 升序 |
-| `sendmessage` | `{roomId,text,mentions:[identityId],clientMsgId,replyTo,fileId}` | 新消息对象（含 id）；clientMsgId 重试去重 |
+| `sendmessage` | `{roomId,text,mentions:[identityId],clientMsgId,replyTo,fileId,fileIds:[fileId]}` | 新消息对象（含 id、attachments）；clientMsgId 重试去重；fileId 为首附件、fileIds 全量（0–9 保序），薄壳映射为后端 `file_ids`，不得丢弃 |
 | `markread` | `{roomId,lastReadId}` | 任意 |
 | `getpersonas` | `{roomId}` | `{personas:[{muse_identity_id,nickname,persona_name,persona_text}]}` |
 | `putpersona` | `{roomId,museIdentityId,nickname,personaName,personaText}` | 任意（仅管理员，服务端校验） |
@@ -70,10 +70,10 @@ getexternalmodels saveexternalroom
 | `renameroom` | `{roomId,name}` | 任意（仅管理员） |
 | `setautoreply` | `{enabled}` | 任意 |
 | `initupload` | `{name,size,sha256,mime}` | `{file_id,chunk_size,chunk_count}` |
-| `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片 256KB，可重传） |
+| `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片按 init 返回 chunk_size，现 512KB，可重传；只发规范键 dataBase64，不发 data_base64 双份） |
 | `completeupload` | `{fileId}` | 任意（服务端校验哈希） |
 | `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}` |
-| `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}` |
+| `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}`；上传者本人且 uploading 时另有 `received_chunks`、`chunk_size`（恢复补片用），其余情况两字段不出现，薄壳须透传 |
 | `getexternalmodels` | `{}` | 外部模型管理员配置列表（仅管理员，Key 不回显，见 BRIDGE） |
 | `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员） |
 

@@ -12,7 +12,8 @@
 //   <房间名>--<room_id>/2026-12-16.jsonl   one JSON record per line:
 //     {id, room_id, room_name, sender_id, sender_display_name,
 //      created_at, text, mentions, reply_to,
-//      file: {file_id, name, size, sha256, mime, path} | null}
+//      file: {file_id, name, size, sha256, mime, path} | null,
+//      files: [{file_id, name, size, sha256, mime, path}]}
 //   <房间名>--<room_id>/attachments/<file_id>-<name>
 //   .archive-state.json  cursors + room dir map + count/latest
 //
@@ -83,26 +84,36 @@ function existingIds(file) {
   return ids;
 }
 
-async function archiveBatch(config, state, data) {
+export async function archiveBatch(config, state, data) {
   // 1) Download attachments first: if any fails, abort before appending
   //    so the cursor does not advance past unarchived content.
   const filePaths = {};
   for (const m of data.messages) {
-    if (!m.file_id) continue;
-    const meta = data.files?.[m.file_id] || {};
+    // All attachments (plan v3 §2.4); old servers only send file_id.
+    const atts = (m.attachments?.length ? m.attachments
+      : (m.file_id ? [{ file_id: m.file_id }] : []));
+    if (!atts.length) continue;
     const dir = roomDir(state, m.room_id, data.rooms?.[m.room_id]);
-    const fname = `${m.file_id}-${sanitize(meta.name || 'file')}`;
-    const fpath = path.join(dir, 'attachments', fname);
-    filePaths[m.id] = { meta, rel: `attachments/${fname}`, fpath };
-    if (fs.existsSync(fpath) && meta.size
-        && fs.statSync(fpath).size === meta.size) continue;
-    const { buffer } = await apiRaw(config, 'muse', 'GET', `/files/${m.file_id}`);
-    if (meta.sha256) {
-      const digest = crypto.createHash('sha256').update(buffer).digest('hex');
-      if (digest !== meta.sha256) throw new Error(`sha256 mismatch ${m.file_id}`);
+    filePaths[m.id] = [];
+    for (const att of atts) {
+      const meta = data.files?.[att.file_id] || {};
+      const fname = `${att.file_id}-${sanitize(meta.name || att.name || 'file')}`;
+      const fpath = path.join(dir, 'attachments', fname);
+      filePaths[m.id].push({ meta, file_id: att.file_id,
+                             rel: `attachments/${fname}`, fpath });
+      if (fs.existsSync(fpath) && meta.size
+          && fs.statSync(fpath).size === meta.size) continue;
+      const { buffer } = await apiRaw(
+        config, 'muse', 'GET', `/files/${att.file_id}`);
+      if (meta.sha256) {
+        const digest = crypto.createHash('sha256').update(buffer).digest('hex');
+        if (digest !== meta.sha256) {
+          throw new Error(`sha256 mismatch ${att.file_id}`);
+        }
+      }
+      fs.writeFileSync(fpath + '.tmp', buffer);
+      fs.renameSync(fpath + '.tmp', fpath);
     }
-    fs.writeFileSync(fpath + '.tmp', buffer);
-    fs.renameSync(fpath + '.tmp', fpath);
   }
   // 2) Append records grouped by room/day, deduped by id.
   const byFile = new Map();
@@ -117,18 +128,21 @@ async function archiveBatch(config, state, data) {
     const lines = [];
     for (const m of msgs) {
       if (seen.has(m.id)) continue;
-      const fp = filePaths[m.id];
+      const fps = filePaths[m.id] || [];
+      const fileRec = (fp) => ({
+        file_id: fp.file_id, name: fp.meta.name || null,
+        size: fp.meta.size ?? null, sha256: fp.meta.sha256 || null,
+        mime: fp.meta.mime || null, path: fp.rel || null,
+      });
       lines.push(JSON.stringify({
         id: m.id, room_id: m.room_id,
         room_name: data.rooms?.[m.room_id] || state.rooms[m.room_id]?.name || m.room_id,
         sender_id: m.sender_id, sender_display_name: m.sender_display_name,
         created_at: m.created_at, text: m.text || '',
         mentions: m.mentions || [], reply_to: m.reply_to ?? null,
-        file: m.file_id ? {
-          file_id: m.file_id, name: fp?.meta.name || null,
-          size: fp?.meta.size ?? null, sha256: fp?.meta.sha256 || null,
-          mime: fp?.meta.mime || null, path: fp?.rel || null,
-        } : null,
+        // `file` (first attachment) kept for old archive readers.
+        file: fps.length ? fileRec(fps[0]) : null,
+        files: fps.map(fileRec),
       }));
       state.count += 1;
       if (!state.latestAt || m.created_at > state.latestAt) {
@@ -139,7 +153,7 @@ async function archiveBatch(config, state, data) {
   }
 }
 
-function applyTombstones(state, tombstones) {
+export function applyTombstones(state, tombstones) {
   for (const t of tombstones) {
     const room = state.rooms[t.room_id];
     if (t.kind === 'room') {
@@ -176,8 +190,12 @@ function applyTombstones(state, tombstones) {
       if (removed) {
         fs.writeFileSync(file, kept.length ? kept.join('\n') + '\n' : '');
         state.count = Math.max(0, state.count - 1);
-        if (removed.file?.path) {
-          fs.rmSync(path.join(dir, removed.file.path), { force: true });
+        // All attachment paths; old records only have file.path.
+        const paths = new Set((removed.files || [])
+          .map(f => f?.path).filter(Boolean));
+        if (removed.file?.path) paths.add(removed.file.path);
+        for (const rel of paths) {
+          fs.rmSync(path.join(dir, rel), { force: true });
         }
       }
     }

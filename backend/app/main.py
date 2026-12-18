@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 from collections import defaultdict, deque
 from urllib.parse import urlsplit
@@ -38,7 +39,9 @@ from .store import (
 # ---- limits -------------------------------------------------------------
 MAX_BODY_BYTES = 1024 * 1024          # any single request body
 MAX_FILE_BYTES = 20 * 1024 * 1024     # single uploaded file
-CHUNK_BYTES = 256 * 1024              # upload chunk size
+CHUNK_BYTES = 512 * 1024              # upload chunk size (new uploads)
+LEGACY_CHUNK_BYTES = 256 * 1024       # rows with chunk_size NULL
+MAX_ATTACHMENTS = 9                   # attachments per message
 MAX_TEXT_CHARS = 8000
 MAX_NICKNAME_CHARS = 32
 MAX_PERSONA_NAME_CHARS = 64
@@ -52,6 +55,7 @@ ONLINE_WINDOW = 40                    # owner: seconds since last_seen => online
 # covering that cadence; owners (space polling) stay near-real-time.
 MUSE_ONLINE_WINDOW = 16 * 60
 RATE_LIMIT = 240                      # requests per identity per minute
+CHUNK_RATE_LIMIT = 600                # chunk PUTs per identity per minute
 ALLOWED_MIME = {
     "image/png", "image/jpeg", "image/gif", "image/webp",
     "application/pdf", "text/plain", "text/markdown", "application/zip",
@@ -81,9 +85,10 @@ BLOCKED_EXT = {
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, detail: str):
+    def __init__(self, status: int, detail: str, headers: dict | None = None):
         self.status = status
         self.detail = detail
+        self.headers = headers or {}
 
 
 # ---- request bodies ------------------------------------------------------
@@ -110,6 +115,7 @@ class SendMessage(BaseModel):
     mentions: list[str] = Field(default_factory=list, max_length=32)
     reply_to: int | None = None
     file_id: str | None = None
+    file_ids: list[str] | None = None
     # Muse senders attach their subscription usage at send time; stored
     # as a per-message snapshot. Owner senders: ignored (never stored).
     usage: UsageSnapshot | None = None
@@ -264,10 +270,12 @@ def create_app(data_dir: str) -> FastAPI:
                     lambda f=fut: None if f.done() else f.set_result(True)
                 )
     rate: dict[str, deque] = defaultdict(deque)
+    chunk_rate: dict[str, deque] = defaultdict(deque)
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_req: Request, exc: ApiError):
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status,
+                            headers=exc.headers)
 
     # ---- auth -----------------------------------------------------------
     async def authenticate(request: Request) -> dict:
@@ -320,12 +328,19 @@ def create_app(data_dir: str) -> FastAPI:
             raise ApiError(401, "nonce replay")
         if int(now) % 64 == 0:  # occasional cleanup of expired nonces
             store.execute("DELETE FROM nonces WHERE expires_at < ?", (now,))
-        # Rate limit (sliding window, per identity).
-        window = rate[identity_id]
+        # Rate limit (sliding window, per identity). Chunk PUTs get a
+        # separate, higher budget (plan v3 §4.4): a 9x20MB batch is
+        # ~360 chunks, payload per chunk is capped and init-gated.
+        is_chunk = (request.method.upper() == "PUT" and re.fullmatch(
+            r"/files/[^/]+/chunks/\d+", request.url.path))
+        window = (chunk_rate if is_chunk else rate)[identity_id]
+        limit = CHUNK_RATE_LIMIT if is_chunk else RATE_LIMIT
         while window and window[0] < now - 60:
             window.popleft()
-        if len(window) >= RATE_LIMIT:
-            raise ApiError(429, "rate limit exceeded")
+        if len(window) >= limit:
+            retry = max(1, int(60 - (now - window[0])) + 1)
+            raise ApiError(429, "rate limit exceeded",
+                           headers={"Retry-After": str(retry)})
         window.append(now)
         store.execute(
             "UPDATE identities SET last_seen = ? WHERE id = ?", (now, identity_id)
@@ -400,6 +415,37 @@ def create_app(data_dir: str) -> FastAPI:
             )
         }
         default_names = {k: v["display_name"] for k, v in sender_rows.items()}
+        # Attachments batch-loaded (plan v3 §2.3, no N+1); messages
+        # without attachment rows but a mirror file_id (legacy
+        # duplicate references / migration window) synthesize one.
+        attachments: dict[int, list[dict]] = defaultdict(list)
+        for a in store.query(
+            "SELECT ma.message_id, ma.file_id, ma.position,"
+            " f.name, f.mime, f.size FROM message_attachments ma"
+            " LEFT JOIN files f ON f.id = ma.file_id"
+            f" WHERE ma.message_id IN ({placeholders(msg_ids)})"
+            " ORDER BY ma.message_id, ma.position",
+            tuple(msg_ids),
+        ):
+            attachments[a["message_id"]].append({
+                "file_id": a["file_id"], "position": a["position"],
+                "name": a["name"], "mime": a["mime"], "size": a["size"]})
+        fallback_ids = sorted({r["file_id"] for r in rows
+                               if r["file_id"] and not attachments.get(r["id"])})
+        fallback_meta = {}
+        if fallback_ids:
+            fallback_meta = {f["id"]: f for f in store.query(
+                "SELECT id, name, mime, size FROM files"
+                f" WHERE id IN ({placeholders(fallback_ids)})",
+                tuple(fallback_ids))}
+        for r in rows:
+            if r["file_id"] and not attachments.get(r["id"]):
+                f = fallback_meta.get(r["file_id"])
+                attachments[r["id"]] = [{
+                    "file_id": r["file_id"], "position": 0,
+                    "name": f["name"] if f else None,
+                    "mime": f["mime"] if f else None,
+                    "size": f["size"] if f else None}]
         return [{
             "id": r["id"], "room_id": r["room_id"],
             "sender_id": r["sender_id"],
@@ -410,6 +456,7 @@ def create_app(data_dir: str) -> FastAPI:
             "client_msg_id": r["client_msg_id"],
             "text": r["text"], "reply_to": r["reply_to"],
             "file_id": r["file_id"],
+            "attachments": attachments.get(r["id"], []),
             "mentions": mentions.get(r["id"], []),
             "sender_kind": (r["sender_kind_snapshot"]
                             or (sender_rows[r["sender_id"]]["kind"]
@@ -564,9 +611,12 @@ def create_app(data_dir: str) -> FastAPI:
                     "last_message": None,
                 })
                 continue
+            n_att = len(last.get("attachments") or [])
             previews.append({
                 "room_id": room["id"],
-                "preview": last["text"] or ("[附件]" if last["file_id"] else ""),
+                "preview": last["text"] or (
+                    f"[附件×{n_att}]" if n_att > 1
+                    else "[附件]" if last["file_id"] else ""),
                 "sender_display_name": last["sender_display_name"],
                 "last_at": last["created_at"],
                 "unread": room["unread"],
@@ -576,6 +626,7 @@ def create_app(data_dir: str) -> FastAPI:
                     "sender_id": last["sender_id"],
                     "sender_display_name": last["sender_display_name"],
                     "text": last["text"], "file_id": last["file_id"],
+                    "attachments": last.get("attachments", []),
                     "mentions": last["mentions"],
                     "created_at": last["created_at"],
                 },
@@ -591,8 +642,13 @@ def create_app(data_dir: str) -> FastAPI:
     def cleanup_files(file_ids) -> None:
         """Delete file rows/dirs no longer referenced by any message."""
         for fid in sorted({f for f in file_ids if f}):
+            # Union reference check (plan v3 §2.2/§2.4): attachment
+            # rows OR the messages.file_id mirror (legacy duplicates).
             ref = store.query_one(
-                "SELECT COUNT(*) AS c FROM messages WHERE file_id = ?", (fid,))
+                "SELECT (EXISTS (SELECT 1 FROM message_attachments"
+                " WHERE file_id = ?)"
+                " OR EXISTS (SELECT 1 FROM messages WHERE file_id = ?))"
+                " AS c", (fid, fid))
             if ref and ref["c"]:
                 continue
             with store.lock:
@@ -618,12 +674,18 @@ def create_app(data_dir: str) -> FastAPI:
         found = [r["id"] for r in rows]
         if not found:
             raise ApiError(404, "no such messages in this room")
-        file_ids = [r["file_id"] for r in rows]
         ph = ",".join("?" * len(found))
+        file_ids = [r["file_id"] for r in rows] + [
+            a["file_id"] for a in store.query(
+                "SELECT file_id FROM message_attachments"
+                f" WHERE message_id IN ({ph})", tuple(found))]
         with store.lock:
             conn = store.conn()
             conn.execute(
                 f"DELETE FROM mentions WHERE message_id IN ({ph})",
+                tuple(found))
+            conn.execute(
+                f"DELETE FROM message_attachments WHERE message_id IN ({ph})",
                 tuple(found))
             # Replies to deleted messages keep their text, lose the quote link.
             conn.execute(
@@ -662,7 +724,11 @@ def create_app(data_dir: str) -> FastAPI:
         rows = store.query(
             "SELECT id, file_id FROM messages WHERE room_id = ?", (room_id,))
         msg_ids = [r["id"] for r in rows]
-        file_ids = [r["file_id"] for r in rows]
+        file_ids = [r["file_id"] for r in rows] + [
+            a["file_id"] for a in store.query(
+                "SELECT ma.file_id FROM message_attachments ma"
+                " JOIN messages m ON m.id = ma.message_id"
+                " WHERE m.room_id = ?", (room_id,))]
         with store.lock:
             conn = store.conn()
             if msg_ids:
@@ -670,6 +736,9 @@ def create_app(data_dir: str) -> FastAPI:
                 conn.execute(
                     f"DELETE FROM mentions WHERE message_id IN ({ph})",
                     tuple(msg_ids))
+                conn.execute(
+                    "DELETE FROM message_attachments"
+                    f" WHERE message_id IN ({ph})", tuple(msg_ids))
             conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
             conn.execute("DELETE FROM personas WHERE room_id = ?", (room_id,))
             conn.execute(
@@ -816,8 +885,15 @@ def create_app(data_dir: str) -> FastAPI:
             "SELECT COALESCE(MAX(id), 0) AS m FROM tombstones")["m"]
         rooms = {r["id"]: r["name"] for r in store.query(
             "SELECT id, name FROM rooms")}
-        # file meta for attachment archiving
-        file_ids = sorted({r["file_id"] for r in rows if r["file_id"]})
+        # file meta for attachment archiving (all attachments + mirror)
+        file_ids = {r["file_id"] for r in rows if r["file_id"]}
+        if rows:
+            ph0 = ",".join("?" * len(rows))
+            file_ids |= {a["file_id"] for a in store.query(
+                "SELECT file_id FROM message_attachments"
+                f" WHERE message_id IN ({ph0})",
+                tuple(r["id"] for r in rows))}
+        file_ids = sorted(file_ids)
         files = {}
         if file_ids:
             ph = ",".join("?" * len(file_ids))
@@ -1213,14 +1289,30 @@ def create_app(data_dir: str) -> FastAPI:
         identity = await authenticate(request)
         get_room(room_id)
         body = parse_body(request, SendMessage)
-        if not body.text.strip() and not body.file_id:
+        # Attachment list rules (plan v3 §3 rules 1-2).
+        if body.file_ids is None:
+            file_ids = [body.file_id] if body.file_id else []
+        else:
+            file_ids = list(body.file_ids)
+            if file_ids:
+                if body.file_id is not None and body.file_id != file_ids[0]:
+                    raise ApiError(422, "file_id must equal file_ids[0]")
+            elif body.file_id:
+                raise ApiError(422, "file_id set but file_ids is empty")
+        if len(file_ids) > MAX_ATTACHMENTS:
+            raise ApiError(422, f"at most {MAX_ATTACHMENTS} attachments")
+        if len(set(file_ids)) != len(file_ids):
+            raise ApiError(422, "duplicate file_id in file_ids")
+        if not body.text.strip() and not file_ids:
             raise ApiError(422, "message needs text or a file")
-        if body.file_id:
-            f = store.query_one(
-                "SELECT status FROM files WHERE id = ?", (body.file_id,)
-            )
-            if f is None or f["status"] != "complete":
-                raise ApiError(422, "file not found or upload incomplete")
+        # Idempotency before conflict checks (plan v3 §3 rule 5):
+        # a lost-response retry returns the stored message as-is.
+        existing = store.query_one(
+            "SELECT * FROM messages"
+            " WHERE sender_id = ? AND client_msg_id = ?",
+            (identity["id"], body.client_msg_id))
+        if existing is not None:
+            return JSONResponse(message_dict(existing), status_code=200)
         if body.reply_to is not None:
             parent = store.query_one(
                 "SELECT id FROM messages WHERE id = ? AND room_id = ?",
@@ -1253,49 +1345,83 @@ def create_app(data_dir: str) -> FastAPI:
         # Usage snapshot: Muse senders only, captured at send time.
         usage = body.usage if identity["kind"] == "muse" else None
         now = time.time()
-        # Atomic idempotent insert: concurrent retries of the same
-        # (sender, client_msg_id) race on the UNIQUE constraint; the
-        # losers insert nothing and return the winner's message instead
-        # of surfacing a 500.
+        # Validation + write in one locked transaction (plan v3 §3
+        # rules 3-4, 6): every attachment must exist, belong to the
+        # sender, be complete and unreferenced; UNIQUE(file_id) is
+        # the final arbiter, a conflict rolls the whole message back.
         with store.lock:
             conn = store.conn()
-            cur = conn.execute(
-                "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
-                " reply_to, file_id, usage_used_percent, usage_extra_percent,"
-                " usage_captured_at, sender_kind_snapshot,"
-                " sender_name_snapshot, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT (sender_id, client_msg_id) DO NOTHING",
-                (room_id, identity["id"], body.client_msg_id, body.text,
-                 body.reply_to, body.file_id,
-                 usage.used_percent if usage else None,
-                 usage.extra_percent if usage else None,
-                 now if usage else None, identity["kind"],
-                 identity["display_name"], now),
-            )
-            if cur.rowcount == 0:  # retry of an already-stored message
-                existing = conn.execute(
-                    "SELECT * FROM messages"
-                    " WHERE sender_id = ? AND client_msg_id = ?",
-                    (identity["id"], body.client_msg_id),
-                ).fetchone()
-                conn.commit()
+            existing = conn.execute(
+                "SELECT * FROM messages"
+                " WHERE sender_id = ? AND client_msg_id = ?",
+                (identity["id"], body.client_msg_id)).fetchone()
+            if existing is not None:
                 message_id = None
             else:
-                existing = None
-                if usage:
-                    conn.execute(
-                        "UPDATE members SET usage_status = ? WHERE id = ?",
-                        (json.dumps({**usage.model_dump(),
-                                     "reported_at": iso(now)}),
-                         identity["member_id"]))
-                message_id = cur.lastrowid
-                conn.executemany(
-                    "INSERT INTO mentions (message_id, identity_id)"
-                    " VALUES (?, ?)",
-                    [(message_id, mid) for mid in mention_ids],
-                )
-                conn.commit()
+                for fid in file_ids:
+                    f = conn.execute(
+                        "SELECT uploader_id, status FROM files WHERE id = ?",
+                        (fid,)).fetchone()
+                    if f is None or f["status"] != "complete":
+                        raise ApiError(
+                            422, "file not found or upload incomplete")
+                    if f["uploader_id"] != identity["id"]:
+                        raise ApiError(
+                            422, "attachment was uploaded by someone else")
+                    ref = conn.execute(
+                        "SELECT (EXISTS (SELECT 1 FROM message_attachments"
+                        " WHERE file_id = ?)"
+                        " OR EXISTS (SELECT 1 FROM messages"
+                        " WHERE file_id = ?)) AS c", (fid, fid)).fetchone()
+                    if ref["c"]:
+                        raise ApiError(
+                            422, "attachment already used by a message")
+                try:
+                    cur = conn.execute(
+                        "INSERT INTO messages (room_id, sender_id,"
+                        " client_msg_id, text, reply_to, file_id,"
+                        " usage_used_percent, usage_extra_percent,"
+                        " usage_captured_at, sender_kind_snapshot,"
+                        " sender_name_snapshot, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (room_id, identity["id"], body.client_msg_id,
+                         body.text, body.reply_to,
+                         file_ids[0] if file_ids else None,
+                         usage.used_percent if usage else None,
+                         usage.extra_percent if usage else None,
+                         now if usage else None, identity["kind"],
+                         identity["display_name"], now),
+                    )
+                    message_id = cur.lastrowid
+                    conn.executemany(
+                        "INSERT INTO message_attachments"
+                        " (message_id, file_id, position) VALUES (?, ?, ?)",
+                        [(message_id, fid, pos)
+                         for pos, fid in enumerate(file_ids)],
+                    )
+                    if usage:
+                        conn.execute(
+                            "UPDATE members SET usage_status = ? WHERE id = ?",
+                            (json.dumps({**usage.model_dump(),
+                                         "reported_at": iso(now)}),
+                             identity["member_id"]))
+                    conn.executemany(
+                        "INSERT INTO mentions (message_id, identity_id)"
+                        " VALUES (?, ?)",
+                        [(message_id, mid) for mid in mention_ids],
+                    )
+                    conn.commit()
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    # Concurrent same client_msg_id winner: return it.
+                    existing = conn.execute(
+                        "SELECT * FROM messages"
+                        " WHERE sender_id = ? AND client_msg_id = ?",
+                        (identity["id"], body.client_msg_id)).fetchone()
+                    if existing is None:
+                        raise ApiError(
+                            422, "attachment already used by a message")
+                    message_id = None
         if existing is not None:
             return JSONResponse(message_dict(existing), status_code=200)
         notify_new_message()
@@ -1950,6 +2076,14 @@ def create_app(data_dir: str) -> FastAPI:
             "SELECT id, display_name, kind FROM identities")}
         files = {r["id"]: r["mime"] for r in conn.execute(
             "SELECT id, mime FROM files")}
+        # Attachment mimes per message, batch-loaded (plan v3 §2.4).
+        att_mimes: dict[int, list[str]] = defaultdict(list)
+        for a in conn.execute(
+                "SELECT ma.message_id, f.mime FROM message_attachments ma"
+                " JOIN messages m ON m.id = ma.message_id"
+                " LEFT JOIN files f ON f.id = ma.file_id"
+                " WHERE m.room_id = ? ORDER BY ma.position", (room_id,)):
+            att_mimes[a["message_id"]].append(a["mime"] or "")
         history = []
         for m in conn.execute(
                 "SELECT * FROM messages WHERE room_id=? AND id<=?"
@@ -1965,10 +2099,17 @@ def create_app(data_dir: str) -> FastAPI:
                     or m["sender_name_snapshot"]
                     or (sender["display_name"] if sender else m["sender_id"]))
             text = m["text"] or ""
-            if m["file_id"]:
-                mime = files.get(m["file_id"], "")
-                text = (text + " " if text else "") + (
-                    "[图片]" if mime.startswith("image/") else "[文件]")
+            mimes = att_mimes.get(m["id"]) or (
+                [files.get(m["file_id"], "")] if m["file_id"] else [])
+            if mimes:
+                n_img = sum(1 for x in mimes if x.startswith("image/"))
+                n_file = len(mimes) - n_img
+                parts = []
+                if n_img:
+                    parts.append("[图片]" if n_img == 1 else f"[图片×{n_img}]")
+                if n_file:
+                    parts.append("[文件]" if n_file == 1 else f"[文件×{n_file}]")
+                text = (text + " " if text else "") + "".join(parts)
             history.append({"id": m["id"], "sender_id": m["sender_id"],
                             "kind": kind, "name": name, "text": text})
         name_map = {k: v for k, v in room_name_map(conn, room_id).items()}
@@ -2649,6 +2790,8 @@ def create_app(data_dir: str) -> FastAPI:
             " (status = 'uploading' AND created_at < ?)"
             " OR (status = 'complete'"
             "     AND COALESCE(completed_at, created_at) < ?"
+            "     AND NOT EXISTS (SELECT 1 FROM message_attachments"
+            "                     WHERE message_attachments.file_id = files.id)"
             "     AND NOT EXISTS (SELECT 1 FROM messages"
             "                     WHERE messages.file_id = files.id))",
             (cutoff, cutoff),
@@ -2672,9 +2815,9 @@ def create_app(data_dir: str) -> FastAPI:
         file_id = new_id()
         store.execute(
             "INSERT INTO files (id, uploader_id, name, size, sha256, mime,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " chunk_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (file_id, identity["id"], name, body.size,
-             body.sha256.lower(), body.mime, time.time()),
+             body.sha256.lower(), body.mime, CHUNK_BYTES, time.time()),
         )
         os.makedirs(file_dir(file_id), exist_ok=True)
         chunk_count = (body.size + CHUNK_BYTES - 1) // CHUNK_BYTES
@@ -2695,23 +2838,36 @@ def create_app(data_dir: str) -> FastAPI:
         row = get_upload(file_id, identity)
         if row["status"] == "complete":
             raise ApiError(409, "upload already complete")
-        chunk_count = (row["size"] + CHUNK_BYTES - 1) // CHUNK_BYTES
+        chunk_size = row["chunk_size"] or LEGACY_CHUNK_BYTES
+        chunk_count = (row["size"] + chunk_size - 1) // chunk_size
         if idx < 0 or idx >= chunk_count:
             raise ApiError(422, "chunk index out of range")
-        expected = min(CHUNK_BYTES, row["size"] - idx * CHUNK_BYTES)
+        expected = min(chunk_size, row["size"] - idx * chunk_size)
         data = request.state.body
         if len(data) != expected:
             raise ApiError(422, f"chunk must be exactly {expected} bytes")
-        os.makedirs(file_dir(file_id), exist_ok=True)
-        tmp = os.path.join(file_dir(file_id), f"{idx}.part.tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, os.path.join(file_dir(file_id), f"{idx}.part"))
-        store.execute(
-            "INSERT INTO file_chunks (file_id, idx, size) VALUES (?, ?, ?)"
-            " ON CONFLICT (file_id, idx) DO UPDATE SET size = excluded.size",
-            (file_id, idx, len(data)),
-        )
+        # Locked write + status recheck: a concurrent complete must
+        # not leave a stray .part behind (plan v3 §4.3).
+        with store.lock:
+            fresh = store.conn().execute(
+                "SELECT status FROM files WHERE id = ?",
+                (file_id,)).fetchone()
+            if fresh is None or fresh["status"] == "complete":
+                raise ApiError(409, "upload already complete")
+            os.makedirs(file_dir(file_id), exist_ok=True)
+            tmp = os.path.join(
+                file_dir(file_id), f"{idx}.part.{new_id()}.tmp")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(file_dir(file_id), f"{idx}.part"))
+            conn = store.conn()
+            conn.execute(
+                "INSERT INTO file_chunks (file_id, idx, size)"
+                " VALUES (?, ?, ?)"
+                " ON CONFLICT (file_id, idx)"
+                " DO UPDATE SET size = excluded.size",
+                (file_id, idx, len(data)))
+            conn.commit()
         return {"file_id": file_id, "idx": idx, "received": len(data)}
 
     @app.post("/files/{file_id}/complete")
@@ -2721,47 +2877,71 @@ def create_app(data_dir: str) -> FastAPI:
         row = get_upload(file_id, identity)
         if row["status"] == "complete":
             return {"file_id": file_id, "status": "complete"}
-        chunk_count = (row["size"] + CHUNK_BYTES - 1) // CHUNK_BYTES
-        have = {c["idx"] for c in store.query(
-            "SELECT idx FROM file_chunks WHERE file_id = ?", (file_id,)
-        )}
-        missing = [i for i in range(chunk_count) if i not in have]
-        if missing:
-            raise ApiError(409, f"missing chunks: {missing[:20]}")
-        digest = hashlib.sha256()
-        total = 0
-        head = b""
-        blob_tmp = os.path.join(file_dir(file_id), "blob.tmp")
-        with open(blob_tmp, "wb") as out:
+        chunk_size = row["chunk_size"] or LEGACY_CHUNK_BYTES
+        chunk_count = (row["size"] + chunk_size - 1) // chunk_size
+        # Assembly under the store lock (plan v3 §4.3 + review note):
+        # concurrent complete calls serialize, the loser re-reads
+        # status=complete and returns the same result; unique tmp
+        # names keep any residual race from corrupting the blob.
+        with store.lock:
+            conn = store.conn()
+            fresh = conn.execute(
+                "SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+            if fresh is None:
+                raise ApiError(404, "file not found")
+            if fresh["status"] == "complete":
+                return {"file_id": file_id, "status": "complete",
+                        "size": fresh["size"], "sha256": fresh["sha256"]}
+            have = {c["idx"] for c in conn.execute(
+                "SELECT idx FROM file_chunks WHERE file_id = ?", (file_id,))}
+            missing = [i for i in range(chunk_count) if i not in have]
+            if missing:
+                raise ApiError(409, f"missing chunks: {missing[:20]}")
+            digest = hashlib.sha256()
+            total = 0
+            head = b""
+            blob_tmp = os.path.join(
+                file_dir(file_id), f"blob.{new_id()}.tmp")
+            try:
+                with open(blob_tmp, "wb") as out:
+                    for i in range(chunk_count):
+                        with open(os.path.join(
+                                file_dir(file_id), f"{i}.part"), "rb") as fh:
+                            while True:
+                                block = fh.read(64 * 1024)
+                                if not block:
+                                    break
+                                if len(head) < 12:
+                                    head = (head + block)[:12]
+                                digest.update(block)
+                                total += len(block)
+                                out.write(block)
+            except FileNotFoundError:
+                if os.path.exists(blob_tmp):
+                    os.unlink(blob_tmp)
+                raise ApiError(409, "missing chunks on disk")
+            if total != row["size"] or digest.hexdigest() != row["sha256"]:
+                os.unlink(blob_tmp)
+                raise ApiError(422, "size or sha256 mismatch")
+            # Declared image/* must carry that format's magic bytes; a
+            # disguised file is rejected outright, never reclassified.
+            if row["mime"].startswith("image/") and not image_magic_matches(
+                    row["mime"], head):
+                os.unlink(blob_tmp)
+                raise ApiError(
+                    422, "image content does not match declared mime type")
+            os.replace(blob_tmp, os.path.join(file_dir(file_id), "blob"))
             for i in range(chunk_count):
-                with open(os.path.join(file_dir(file_id), f"{i}.part"), "rb") as fh:
-                    while True:
-                        block = fh.read(64 * 1024)
-                        if not block:
-                            break
-                        if len(head) < 12:
-                            head = (head + block)[:12]
-                        digest.update(block)
-                        total += len(block)
-                        out.write(block)
-        if total != row["size"] or digest.hexdigest() != row["sha256"]:
-            os.unlink(blob_tmp)
-            raise ApiError(422, "size or sha256 mismatch")
-        # Declared image/* must carry that format's magic bytes; a
-        # disguised file is rejected outright, never reclassified.
-        if row["mime"].startswith("image/") and not image_magic_matches(
-                row["mime"], head):
-            os.unlink(blob_tmp)
-            raise ApiError(
-                422, "image content does not match declared mime type")
-        os.replace(blob_tmp, os.path.join(file_dir(file_id), "blob"))
-        for i in range(chunk_count):
-            os.unlink(os.path.join(file_dir(file_id), f"{i}.part"))
-        store.execute(
-            "UPDATE files SET status = 'complete', completed_at = ? WHERE id = ?",
-            (time.time(), file_id),
-        )
-        store.execute("DELETE FROM file_chunks WHERE file_id = ?", (file_id,))
+                part = os.path.join(file_dir(file_id), f"{i}.part")
+                if os.path.exists(part):
+                    os.unlink(part)
+            conn.execute(
+                "UPDATE files SET status = 'complete', completed_at = ?"
+                " WHERE id = ? AND status = 'uploading'",
+                (time.time(), file_id))
+            conn.execute(
+                "DELETE FROM file_chunks WHERE file_id = ?", (file_id,))
+            conn.commit()
         return {"file_id": file_id, "status": "complete",
                 "size": row["size"], "sha256": row["sha256"]}
 
@@ -2782,15 +2962,23 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/files/{file_id}/meta")
     async def file_meta(request: Request, file_id: str):
-        await authenticate(request)
+        identity = await authenticate(request)
         row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
         if row is None:
             raise ApiError(404, "file not found")
-        return {
+        out = {
             "file_id": row["id"], "name": row["name"], "size": row["size"],
             "sha256": row["sha256"], "mime": row["mime"],
             "status": row["status"], "uploader_id": row["uploader_id"],
         }
+        # Resume fields (plan v3 §4.2): only the uploader, only while
+        # uploading; the keys are absent otherwise (no progress leak).
+        if row["status"] == "uploading" and row["uploader_id"] == identity["id"]:
+            out["received_chunks"] = [c["idx"] for c in store.query(
+                "SELECT idx FROM file_chunks WHERE file_id = ? ORDER BY idx",
+                (file_id,))]
+            out["chunk_size"] = row["chunk_size"] or LEGACY_CHUNK_BYTES
+        return out
 
     return app
 

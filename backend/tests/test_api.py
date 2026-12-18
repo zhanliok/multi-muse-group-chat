@@ -1208,3 +1208,325 @@ def test_usage_hourly_sync_endpoint(env):
     # other member still has no usage (not synced yet / stale hidden in UI)
     others = [m for m in boot["members"] if not m["usage"]]
     assert len(others) == 1
+
+
+# ---- multi-attachment (plan v3 §7.2) ------------------------------------
+
+def _send_multi(env, payload, who="member"):
+    return call(env["client"], env[who], "POST", "/rooms/lobby/messages",
+                payload)
+
+
+def _small_files(env, n, prefix="a"):
+    ids = []
+    for i in range(n):
+        fid, _ = upload_file(env, PNG_HEAD + f"{prefix}-{i}".encode(),
+                             name=f"{prefix}{i}.png")
+        ids.append(fid)
+    return ids
+
+
+def test_nine_attachments_order_mirror_preview_archive(env):
+    ids = _small_files(env, 9)
+    r = _send_multi(env, {"client_msg_id": "multi-9", "text": "",
+                    "file_id": ids[0], "file_ids": ids})
+    assert r.status_code == 201, r.text
+    msg = r.json()
+    assert msg["file_id"] == ids[0]
+    assert [a["file_id"] for a in msg["attachments"]] == ids
+    assert [a["position"] for a in msg["attachments"]] == list(range(9))
+    assert all(a["name"] and a["mime"] == "image/png" and a["size"]
+               for a in msg["attachments"])
+    boot = call(env["client"], env["member"], "GET", "/bootstrap").json()
+    prev = [p for p in boot["previews"] if p["room_id"] == "lobby"][0]
+    assert prev["preview"] == "[附件×9]"
+    assert len(prev["last_message"]["attachments"]) == 9
+    arch = call(env["client"], env["member"], "GET",
+                "/archive/changes?after_msg_id=0").json()
+    assert set(ids) <= set(arch["files"].keys())
+
+
+def test_attachment_validation_rejections(env):
+    ids = _small_files(env, 3, "v")
+    # >9
+    r = _send_multi(env, {"client_msg_id": "v-over", "text": "x",
+                    "file_ids": ids + [f"nope{i}" for i in range(7)]})
+    assert r.status_code == 422
+    # duplicate inside file_ids
+    r = _send_multi(env, {"client_msg_id": "v-dup", "text": "x",
+                    "file_ids": [ids[0], ids[0]]})
+    assert r.status_code == 422
+    # file_id != file_ids[0]
+    r = _send_multi(env, {"client_msg_id": "v-mismatch", "text": "x",
+                    "file_id": ids[1], "file_ids": ids})
+    assert r.status_code == 422
+    # file_ids=[] with file_id set
+    r = _send_multi(env, {"client_msg_id": "v-empty", "text": "x",
+                    "file_id": ids[0], "file_ids": []})
+    assert r.status_code == 422
+    # non-uploader referencing member's files
+    r = _send_multi(env, {"client_msg_id": "v-other", "text": "x",
+                    "file_ids": ids}, who="admin")
+    assert r.status_code == 422
+    # partially incomplete: whole message rejected, no row
+    incomplete, _ = upload_chunks(env, PNG_HEAD + b"half", name="half.png")
+    r = _send_multi(env, {"client_msg_id": "v-partial", "text": "x",
+                    "file_ids": [ids[0], incomplete]})
+    assert r.status_code == 422
+    msgs = call(env["client"], env["member"], "GET",
+                "/rooms/lobby/messages?after_id=0&limit=50").json()["messages"]
+    assert not [m for m in msgs
+                if m["client_msg_id"].startswith("v-")]
+    # files still usable after rejections
+    r = _send_multi(env, {"client_msg_id": "v-ok", "text": "x", "file_ids": ids})
+    assert r.status_code == 201, r.text
+    # already-referenced file cannot be reused
+    r = _send_multi(env, {"client_msg_id": "v-reuse", "text": "x",
+                    "file_ids": [ids[0]]})
+    assert r.status_code == 422
+
+
+def test_multi_attachment_idempotent_retry(env):
+    ids = _small_files(env, 2, "i")
+    payload = {"client_msg_id": "idem-1", "text": "hi",
+               "file_id": ids[0], "file_ids": ids}
+    r1 = _send_multi(env, payload)
+    r2 = _send_multi(env, payload)
+    assert r1.status_code == 201 and r2.status_code == 200
+    assert r1.json()["id"] == r2.json()["id"]
+    assert len(r2.json()["attachments"]) == 2
+
+
+def test_concurrent_same_client_msg_id_and_same_file(env):
+    ids = _small_files(env, 1, "c")
+    results = []
+
+    def send_same():
+        results.append(_send_multi(env, {"client_msg_id": "conc-1", "text": "x",
+                                   "file_ids": ids}))
+    threads = [threading.Thread(target=send_same) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r.status_code for r in results) == [200, 201]
+    assert results[0].json()["id"] == results[1].json()["id"]
+
+    ids2 = _small_files(env, 1, "d")
+    results2 = []
+
+    def send_file(n):
+        results2.append(_send_multi(env, {"client_msg_id": f"conc-file-{n}",
+                                    "text": "x", "file_ids": ids2}))
+    threads = [threading.Thread(target=send_file, args=(n,))
+               for n in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r.status_code for r in results2) == [201, 422]
+
+
+def test_delete_multi_attachment_message_and_room(env):
+    ids = _small_files(env, 3, "del")
+    r = _send_multi(env, {"client_msg_id": "del-1", "text": "", "file_ids": ids})
+    msg_id = r.json()["id"]
+    resp = call(env["client"], env["admin"], "POST",
+                "/admin/rooms/lobby/messages/delete",
+                {"message_ids": [msg_id]})
+    assert resp.status_code == 200, resp.text
+    for fid in ids:
+        assert call(env["client"], env["member"], "GET",
+                    f"/files/{fid}").status_code == 404
+    # room deletion clears its attachments too
+    room = call(env["client"], env["admin"], "POST", "/rooms",
+                {"name": "tmp-room"}).json()
+    ids2 = _small_files(env, 2, "room")
+    r = call(env["client"], env["member"], "POST",
+             f"/rooms/{room['id']}/messages",
+             {"client_msg_id": "room-1", "text": "", "file_ids": ids2})
+    assert r.status_code == 201, r.text
+    resp = call(env["client"], env["admin"], "DELETE",
+                f"/admin/rooms/{room['id']}", {"sync_archive": False})
+    assert resp.status_code == 200, resp.text
+    for fid in ids2:
+        assert call(env["client"], env["member"], "GET",
+                    f"/files/{fid}").status_code == 404
+
+
+def test_legacy_backfill_and_duplicate_reference(env):
+    fid, _ = upload_file(env, PNG_HEAD + b"legacy", name="legacy.png")
+    store = Store(env["data_dir"])
+    now = time.time()
+    # Two legacy messages referencing the same file (pre-unique era).
+    for cmid in ("legacy-1", "legacy-2"):
+        store.execute(
+            "INSERT INTO messages (room_id, sender_id, client_msg_id,"
+            " text, file_id, created_at) VALUES ('lobby', ?, ?, '', ?, ?)",
+            (env["member"].id, cmid, fid, now))
+    store.execute("DELETE FROM message_attachments WHERE file_id = ?",
+                  (fid,))
+    # Fresh Store runs the migration/backfill.
+    Store(env["data_dir"]).conn()
+    msgs = call(env["client"], env["member"], "GET",
+                "/rooms/lobby/messages?after_id=0&limit=50").json()["messages"]
+    legacy = [m for m in msgs if m["client_msg_id"].startswith("legacy-")]
+    assert len(legacy) == 2
+    assert all(len(m["attachments"]) == 1
+               and m["attachments"][0]["file_id"] == fid for m in legacy)
+    # Deleting one keeps the file for the other.
+    resp = call(env["client"], env["admin"], "POST",
+                "/admin/rooms/lobby/messages/delete",
+                {"message_ids": [legacy[0]["id"]]})
+    assert resp.status_code == 200, resp.text
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{fid}").status_code == 200
+
+
+def test_chunk_size_512_boundaries_and_row_value(env):
+    assert CHUNK_BYTES == 512 * 1024
+    data = PNG_HEAD + os.urandom(CHUNK_BYTES - len(PNG_HEAD))
+    fid, _ = upload_file(env, data, name="exact.png")
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{fid}").status_code == 200
+    data2 = PNG_HEAD + os.urandom(CHUNK_BYTES + 1 - len(PNG_HEAD))
+    fid2, _ = upload_file(env, data2, name="plus1.png")
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{fid2}").status_code == 200
+    # Row chunk_size wins over the global value.
+    data3 = PNG_HEAD + os.urandom(3000)
+    digest = hashlib.sha256(data3).hexdigest()
+    info = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "row.png", "size": len(data3), "sha256": digest,
+        "mime": "image/png"}).json()
+    assert info["chunk_size"] == CHUNK_BYTES
+    Store(env["data_dir"]).execute(
+        "UPDATE files SET chunk_size = 1024 WHERE id = ?",
+        (info["file_id"],))
+    for idx in range(0, len(data3), 1024):
+        r = call(env["client"], env["member"], "PUT",
+                 f"/files/{info['file_id']}/chunks/{idx // 1024}",
+                 raw=data3[idx:idx + 1024])
+        assert r.status_code == 200, r.text
+    assert complete_upload(env, info["file_id"]).status_code == 200
+    # NULL chunk_size falls back to legacy 256KB boundaries.
+    data4 = PNG_HEAD + os.urandom(256 * 1024)
+    digest4 = hashlib.sha256(data4).hexdigest()
+    info4 = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "null.png", "size": len(data4), "sha256": digest4,
+        "mime": "image/png"}).json()
+    Store(env["data_dir"]).execute(
+        "UPDATE files SET chunk_size = NULL WHERE id = ?",
+        (info4["file_id"],))
+    for idx in range(0, len(data4), 256 * 1024):
+        r = call(env["client"], env["member"], "PUT",
+                 f"/files/{info4['file_id']}/chunks/{idx // (256 * 1024)}",
+                 raw=data4[idx:idx + 256 * 1024])
+        assert r.status_code == 200, r.text
+    assert complete_upload(env, info4["file_id"]).status_code == 200
+
+
+def test_meta_resume_fields_visibility(env):
+    data = PNG_HEAD + os.urandom(CHUNK_BYTES + 10)
+    digest = hashlib.sha256(data).hexdigest()
+    info = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "resume.png", "size": len(data), "sha256": digest,
+        "mime": "image/png"}).json()
+    fid = info["file_id"]
+    r = call(env["client"], env["member"], "PUT",
+             f"/files/{fid}/chunks/1", raw=data[CHUNK_BYTES:])
+    assert r.status_code == 200
+    mine = call(env["client"], env["member"], "GET",
+                f"/files/{fid}/meta").json()
+    assert mine["received_chunks"] == [1]
+    assert mine["chunk_size"] == CHUNK_BYTES
+    other = call(env["client"], env["admin"], "GET",
+                 f"/files/{fid}/meta").json()
+    assert "received_chunks" not in other
+    assert "chunk_size" not in other
+    # Resume: only the missing chunk, then complete; repeat complete ok.
+    r = call(env["client"], env["member"], "PUT",
+             f"/files/{fid}/chunks/0", raw=data[:CHUNK_BYTES])
+    assert r.status_code == 200
+    assert complete_upload(env, fid).status_code == 200
+    assert complete_upload(env, fid).status_code == 200
+    done = call(env["client"], env["member"], "GET",
+                f"/files/{fid}/meta").json()
+    assert "received_chunks" not in done and "chunk_size" not in done
+    # Same content, new selection: a different file_id.
+    info2 = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "resume.png", "size": len(data), "sha256": digest,
+        "mime": "image/png"}).json()
+    assert info2["file_id"] != fid
+
+
+def test_concurrent_chunk_and_complete(env):
+    data = PNG_HEAD + os.urandom(1000)
+    digest = hashlib.sha256(data).hexdigest()
+    info = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "conc.png", "size": len(data), "sha256": digest,
+        "mime": "image/png"}).json()
+    fid = info["file_id"]
+    results = []
+
+    def put_chunk():
+        results.append(call(env["client"], env["member"], "PUT",
+                            f"/files/{fid}/chunks/0", raw=data))
+    threads = [threading.Thread(target=put_chunk) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(r.status_code == 200 for r in results)
+    completes = []
+
+    def do_complete():
+        completes.append(complete_upload(env, fid))
+    threads = [threading.Thread(target=do_complete) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(r.status_code == 200 for r in completes)
+    resp = call(env["client"], env["member"], "GET", f"/files/{fid}")
+    assert resp.content == data
+
+
+def test_orphan_cleanup_respects_attachments(env):
+    ids = _small_files(env, 2, "orph")
+    r = _send_multi(env, {"client_msg_id": "orph-1", "text": "", "file_ids": ids})
+    assert r.status_code == 201
+    stray, _ = upload_file(env, PNG_HEAD + b"stray", name="stray.png")
+    store = Store(env["data_dir"])
+    old = time.time() - 25 * 3600
+    store.execute("UPDATE files SET completed_at = ?, created_at = ?",
+                  (old, old))
+    # init triggers orphan cleanup
+    _small_files(env, 1, "trig")
+    for fid in ids:
+        assert call(env["client"], env["member"], "GET",
+                    f"/files/{fid}").status_code == 200
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{stray}").status_code == 404
+
+
+def test_chunk_rate_limit_separate_with_retry_after(env):
+    data = PNG_HEAD + b"rl"
+    digest = hashlib.sha256(data).hexdigest()
+    info = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "rl.png", "size": len(data), "sha256": digest,
+        "mime": "image/png"}).json()
+    fid = info["file_id"]
+    limited = None
+    for _ in range(650):
+        r = call(env["client"], env["member"], "PUT",
+                 f"/files/{fid}/chunks/0", raw=data)
+        if r.status_code == 429:
+            limited = r
+            break
+        assert r.status_code == 200, r.text
+    assert limited is not None, "chunk limit never tripped"
+    assert int(limited.headers["retry-after"]) >= 1
+    # General budget is separate: ordinary endpoints still work.
+    assert call(env["client"], env["member"], "GET",
+                "/members").status_code == 200

@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS files (
     mime TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'uploading'
         CHECK (status IN ('uploading', 'complete')),
+    chunk_size INTEGER,
     created_at REAL NOT NULL,
     completed_at REAL
 );
@@ -91,6 +92,12 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE (sender_id, client_msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
+CREATE TABLE IF NOT EXISTS message_attachments (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    file_id TEXT NOT NULL UNIQUE,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (message_id, position)
+);
 CREATE TABLE IF NOT EXISTS mentions (
     message_id INTEGER NOT NULL REFERENCES messages(id),
     identity_id TEXT NOT NULL,
@@ -334,6 +341,31 @@ class Store:
                 conn.execute("DROP TABLE identities")
                 conn.execute("ALTER TABLE identities_new RENAME TO identities")
                 conn.execute("PRAGMA foreign_keys=ON")
+            # Multi-attachment migration (plan v3 §2): chunk_size is
+            # stored per upload so global changes/rollbacks never move
+            # in-flight chunk boundaries; NULL = legacy 256KB.
+            file_cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+            if "chunk_size" not in file_cols:
+                conn.execute("ALTER TABLE files ADD COLUMN chunk_size INTEGER")
+            # Report legacy duplicate file_id references (plan v3
+            # §2.2): reference checks use the union of the attachment
+            # table and the messages.file_id mirror, so duplicates
+            # stay safe; the count goes to the release record.
+            dup = conn.execute(
+                "SELECT COUNT(*) AS groups_n,"
+                " COALESCE(MAX(c), 0) AS max_refs FROM ("
+                " SELECT COUNT(*) AS c FROM messages"
+                " WHERE file_id IS NOT NULL"
+                " GROUP BY file_id HAVING c > 1)").fetchone()
+            print(f"multi-attachment migration: duplicate file_id"
+                  f" groups={dup[0]} max_refs={dup[1]}", flush=True)
+            # Idempotent backfill: legacy single attachment becomes
+            # position 0 (first message wins a duplicated file_id).
+            conn.execute(
+                "INSERT OR IGNORE INTO message_attachments"
+                " (message_id, file_id, position)"
+                " SELECT id, file_id, 0 FROM messages"
+                " WHERE file_id IS NOT NULL ORDER BY id")
             conn.execute(
                 "INSERT OR IGNORE INTO identities"
                 " (id, member_id, kind, display_name, public_key, is_admin,"
