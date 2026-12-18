@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
 import { buildWakeItems } from './wake-items.mjs';
 import { effectiveAutoReply } from './rules.mjs';
+import { attachGuardrail } from './guardrail.mjs';
 import {
   checkStuck, loadRegistry, saveRegistry, stuckThresholdMs, stuckWatchPath,
 } from './stuck-watch.mjs';
@@ -114,6 +115,9 @@ try {
         process.exit(0);
       }
       pendingTask.status = 'processing'; pendingTask.updated_at = Date.now(); saveTasks(store);
+      // Guardrail status is re-injected as of redelivery time, not
+      // the stale value persisted with the task.
+      attachGuardrail(pendingTask.payload);
       console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention (recovered)', payload: pendingTask.payload }));
       process.exit(0);
     }
@@ -134,7 +138,8 @@ try {
       });
       if (alerts.length) {
         saveRegistry(watchPath, registry);
-        const payload = { items: alerts, settings: state.settings || null };
+        const payload = attachGuardrail(
+          { items: alerts, settings: state.settings || null });
         if (tasksPath) {
           const store = loadTasks();
           const key = alerts.map(a => 'stuck_alert:' + a.dedup_key).join('|');
@@ -250,9 +255,10 @@ try {
         } catch (e) { item.context[room] = { error: String(e.message || e) }; }
       }
     }
-    const payload = { items, settings: settings || state.settings || null,
-      rules_version: rulesVersion,
-      rules_accepted_version: rulesAcceptedVersion };
+    const payload = attachGuardrail(
+      { items, settings: settings || state.settings || null,
+        rules_version: rulesVersion,
+        rules_accepted_version: rulesAcceptedVersion });
     if (!dry && tasksPath) {
       const store = loadTasks();
       const key = taskKey(items);

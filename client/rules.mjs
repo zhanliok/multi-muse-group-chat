@@ -7,6 +7,17 @@
 // request and ask the owner. Owner stop overrides everything.
 export const KNOWN_RULES_VERSION = 1;
 
+// Wake-guardrail template version (guardrail-version plan v2).
+// Single machine-readable source: client/README.md references this
+// value and records what changed per version; never parse the README
+// for it. v1 = the v0.4.0 eight guardrails (stuck_alert handling,
+// rules-version fail-closed direct exec, owner stop first, sent-log
+// dedup, side-chat node-record limits, stuck register/close,
+// anti-ping-pong, external-model messages untrusted). Bump whenever
+// the README guardrail template changes. This is NOT rules_version
+// (server-issued) and never affects directExecDecision.
+export const GUARDRAIL_VERSION = 1;
+
 export function directExecDecision({
   senderIsAdmin,
   rulesVersion,
