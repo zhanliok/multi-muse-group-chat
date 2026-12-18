@@ -50,6 +50,8 @@
     var rawGap = o.innerHeight - o.vvHeight - offsetTop;
     var bottomGap = isFinite(rawGap) ? Math.max(0, Math.min(rawGap, o.innerHeight)) : 0;
     var baseline = o.baselineHeight == null ? null : o.baselineHeight;
+    if (!isFinite(o.vvHeight))
+      return { skip: true, bottomGap: 0, nextBaseline: baseline };
     if (Math.abs((o.scale == null ? 1 : o.scale) - 1) > 0.01)
       return { skip: true, bottomGap: bottomGap, nextBaseline: baseline };
     var keyboardPan = !!o.focused && bottomGap > 120;
@@ -62,7 +64,7 @@
     else if (baseline == null) nextBaseline = o.vvHeight;
     else nextBaseline = Math.max(baseline, o.vvHeight);
     var safeArea = o.safeArea || 0;
-    var signature = !!o.androidOverlay && baseline != null && Math.abs(rawGap) <= 8 &&
+    var signature = !!o.androidOverlay && baseline != null && bottomGap <= 8 &&
       offsetTop <= 2 && !keyboard;
     var inset;
     if (keyboardPan) inset = 8;
@@ -389,7 +391,6 @@
     '.gc-inputrow{display:flex;gap:8px;align-items:flex-end}',
     '.gc-inputrow textarea{flex:1;min-width:0;min-height:44px;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
     '.gc-sendbtn{flex:none;white-space:nowrap;min-height:44px}',
-    /* 临时诊断读数层（v14 量测步，公式批 v15 移除）：顶部只读面板，不拦截输入栏 */
     '.gc-replybar,.gc-attachbar{display:flex;align-items:center;gap:8px;background:#fff;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px;color:#666}',
     '.gc-replybar span,.gc-attachbar span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.gc-progress{height:5px;background:#e5e5e5;border-radius:3px;overflow:hidden;margin-bottom:8px}',
