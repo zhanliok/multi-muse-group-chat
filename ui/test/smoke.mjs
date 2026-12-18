@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v14'), '首页显示界面版本 v14');
+assert(html.includes('界面 v15'), '首页显示界面版本 v15');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -99,7 +99,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 14, '__GC_BUNDLE_VERSION__ = 14');
+assert(window.__GC_BUNDLE_VERSION__ === 15, '__GC_BUNDLE_VERSION__ = 15');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -527,7 +527,7 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   const diag = doc.querySelector('.gc-diag');
   assert(diag && diag.parentNode === doc.body, '连点版本行 5 次诊断层打开（挂 body）');
   const dt = diag.textContent;
-  for (const f of ['bundle v14', 'innerWidth', 'innerHeight', 'visualViewport', 'offsetTop', 'scale', 'safe-area', '--gc-bottom-inset', 'bottomGap', 'keyboard', 'root rect', 'inputbar', 'inputrow'])
+  for (const f of ['bundle v15', 'innerWidth', 'innerHeight', 'visualViewport', 'offsetTop', 'scale', 'safe-area', '--gc-bottom-inset', '公式输出，非真值', 'devicePixelRatio', 'bottomGap', 'keyboard', 'root rect', 'inputbar', 'inputrow'])
     assert(dt.includes(f), '诊断读数字段齐全: ' + f);
   assert(diag.querySelectorAll('[data-diag-state]').length === 4, '诊断状态标签四组（导航显隐×键盘开关）');
   diag.querySelector('[data-diag-state="导航隐藏·键盘开"]').click();
@@ -548,6 +548,15 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   assert(!doc.querySelector('.gc-diag'), '关闭诊断层完全移除');
   await sleep(300);
   assert(!doc.querySelector('.gc-diag'), '诊断层关闭后不复活（刷新定时器已停）');
+  const title = () => doc.querySelector('.gc-bar h1');
+  assert(!!title() && !!doc.querySelector('.gc-inputbar'), '聊天页标题栏与输入栏同页（诊断同框量测）');
+  for (let i = 0; i < 4; i++) title().click();
+  assert(!doc.querySelector('.gc-diag'), '连点聊天页标题栏 4 次诊断层不开');
+  title().click();
+  assert(!!doc.querySelector('.gc-diag'), '连点聊天页标题栏 5 次诊断层打开');
+  assert(doc.querySelector('.gc-diag-body').textContent.includes('devicePixelRatio='), '诊断读数含 devicePixelRatio');
+  for (let i = 0; i < 5; i++) title().click();
+  assert(!doc.querySelector('.gc-diag'), '再连点标题栏 5 次诊断层关闭');
   doc.querySelector('#gc-back').click(); await sleep(300);
   for (let i = 0; i < 5; i++) ver().click();
   assert(!!doc.querySelector('.gc-diag'), '回首页连点 5 次诊断层再开');
