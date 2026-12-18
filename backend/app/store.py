@@ -28,7 +28,12 @@ CREATE TABLE IF NOT EXISTS members (
     daily_digest INTEGER NOT NULL DEFAULT 0,
     archive_status TEXT,
     usage_status TEXT,
+    rules_accepted_version INTEGER,
     created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS server_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS identities (
     id TEXT PRIMARY KEY,
@@ -277,6 +282,18 @@ class Store:
                 conn.execute("ALTER TABLE members ADD COLUMN archive_status TEXT")
             if "usage_status" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN usage_status TEXT")
+            if "rules_accepted_version" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN"
+                             " rules_accepted_version INTEGER")
+                # Members who joined before rules versioning already
+                # accepted the group rules at join time (plan v3 §2.1);
+                # only members added afterwards start unaccepted.
+                conn.execute("UPDATE members SET rules_accepted_version = 1")
+            # Server is the single source of truth for the current
+            # rules version (plan v3 §2.1); 0 = direct-exec disabled.
+            conn.execute(
+                "INSERT OR IGNORE INTO server_settings (key, value)"
+                " VALUES ('rules_version', '1')")
             msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
             for col in ("usage_used_percent", "usage_extra_percent",
                         "usage_captured_at"):
@@ -285,6 +302,10 @@ class Store:
             for col in ("sender_kind_snapshot", "sender_name_snapshot"):
                 if col not in msg_cols:
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
+            # Commit before the identities rebuild: PRAGMA foreign_keys
+            # is a no-op inside a transaction, and the rules migration
+            # above may have opened one.
+            conn.commit()
             # Migrate identities: external_model / system kinds have no
             # member and no signing key, so member_id/public_key must be
             # nullable and the kind CHECK must admit the new kinds.
@@ -346,6 +367,25 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
+def get_rules_version(store: Store) -> int:
+    row = store.query_one(
+        "SELECT value FROM server_settings WHERE key = 'rules_version'")
+    # Fail-closed (plan §5/§7): the row is seeded at init, so a
+    # missing or unparsable value means corruption/tampering --
+    # return 0 (disabled), never silently re-enable direct exec.
+    try:
+        return int(row["value"]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_rules_version(store: Store, version: int) -> None:
+    store.execute(
+        "INSERT INTO server_settings (key, value) VALUES ('rules_version', ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(version),))
+
+
 def create_member(
     store: Store,
     owner_name: str,
@@ -353,6 +393,7 @@ def create_member(
     muse_name: str,
     muse_public_key: bytes,
     is_admin: bool = False,
+    rules_accepted_version: int | None = None,
 ) -> dict:
     """Create a member with paired owner + Muse identities."""
     now = time.time()
@@ -360,8 +401,9 @@ def create_member(
     with store.lock:
         conn = store.conn()
         conn.execute(
-            "INSERT INTO members (id, display_name, created_at) VALUES (?, ?, ?)",
-            (member_id, owner_name, now),
+            "INSERT INTO members (id, display_name, rules_accepted_version,"
+            " created_at) VALUES (?, ?, ?, ?)",
+            (member_id, owner_name, rules_accepted_version, now),
         )
         conn.execute(
             "INSERT INTO identities (id, member_id, kind, display_name,"

@@ -45,7 +45,7 @@ def cmd_init_admin(args) -> None:
         store,
         args.owner_name, parse_pubkey(args.owner_pubkey, "owner-pubkey"),
         args.muse_name, parse_pubkey(args.muse_pubkey, "muse-pubkey"),
-        is_admin=True,
+        is_admin=True, rules_accepted_version=1,
     )
     print("admin member created:")
     for key, value in result.items():
