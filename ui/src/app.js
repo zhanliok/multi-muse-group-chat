@@ -1,34 +1,14 @@
-/* 多 Muse 群聊界面 bundle v14 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v16 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 15;
+  var BUNDLE_VERSION = 16;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
   var isAndroid = /Android/i.test(navigator.userAgent || '');
-  if (isAndroid) {
-    root.classList.add('gc-android');
-    /* 安卓薄壳/宿主在挂载点上方留的空白不在 bundle padding 里（标题行仅 10px，
-       safe-area-inset-top 在安卓为 0）：量挂载点实际偏移并上移抵消，上限 64px。 */
-    var measureTop = function () {
-      try {
-        root.style.top = ''; var topGap = root.getBoundingClientRect().top;
-        var shift = topGap > 4 ? Math.min(topGap, 64) : 0;
-        root.style.setProperty('--gc-top-shift', shift + 'px');
-        root.style.top = shift ? (-shift) + 'px' : '';
-      } catch (e) {}
-    };
-    measureTop();
-    var lastWinW = window.innerWidth, lastWinH = window.innerHeight;
-    window.addEventListener('resize', function () {
-      if (Math.abs(window.innerWidth - lastWinW) > 40 || Math.abs(window.innerHeight - lastWinH) > 160) {
-        lastWinW = window.innerWidth; lastWinH = window.innerHeight; measureTop();
-      }
-    });
-    window.addEventListener('orientationchange', function () { setTimeout(measureTop, 300); });
-  }
+  if (isAndroid) root.classList.add('gc-android');
 
   function call(action, args) {
     if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
@@ -64,12 +44,35 @@
   function errText(e) { return (e && (e.message || e.detail || e.error)) || String(e || '出错了'); }
 
   /* ---------- 纯函数（单测经 window.__GC_TEST__ 覆盖） ---------- */
+  var NAV_RESERVE = 39; /* overlay 无信号常驻补（CSS px，硬上限 48，改值须走审查） */
   function viewportDerive(o) {
-    var bottomGap = o.innerHeight - o.vvHeight - (o.vvOffsetTop || 0);
-    if (Math.abs((o.scale == null ? 1 : o.scale) - 1) > 0.01) return { skip: true, bottomGap: bottomGap };
-    var keyboard = !!o.focused && bottomGap > 120;
-    var inset = keyboard ? 8 : Math.max(o.safeArea || 0, Math.min(Math.max(bottomGap, 0), 52));
-    return { skip: false, keyboard: keyboard, bottomGap: bottomGap, height: o.vvHeight, inset: inset };
+    var offsetTop = o.vvOffsetTop || 0;
+    var rawGap = o.innerHeight - o.vvHeight - offsetTop;
+    var bottomGap = isFinite(rawGap) ? Math.max(0, Math.min(rawGap, o.innerHeight)) : 0;
+    var baseline = o.baselineHeight == null ? null : o.baselineHeight;
+    if (Math.abs((o.scale == null ? 1 : o.scale) - 1) > 0.01)
+      return { skip: true, bottomGap: bottomGap, nextBaseline: baseline };
+    var keyboardPan = !!o.focused && bottomGap > 120;
+    var keyboardResize = !!o.focused && baseline != null && baseline - o.vvHeight > 120;
+    var keyboard = keyboardPan || keyboardResize;
+    var nextBaseline;
+    if (o.focused && o.widthChanged) nextBaseline = null;
+    else if (o.focused) nextBaseline = baseline;
+    else if (o.settled) nextBaseline = o.vvHeight;
+    else if (baseline == null) nextBaseline = o.vvHeight;
+    else nextBaseline = Math.max(baseline, o.vvHeight);
+    var safeArea = o.safeArea || 0;
+    var signature = !!o.androidOverlay && baseline != null && Math.abs(rawGap) <= 8 &&
+      offsetTop <= 2 && !keyboard;
+    var inset;
+    if (keyboardPan) inset = 8;
+    else if (keyboardResize) inset = 0;
+    else if (signature) inset = Math.max(safeArea, NAV_RESERVE);
+    else inset = safeArea > 0 ? safeArea : 0;
+    var shift = Math.max(0, Math.min(o.topGap || 0, 64));
+    return { skip: false, top: offsetTop - shift, height: o.vvHeight + shift,
+      keyboard: keyboard, keyboardPan: keyboardPan, keyboardResize: keyboardResize,
+      bottomGap: bottomGap, inset: inset, nextBaseline: nextBaseline };
   }
   function menuPos(anchor, menu, view) {
     var gap = 8, top, flip = false;
@@ -160,7 +163,8 @@
     enterShouldSend: enterShouldSend, mimeFromName: mimeFromName, compressionPlan: compressionPlan, sha256Pure: sha256Pure,
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
     measureSafeArea: measureSafeArea, applyViewport: applyViewport,
-    applyViewportCalls: function () { return applyViewportCalls; } };
+    applyViewportCalls: function () { return applyViewportCalls; },
+    viewportState: function () { return { baselineHeight: baselineHeight, prevInnerWidth: prevInnerWidth }; } };
 
   var safeProbe = null;
   function measureSafeArea() {
@@ -176,99 +180,73 @@
       return parseFloat(getComputedStyle(safeProbe).paddingBottom) || 0;
     } catch (e) { return 0; }
   }
-  /* visualViewport 单一事实源：可视高度/底部留白写 CSS 变量 */
-  function applyViewport() {
+  /* visualViewport 单一事实源：applyViewport 为 root top/height 唯一写入者。
+     measureTop 只返回 topGap（去自引用：rect.top − 已施加 top），不写 top。 */
+  var baselineHeight = null;
+  var prevInnerWidth = window.innerWidth;
+  var orientationPending = false;
+  function measureTop() {
+    if (!isAndroid) return 0;
+    try {
+      var applied = parseFloat(root.style.top) || 0;
+      return root.getBoundingClientRect().top - applied;
+    } catch (e) { return 0; }
+  }
+  function androidOverlay() {
+    if (!isAndroid) return false;
+    try {
+      return (navigator.maxTouchPoints || 0) > 0 ||
+        !!(window.matchMedia && window.matchMedia('(pointer:coarse)').matches);
+    } catch (e) { return false; }
+  }
+  function applyViewport(settled) {
     applyViewportCalls++;
     var vv = window.visualViewport;
     var focused = !!(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName || ''));
-    if (!vv) { root.style.setProperty('--gc-vvh', '100dvh'); return; }
-    var safe = measureSafeArea();
-    var r = viewportDerive({ innerHeight: window.innerHeight, vvHeight: vv.height, vvOffsetTop: vv.offsetTop, scale: vv.scale, focused: focused, safeArea: safe });
-    if (r.skip) return;
+    if (!vv) {
+      root.style.setProperty('--gc-vvh', '100dvh');
+      root.style.setProperty('--gc-bottom-inset', measureSafeArea() + 'px');
+      prevInnerWidth = window.innerWidth; orientationPending = false;
+      return;
+    }
+    var widthChanged = Math.abs(window.innerWidth - prevInnerWidth) > 8 || orientationPending;
+    var input = { topGap: measureTop(), innerHeight: window.innerHeight, innerWidth: window.innerWidth,
+      widthChanged: widthChanged, settled: !!settled, vvHeight: vv.height, vvOffsetTop: vv.offsetTop,
+      scale: vv.scale, focused: focused, safeArea: measureSafeArea(),
+      baselineHeight: baselineHeight, androidOverlay: androidOverlay() };
+    var r = viewportDerive(input);
+    /* 首帧基线建立后同帧复算：签名依赖 baseline!=null，不复算首帧 inset 会少补一帧 */
+    if (!r.skip && baselineHeight == null && r.nextBaseline != null && !focused) {
+      input.baselineHeight = r.nextBaseline;
+      r = viewportDerive(input);
+    }
+    /* prevInnerWidth 在推导之后更新：widthChanged 只在变化后首个事件为 true，
+       聚焦旋转置 null 后后续同宽度事件靠转移表保持 null，不重复触发 */
+    prevInnerWidth = window.innerWidth; orientationPending = false;
+    if (r.skip) { baselineHeight = r.nextBaseline; return; }
+    baselineHeight = r.nextBaseline;
     var box = root.querySelector('.gc-msgs');
     var wasBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 120;
-    root.style.setProperty('--gc-vvh', 'calc(' + r.height + 'px + var(--gc-top-shift,0px))');
+    root.style.top = r.top + 'px';
+    root.style.setProperty('--gc-vvh', r.height + 'px');
     root.style.setProperty('--gc-bottom-inset', r.inset + 'px');
     if (box && wasBottom) box.scrollTop = box.scrollHeight;
   }
+  var settleTimers = [];
+  function scheduleViewport() {
+    applyViewport(false);
+    settleTimers.forEach(clearTimeout); settleTimers = [];
+    settleTimers.push(setTimeout(function () { applyViewport(false); }, 60));
+    settleTimers.push(setTimeout(function () { applyViewport(true); }, 300));
+  }
   if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', applyViewport);
-    window.visualViewport.addEventListener('scroll', applyViewport);
+    window.visualViewport.addEventListener('resize', scheduleViewport);
+    window.visualViewport.addEventListener('scroll', scheduleViewport);
   }
-  window.addEventListener('resize', applyViewport);
-  document.addEventListener('focusin', function () { setTimeout(applyViewport, 60); });
-  document.addEventListener('focusout', function () { setTimeout(applyViewport, 60); });
-
-  /* ---------- 临时诊断读数层（v14 量测步，公式批 v15 移除） ----------
-     默认隐藏，连点版本行或聊天页标题栏房间名 5 次开关；顶部只读面板每 250ms 刷新，挂 body
-     不随 root 重渲染消失、不拦截底部输入栏；关闭后完全移除并停定时器。
-     只读量测，不改任何布局变量。 */
-  var DIAG_STATES = ['导航显示·键盘关', '导航显示·键盘开', '导航隐藏·键盘关', '导航隐藏·键盘开'];
-  var diagEl = null, diagTimer = null, diagState = DIAG_STATES[0];
-  var verTapCount = 0, verTapAt = 0;
-  function diagNum(n) { return (Math.round((+n || 0) * 10) / 10).toFixed(1); }
-  function diagText() {
-    var vv = window.visualViewport;
-    var focused = !!(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName || ''));
-    var derived = vv ? viewportDerive({ innerHeight: window.innerHeight, vvHeight: vv.height, vvOffsetTop: vv.offsetTop, scale: vv.scale, focused: focused, safeArea: measureSafeArea() })
-      : { bottomGap: 0, keyboard: false };
-    var insetRaw = '';
-    try { insetRaw = getComputedStyle(root).getPropertyValue('--gc-bottom-inset').trim(); } catch (e) {}
-    if (!insetRaw) insetRaw = root.style.getPropertyValue('--gc-bottom-inset') || '—';
-    var rootRect = root.getBoundingClientRect();
-    var inputbar = root.querySelector('.gc-inputbar');
-    var inputrow = root.querySelector('.gc-inputrow');
-    var barRect = inputbar ? inputbar.getBoundingClientRect() : null;
-    var rowRect = inputrow ? inputrow.getBoundingClientRect() : null;
-    return [
-      '状态 ' + diagState,
-      'bundle v' + BUNDLE_VERSION,
-      'innerWidth=' + diagNum(window.innerWidth) + ' innerHeight=' + diagNum(window.innerHeight),
-      'visualViewport height=' + (vv ? diagNum(vv.height) : '—') + ' offsetTop=' + (vv ? diagNum(vv.offsetTop) : '—') + ' scale=' + (vv ? diagNum(vv.scale) : '—'),
-      'safe-area=' + diagNum(measureSafeArea()) + 'px',
-      '--gc-bottom-inset=' + insetRaw + '（公式输出，非真值）',
-      'devicePixelRatio=' + diagNum(window.devicePixelRatio || 1),
-      'bottomGap=' + diagNum(derived.bottomGap) + ' keyboard=' + (derived.keyboard ? 'true（键盘开）' : 'false（键盘关）'),
-      'root rect top=' + diagNum(rootRect.top) + ' bottom=' + diagNum(rootRect.bottom) + ' height=' + diagNum(rootRect.height),
-      '输入栏 inputbar rect bottom=' + (barRect ? diagNum(barRect.bottom) : '—') + ' height=' + (barRect ? diagNum(barRect.height) : '—'),
-      '输入行 inputrow rect bottom=' + (rowRect ? diagNum(rowRect.bottom) : '—')
-    ].join('\n');
-  }
-  function renderDiag() {
-    if (!diagEl) return;
-    var body = diagEl.querySelector('.gc-diag-body');
-    if (body) body.textContent = diagText();
-    diagEl.querySelectorAll('[data-diag-state]').forEach(function (b) {
-      b.classList.toggle('on', b.getAttribute('data-diag-state') === diagState);
-    });
-  }
-  function closeDiag() {
-    if (diagTimer) { clearInterval(diagTimer); diagTimer = null; }
-    if (diagEl) { diagEl.remove(); diagEl = null; }
-  }
-  function toggleDiag() {
-    if (diagEl) { closeDiag(); return; }
-    diagEl = document.createElement('div');
-    diagEl.className = 'gc-diag';
-    diagEl.innerHTML = '<div class="gc-diag-body"></div><div class="gc-diag-labels">' +
-      DIAG_STATES.map(function (s) { return '<button data-diag-state="' + esc(s) + '">' + esc(s) + '</button>'; }).join('') +
-      '<button data-diag-close="1">关闭诊断</button></div>';
-    (document.body || root).appendChild(diagEl);
-    diagEl.querySelectorAll('[data-diag-state]').forEach(function (b) {
-      b.onclick = function () { diagState = b.getAttribute('data-diag-state'); renderDiag(); };
-    });
-    diagEl.querySelector('[data-diag-close]').onclick = closeDiag;
-    renderDiag();
-    diagTimer = setInterval(renderDiag, 250);
-  }
-  root.addEventListener('click', function (e) {
-    var v = e.target && e.target.closest ? e.target.closest('.gc-ver, .gc-bar h1') : null;
-    if (!v) return;
-    var now = Date.now();
-    if (now - verTapAt > 3000) verTapCount = 0;
-    verTapAt = now;
-    if (++verTapCount >= 5) { verTapCount = 0; toggleDiag(); }
-  });
+  window.addEventListener('resize', scheduleViewport);
+  window.addEventListener('orientationchange', function () { orientationPending = true; scheduleViewport(); });
+  document.addEventListener('focusin', scheduleViewport);
+  document.addEventListener('focusout', scheduleViewport);
 
   /* ---------- 状态 ---------- */
   var S = {
@@ -412,11 +390,6 @@
     '.gc-inputrow textarea{flex:1;min-width:0;min-height:44px;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
     '.gc-sendbtn{flex:none;white-space:nowrap;min-height:44px}',
     /* 临时诊断读数层（v14 量测步，公式批 v15 移除）：顶部只读面板，不拦截输入栏 */
-    '.gc-diag{position:fixed;top:0;left:0;right:0;z-index:200;background:rgba(0,0,0,.88);color:#fff;font-family:monospace;font-size:12px;line-height:1.6;padding:8px 10px;max-height:48vh;overflow-y:auto}',
-    '.gc-diag-body{white-space:pre-wrap;word-break:break-all}',
-    '.gc-diag-labels{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}',
-    '.gc-diag-labels button{border:1px solid #888;background:none;color:#fff;border-radius:6px;padding:6px 8px;font-size:12px;cursor:pointer}',
-    '.gc-diag-labels button.on{background:#07c160;border-color:#07c160}',
     '.gc-replybar,.gc-attachbar{display:flex;align-items:center;gap:8px;background:#fff;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px;color:#666}',
     '.gc-replybar span,.gc-attachbar span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.gc-progress{height:5px;background:#e5e5e5;border-radius:3px;overflow:hidden;margin-bottom:8px}',
