@@ -72,14 +72,34 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v12'), '首页显示界面版本 v12');
+assert(html.includes('界面 v13'), '首页显示界面版本 v13');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
-assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
-assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
-assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
+assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
+assert(!cssText.includes(':focus-within'), '旧 focus-within 切留白规则已移除');
+assert(!cssText.includes('max(env(safe-area-inset-bottom,0px),52px)'), '安卓 52px 写死留白已移除（仅推导兜底上限）');
+assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
+{ const T = window.__GC_TEST__;
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1,focused:true,safeArea:0}).keyboard === true, '推导：聚焦+bottomGap>120 键盘打开');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:760,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 40, '推导：键盘关闭留白=实测导航栏');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:700,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 52, '推导：留白兜底上限 52');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1.5,focused:true}).skip === true, '推导：scale 容差守卫跳过');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:50,scale:1.005,focused:true}).bottomGap === 250, '推导：offsetTop 计入 bottomGap');
+  assert(T.menuPos({top:300,bottom:340,left:10},{width:150,height:200},{width:390,height:800}).flip === false, '菜单定位：优先上方');
+  assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).flip === true, '菜单定位：贴顶翻转下方');
+  assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).left === 232, '菜单定位：横向钳制屏内');
+  assert(T.mentionAt('@Lee8787 hi','Lee') === -1 && T.mentionAt('@Lee hi','Lee') === 0, '@ 词边界：前缀名不误判');
+  assert(T.mentionAt('@疯子好','疯子') === -1 && T.mentionAt('@疯子 好','疯子') === 0, '@ 词边界：中文名');
+  assert(T.enterShouldSend(false,false,false) && !T.enterShouldSend(true,false,false) && !T.enterShouldSend(false,true,false) && !T.enterShouldSend(false,false,true), 'Enter 发送判定：桌面发/触摸不发/Shift 换行');
+  assert(T.mimeFromName('a.JPG','') === 'image/jpeg' && T.mimeFromName('a.png','application/octet-stream') === 'image/png', 'mime 扩展名兜底');
+  assert(T.compressionPlan('image/png',4*1048576,4000,3000).action === 'none', '压缩：PNG ≤5MB 原图直发');
+  assert(T.compressionPlan('image/png',6*1048576,4000,3000).action === 'resize-png', '压缩：PNG >5MB 只缩尺寸');
+  assert(T.compressionPlan('image/jpeg',3*1048576,4000,3000).quality === 0.85, '压缩：照片 JPEG 0.85');
+  assert(T.compressionPlan('image/webp',3*1048576,4000,3000,true).action === 'none', '压缩：动画 WebP 不转码');
+  assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
+}
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 12, '__GC_BUNDLE_VERSION__ = 12');
+assert(window.__GC_BUNDLE_VERSION__ === 13, '__GC_BUNDLE_VERSION__ = 13');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -110,14 +130,27 @@ assert(window.document.activeElement === ta, '发送前输入框聚焦');
 window.document.querySelector('#gc-send').click();
 await sleep(200);
 assert(calls.includes('sendmessage'), '发送调用 sendmessage');
-assert(window.document.activeElement !== ta, '安卓发送后输入框已 blur（留白恢复）');
+assert(window.document.activeElement === ta, '发送不再 blur（visualViewport 单一事实源）');
 
+// 头像点按光标处插入 @ + 防重复
+{
+  const ta2 = window.document.querySelector('#gc-text');
+  ta2.value = '你好世界'; ta2.focus(); ta2.setSelectionRange(2, 2);
+  window.document.querySelector('[data-ava="muse-test"]').click();
+  await sleep(100);
+  assert(ta2.value.startsWith('你好') && ta2.value.includes('@测试 Muse') && ta2.value.trimEnd().endsWith('世界'), '光标处插入 @: ' + ta2.value);
+  const before = ta2.value;
+  window.document.querySelector('[data-ava="muse-test"]').click();
+  await sleep(100);
+  assert(ta2.value === before, '重复 @ 不叠加');
+  ta2.value = ''; ta2.dispatchEvent(new window.Event('input', { bubbles: true }));
+}
 // 管理员删除：长按菜单 -> 两次确认（bundle 确认 + 原生敏感确认），取消不删
 const bubble1 = window.document.querySelector('[data-bubble="1"]');
 bubble1.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
 await sleep(150);
 html = window.document.getElementById('gc-root').innerHTML;
-assert(html.includes('多选删除') && html.includes('>删除</button>'), '管理员长按菜单有删除/多选删除');
+assert(html.includes('>多选</button>') && html.includes('>删除</button>') && window.document.querySelector('.gc-msgmenu'), '管理员长按锚定小菜单有删除/多选');
 window.document.querySelector('[data-a="delete"]').click();
 await sleep(150);
 assert(window.document.getElementById('gc-root').innerHTML.includes('删除 1 条消息？'), '删除消息第一次确认');
@@ -259,6 +292,170 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   assert(d2.getElementById('gc-root').innerHTML.includes('仅管理员可改'), '非管理员摘要注明仅管理员可改');
   dom2.window.close();
 }
+
+// ---- PR#7 整改覆盖：草稿兼容/恢复、增量、图片重试、长按、复制、上传重试、样式 ----
+{
+  const T = window.__GC_TEST__;
+  assert(T.viewportDerive({innerHeight:800,vvHeight:800,vvOffsetTop:0,scale:1,focused:false,safeArea:34}).inset === 34, '推导：safe-area 非零路径 inset=34');
+  assert(typeof T.measureSafeArea() === 'number', 'safe-area 探针元素实测返回数值');
+  {
+    const doc = window.document;
+    const probe = doc.getElementById('gc-safe-probe');
+    assert(probe && probe.parentNode === doc.body, 'safe-area 探针挂 body（不挂 #gc-root）');
+    const savedHtml = doc.getElementById('gc-root').innerHTML;
+    doc.getElementById('gc-root').innerHTML = ''; /* 模拟切房/返回重渲染 */
+    assert(typeof T.measureSafeArea() === 'number' && doc.getElementById('gc-safe-probe') === probe && probe.isConnected,
+      'root 重渲染后探针仍在文档、可继续测量');
+    probe.remove(); /* 模拟探针被移出文档 */
+    assert(!probe.isConnected && typeof T.measureSafeArea() === 'number' && probe.isConnected && probe.parentNode === doc.body,
+      '探针 disconnected 时自动重挂 body');
+    doc.getElementById('gc-root').innerHTML = savedHtml;
+  }
+  const px = new Uint8ClampedArray(200*200*4).fill(255); px[(199*200+199)*4+3] = 0;
+  assert(T.hasAlphaData(px) === true, '透明判定全图扫描：角外透明检出');
+  assert(T.hasAlphaData(new Uint8ClampedArray(16).fill(255)) === false, '透明判定：全不透明为 false');
+  assert(T.chooseCompressed(6*1048576, 7*1048576) === 'original', '压缩后更大用原图');
+  assert(T.chooseCompressed(19*1048576, 21*1048576) === 'original', '压缩超 20MB 且原图不超用原图');
+  assert(T.chooseCompressed(6*1048576, 2*1048576) === 'compressed', '压缩变小用压缩结果');
+  const vd = T.validDraftMentions('@阿詹的 Muse @主人 hi', {'muse-james':'阿詹的 Muse','owner-test':'主人','gone':'路人','muse-test':'改名前'}, {'muse-james':['James 的 Muse','阿詹的 Muse'],'owner-test':['主人'],'muse-test':['测试 Muse']});
+  assert(vd['muse-james'] && vd['owner-test'] && !vd['gone'] && !vd['muse-test'], '草稿 mentions 校验：昵称/基础名恢复，已离开/已改名丢弃');
+  assert(cssText.includes('.gc-msgmenu{') && cssText.includes('max(110px') && cssText.includes('prefers-color-scheme:dark'), '样式断言：菜单/toast 定位/深色');
+}
+// 草稿新格式 + 旧对象格式迁移 + personas 迟到恢复
+{
+  const d3 = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
+  const w3 = d3.window;
+  w3.localStorage.setItem('gc_drafts', JSON.stringify({ lobby: '@阿詹的 Muse 草稿', room2: { text: '旧格式草稿', mentions: {} } }));
+  w3.localStorage.setItem('gc_draft_mentions', JSON.stringify({ lobby: { 'muse-james': '阿詹的 Muse', 'gone-id': '路人' } }));
+  const sent3 = [];
+  const data3 = structuredClone(data);
+  data3.getcachedbootstrap = { ...structuredClone(data.getcachedbootstrap), personas: {} };
+  data3.getbootstrap = { ...data3.getcachedbootstrap, cached: false };
+  w3.__GC_BRIDGE__ = { call(action,args){
+    if (action==='getpersonas') return new Promise(r=>setTimeout(()=>r(structuredClone(data.getpersonas)),300));
+    if (action==='sendmessage') { sent3.push(args); return Promise.resolve({id:100}); }
+    if (action==='getmessages' && args.afterId) return Promise.resolve({messages:[]});
+    return Promise.resolve(structuredClone(data3[action] ?? {}));
+  }, confirmSensitive(){ return Promise.resolve({cancelled:true}); } };
+  w3.eval(bundle);
+  await sleep(300);
+  const draftsRaw = JSON.parse(w3.localStorage.getItem('gc_drafts') || '{}');
+  assert(typeof draftsRaw.room2 === 'string' || draftsRaw.room2 === undefined, '旧对象草稿迁移后 gc_drafts 值为字符串（旧 bundle 可读）');
+  w3.document.querySelector('[data-room="lobby"]').click();
+  await sleep(150);
+  const ta3 = w3.document.querySelector('#gc-text');
+  assert(ta3.value === '@阿詹的 Muse 草稿', '草稿文本恢复');
+  ta3.value += 'x'; ta3.dispatchEvent(new w3.Event('input', { bubbles: true }));
+  const savedDrafts = JSON.parse(w3.localStorage.getItem('gc_drafts'));
+  assert(typeof savedDrafts.lobby === 'string' && savedDrafts.lobby.includes('草稿x'), '新草稿存字符串（回滚旧 bundle 不变 [object Object]）');
+  assert(!!JSON.parse(w3.localStorage.getItem('gc_draft_mentions')).lobby, 'mentions 存独立 key');
+  await sleep(500); // personas 迟到后重跑恢复
+  w3.document.querySelector('#gc-send').click();
+  await sleep(300);
+  assert(sent3.length && sent3[0].mentions.includes('muse-james') && !sent3[0].mentions.includes('gone-id'), 'personas 迟到后昵称 @ 恢复为真 @，已离开者丢弃');
+  w3.close();
+}
+// 增量追加/图片重试/长按取消与滚动关闭/复制兜底/上传单片重试/待发送取消/删除节点移除
+{
+  const d4 = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
+  const w4 = d4.window, doc4 = w4.document;
+  const msgs4 = [
+    { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '第一条', mentions: [], created_at: now },
+    { id: 2, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '图片消息', mentions: [], file_id: 'f1', created_at: now },
+  ];
+  const data4 = structuredClone(data);
+  data4.getmessages = { messages: msgs4 };
+  data4.getcachedbootstrap = { ...structuredClone(data.getcachedbootstrap), recent: { lobby: msgs4, room2: [] } };
+  data4.getbootstrap = { ...data4.getcachedbootstrap, cached: false };
+  let fileCalls = 0, chunkCalls = 0, pollMsgs = [];
+  w4.__GC_BRIDGE__ = { call(action,args){
+    if (action==='getfilemeta') return Promise.resolve({ name: 'a.png', mime: 'image/png', size: 10 });
+    if (action==='getfile') { fileCalls++; return Promise.resolve(fileCalls === 1 ? {} : { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }); }
+    if (action==='getmessages' && args.afterId) { const m = pollMsgs; pollMsgs = []; return Promise.resolve({ messages: m }); }
+    if (action==='initupload') return Promise.resolve({ file_id: 'up1', chunk_size: 262144, chunk_count: 1 });
+    if (action==='uploadchunk') { chunkCalls++; return chunkCalls < 3 ? Promise.reject(new Error('抖动')) : Promise.resolve({}); }
+    if (action==='completeupload') return Promise.resolve({});
+    return Promise.resolve(structuredClone(data4[action] ?? {}));
+  }, confirmSensitive(){ return Promise.resolve({}); } };
+  w4.eval(bundle);
+  await sleep(400);
+  doc4.querySelector('[data-room="lobby"]').click();
+  await sleep(600);
+  const fileBox = doc4.querySelector('[data-file="f1"]');
+  assert(fileBox && fileBox.innerHTML.includes('点这里重试'), '图片首次加载失败显示重试入口');
+  fileBox.click();
+  await sleep(300);
+  assert(fileCalls === 2 && doc4.querySelector('[data-file="f1"] img'), '图片点击重试第二次成功显示（失败未缓存）');
+  const getfileBefore = fileCalls;
+  // 长按移动 >10px 取消
+  const bub = doc4.querySelector('[data-bubble="1"]');
+  const pd = (type,x,y)=>{ const e=new w4.MouseEvent(type,{bubbles:true,cancelable:true}); Object.defineProperty(e,'clientX',{value:x}); Object.defineProperty(e,'clientY',{value:y}); bub.dispatchEvent(e); };
+  pd('pointerdown',100,100); pd('pointermove',130,100);
+  await sleep(650);
+  assert(!doc4.querySelector('.gc-msgmenu'), '长按移动 >10px 取消菜单');
+  pd('pointerup',130,100);
+  // 菜单滚动关闭 + 复制兜底
+  let copied = false;
+  doc4.execCommand = () => { copied = true; return true; };
+  bub.dispatchEvent(new w4.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await sleep(150);
+  assert(!!doc4.querySelector('.gc-msgmenu'), '长按菜单打开');
+  doc4.querySelector('#gc-msgs').dispatchEvent(new w4.Event('scroll', { bubbles: true }));
+  await sleep(100);
+  assert(!doc4.querySelector('.gc-msgmenu'), '滚动关闭长按菜单');
+  bub.dispatchEvent(new w4.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await sleep(150);
+  doc4.querySelector('[data-a="copy"]').click();
+  await sleep(200);
+  assert(copied && doc4.getElementById('gc-root').innerHTML.includes('已复制'), '复制兜底 execCommand 成功提示');
+  // 增量追加：看历史不跳 + 乱序去重 + 图片不重拉
+  const box4 = doc4.querySelector('#gc-msgs');
+  Object.defineProperty(box4, 'scrollHeight', { value: 1000, configurable: true });
+  Object.defineProperty(box4, 'clientHeight', { value: 200, configurable: true });
+  box4.scrollTop = 100;
+  pollMsgs = [
+    { id: 4, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '新消息四', mentions: [], created_at: now },
+    { id: 3, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '新消息三', mentions: [], created_at: now },
+    { id: 4, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '重复四', mentions: [], created_at: now },
+  ];
+  await sleep(2600); // 等 poll
+  assert(doc4.querySelector('[data-mid="3"]') && doc4.querySelector('[data-mid="4"]'), '增量新消息追加');
+  assert(doc4.querySelectorAll('[data-mid="4"]').length === 1, '增量乱序去重');
+  assert(box4.scrollTop === 100, '看历史时新消息到达 scrollTop 不变: ' + box4.scrollTop);
+  assert(fileCalls === getfileBefore, '增量渲染图片不重拉');
+  // 多选勾选在增量后保持
+  doc4.querySelector('[data-bubble="3"]').dispatchEvent(new w4.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await sleep(150);
+  doc4.querySelector('[data-a="select"]').click();
+  await sleep(200);
+  assert(doc4.querySelector('[data-check="3"]').classList.contains('on'), '多选勾选状态');
+  pollMsgs = [{ id: 5, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '新消息五', mentions: [], created_at: now }];
+  await sleep(2600);
+  assert(doc4.querySelector('[data-mid="5"]') && doc4.querySelector('[data-check="3"]').classList.contains('on'), '增量后多选勾选保持');
+  doc4.querySelector('#gc-selcancel').click();
+  await sleep(200);
+  // 删除节点移除
+  doc4.querySelector('[data-bubble="5"]').dispatchEvent(new w4.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await sleep(150);
+  doc4.querySelector('[data-a="delete"]').click();
+  await sleep(150);
+  doc4.querySelector('[data-act="ok"]').click();
+  await sleep(400);
+  assert(!doc4.querySelector('[data-mid="5"]'), '删除成功节点移除');
+  // 上传单片重试 3 次 + 待发送预览/取消
+  const fi = doc4.querySelector('#gc-file');
+  const f = new w4.File(['hello'], 'note.txt', { type: 'text/plain' });
+  Object.defineProperty(fi, 'files', { value: [f], configurable: true });
+  fi.dispatchEvent(new w4.Event('change', { bubbles: true }));
+  await sleep(4200); // 退避 1s+2s 后第三次成功
+  assert(chunkCalls === 3, '单片重试 3 次（退避）后成功: ' + chunkCalls);
+  assert(doc4.getElementById('gc-root').innerHTML.includes('待发送'), '待发送预览条显示');
+  doc4.querySelector('#gc-unfile').click();
+  await sleep(200);
+  assert(!doc4.querySelector('#gc-unfile'), '待发送可取消');
+  w4.close();
+}
+
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');
 window.close();
 process.exit(0);
