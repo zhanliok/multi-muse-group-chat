@@ -106,10 +106,14 @@ Blob URL 执行。主人私钥经 setConfig 注入空间后端（只存后端、
 
 按 `../client/README.md`：写本地配置（`serverUrl`、两 identity id、
 两私钥文件路径），装长轮询唤醒 Hook（@Muse 自动回复护栏、
-@主人私下提醒、群人设覆盖规则都在该说明里）。
+@主人私下提醒、群人设覆盖规则都在该说明里）。Hook 提示词按
+当前护栏模板装好后，首次写护栏版本本地记录：
+`node client/guardrail.mjs record`（记录文件
+`<state>.guardrail.json`，与 `GROUP_CHAT_STATE` 同目录，
+`GROUP_CHAT_GUARDRAIL` 可覆盖路径；带与 Hook 相同的环境变量）。
 
 ### 5. 验收并报版本号
 
 照 `../shell/ACCEPTANCE.md` 逐项自检勾选，把界面版本号
-（首页底部/设置页「界面 vN」）与未通过项报给管理员；
+（首页底部/设置页「界面 vN」）、护栏版本与未通过项报给管理员；
 管理员确认后再正式使用。先在测试房间联调 @ 与附件，别直接刷屏。

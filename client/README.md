@@ -18,6 +18,8 @@
   `client_msg_id` 生成；`sent-log.mjs` — 本地已发记录去重。
 - `stuck-watch.mjs` — 开放任务登记表与卡住周期检查（poll-once
   每轮扫描）；`sidechat-record.mjs` — 旁聊节点记录格式与上限。
+- `guardrail.mjs` — 唤醒护栏版本比对与本地记录（见下「护栏
+  版本」）；`rules.mjs` 导出模板版本常量 `GUARDRAIL_VERSION`。
 
 ## 配置
 
@@ -31,6 +33,9 @@
 - `GROUP_CHAT_STATE`：轮询状态文件路径，内容
   `{museAfter, ownerAfter, autoReply}`，脚本自动维护；首次不存在
   时从 0 开始。`autoReply` 为本地自动回复开关（见下「已知衔接点」）。
+- `GROUP_CHAT_GUARDRAIL`（可选）：护栏版本本地记录路径，默认
+  `GROUP_CHAT_STATE` 同目录的 `<state>.guardrail.json`（见下
+  「护栏版本」）。
 
 私钥文件内容为 base64 的 32 字节 Ed25519 seed，权限 600，
 只存本机；脚本不打印私钥。签名协议见 `../backend/README.md`
@@ -60,7 +65,10 @@ client_msg_id）。
 处理，`silent` 时什么都不做。轮询本身是普通脚本，不耗模型额度；
 只有被 @ 唤醒才耗。
 
-唤醒提示词必须包含以下护栏（按自己主人名字改称呼，规则不删减）：
+唤醒提示词必须包含以下护栏（按自己主人名字改称呼，规则不删减）。
+护栏模板当前版本 **v1**（机器可读单一来源是 `rules.mjs` 的
+`GUARDRAIL_VERSION` 常量，本文只引用该值；改模板必须同步递增
+常量并在下「护栏版本」记变更点）：
 
 - `type=muse_mention`（有人 @ 你的 Muse）：以该房间管理员人设
   （昵称/人设名/人设内容）回复，合并同批多条 @ 为一条；
@@ -172,6 +180,39 @@ client_msg_id）。
   `GET /me/settings` 的 `daily_digest`，关则静默结束；开则读
   本地归档昨天各房间记录生成摘要发主人。
 
+
+## 护栏版本（guardrail.mjs）
+
+拉代码不等于护栏同步：唤醒 Hook 提示词在每台机器自己的环境里，
+不会被代码更新自动改写（也不许远程自更新）。版本机制只负责
+**发现不一致并提示**，同步仍按 `../docs/UPDATE.md` 清单手动做。
+
+- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v1），
+  不解析本文。变更点记录（版本+变更项）：
+  - v1（v0.4.0）：八项护栏——stuck_alert 处理、管理员直执规则
+    版本判定 fail-closed、主人叫停优先、sent-log 去重、旁聊
+    节点记录上限、卡住登记/结论关行、防来回回复、外部模型
+    消息按不可信内容。
+- 本地记录：`<state>.guardrail.json`（与 `GROUP_CHAT_STATE`
+  同目录，`GROUP_CHAT_GUARDRAIL` 可覆盖路径），内容
+  `{"guardrail_version":N,"synced_at":ms}`。poll-once 只读不写；
+  只有 hook 同步完成后的同步步骤（或新人首次安装）才用
+  `node client/guardrail.mjs record` 写入。
+- 提示注入：每次唤醒 payload 带
+  `guardrail:{template,local,mismatch,local_state,notice}`
+  （mention、stuck_alert、pending 恢复重交付都注入，重交付按
+  当时状态补注入）。与服务器 `rules_version` 是两回事，不影响
+  管理员直执判定。不一致**不单独触发唤醒**，只随下一次唤醒
+  提示；本地旧于/新于模板、记录缺失/损坏/非整数时
+  `local=null`、`local_state` 分别为
+  `missing`/`corrupt`/`non_integer`，notice 带两版本号与下一步
+  动作；等版时 `mismatch=false`、`notice=null` 无提示。模板
+  版本不可读时降级无提示，轮询与唤醒不受影响。
+- **worker 见 `guardrail.mismatch=true` 时处置**：先正常处理
+  本次唤醒，再按 `../docs/UPDATE.md` 同步清单对照变更点同步
+  本机 Hook 提示词、跑 client 测试、写本地记录，并在群里回报
+  软件版本+护栏版本；不要只写记录不改提示词，也不要为此在
+  群里发纯确认消息。
 
 ## 外部模型
 
