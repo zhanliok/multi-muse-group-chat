@@ -313,7 +313,14 @@ def test_summary_permissions_and_read_cursor(env):
     assert [r for r in rooms if r["id"] == "lobby"][0]["unread"] == 0
 
 
-def upload_file(env, data: bytes, name="pic.png", mime="image/png"):
+PNG_HEAD = b"\x89PNG\r\n\x1a\n"
+JPEG_HEAD = b"\xff\xd8\xff\xe0"
+GIF_HEAD = b"GIF89a"
+WEBP_HEAD = b"RIFF\x10\x00\x00\x00WEBP"
+
+
+def upload_chunks(env, data: bytes, name="pic.png", mime="image/png"):
+    """Init + upload all chunks, without completing."""
     client, sender = env["client"], env["member"]
     digest = hashlib.sha256(data).hexdigest()
     resp = call(client, sender, "POST", "/files/init", {
@@ -331,13 +338,23 @@ def upload_file(env, data: bytes, name="pic.png", mime="image/png"):
     r = call(client, sender, "PUT",
              f"/files/{info['file_id']}/chunks/0", raw=chunks[0])
     assert r.status_code == 200
-    r = call(client, sender, "POST", f"/files/{info['file_id']}/complete", {})
-    assert r.status_code == 200, r.text
     return info["file_id"], digest
 
 
+def complete_upload(env, file_id):
+    return call(env["client"], env["member"], "POST",
+                f"/files/{file_id}/complete", {})
+
+
+def upload_file(env, data: bytes, name="pic.png", mime="image/png"):
+    file_id, digest = upload_chunks(env, data, name=name, mime=mime)
+    r = complete_upload(env, file_id)
+    assert r.status_code == 200, r.text
+    return file_id, digest
+
+
 def test_file_chunked_upload_and_download(env):
-    data = os.urandom(CHUNK_BYTES * 2 + 12345)
+    data = PNG_HEAD + os.urandom(CHUNK_BYTES * 2 + 12345 - len(PNG_HEAD))
     file_id, digest = upload_file(env, data)
     resp = call(env["client"], env["admin"], "GET", f"/files/{file_id}")
     assert resp.status_code == 200
@@ -366,6 +383,142 @@ def test_oversize_and_executable_rejected(env):
         "sha256": "0" * 64, "mime": "text/plain",
     })
     assert resp.status_code == 422
+
+
+def test_disguised_image_rejected_at_complete(env):
+    # Non-image content wearing a .png name + image/png mime: the
+    # complete-stage magic check rejects it (no reclassification),
+    # and it never becomes downloadable.
+    file_id, _ = upload_chunks(env, b"MZ" + b"\x00" * 64, name="pic.png",
+                               mime="image/png")
+    resp = complete_upload(env, file_id)
+    assert resp.status_code == 422, resp.text
+    meta = call(env["client"], env["member"], "GET", f"/files/{file_id}/meta")
+    assert meta.json()["status"] == "uploading"
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{file_id}").status_code == 404
+
+
+def test_declared_png_but_gif_rejected(env):
+    # A real image of the wrong format is still a mismatch.
+    file_id, _ = upload_chunks(env, GIF_HEAD + b"\x01\x00\x01\x00",
+                               name="pic.png", mime="image/png")
+    resp = complete_upload(env, file_id)
+    assert resp.status_code == 422, resp.text
+    meta = call(env["client"], env["member"], "GET", f"/files/{file_id}/meta")
+    assert meta.json()["status"] == "uploading"
+
+
+@pytest.mark.parametrize("name,mime,data", [
+    ("pic.png", "image/png", PNG_HEAD + b"png-body"),
+    ("pic.jpg", "image/jpeg", JPEG_HEAD + b"jpeg-body"),
+    ("pic.gif", "image/gif", GIF_HEAD + b"gif-body"),
+    ("pic.webp", "image/webp", WEBP_HEAD + b"webp-body"),
+])
+def test_real_images_pass_magic_check(env, name, mime, data):
+    file_id, _ = upload_file(env, data, name=name, mime=mime)
+    resp = call(env["client"], env["member"], "GET", f"/files/{file_id}")
+    assert resp.status_code == 200
+    assert resp.content == data
+
+
+def test_empty_type_fallback_real_image_passes(env):
+    # Android pickers often give an empty file.type; the client then
+    # infers the mime from the extension. The server only sees the
+    # declared mime, and a real image matching it passes.
+    data = JPEG_HEAD + b"camera-photo"
+    file_id, _ = upload_file(env, data, name="IMG_0001.jpg",
+                             mime="image/jpeg")
+    resp = call(env["client"], env["member"], "GET", f"/files/{file_id}")
+    assert resp.status_code == 200
+    assert resp.content == data
+
+
+def test_download_has_nosniff_header(env):
+    file_id, _ = upload_file(env, PNG_HEAD + b"nosniff")
+    resp = call(env["client"], env["member"], "GET", f"/files/{file_id}")
+    assert resp.status_code == 200
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+def _age_file(env, file_id, **columns):
+    assignments = ", ".join(f"{col} = ?" for col in columns)
+    Store(env["data_dir"]).execute(
+        f"UPDATE files SET {assignments} WHERE id = ?",
+        (*columns.values(), file_id))
+
+
+def _trigger_init_cleanup(env):
+    resp = call(env["client"], env["member"], "POST", "/files/init", {
+        "name": "trigger.txt", "size": 1,
+        "sha256": hashlib.sha256(b"x").hexdigest(), "mime": "text/plain",
+    })
+    assert resp.status_code == 201, resp.text
+
+
+def _file_gone(env, file_id):
+    meta = call(env["client"], env["member"], "GET", f"/files/{file_id}/meta")
+    store = Store(env["data_dir"])
+    return (
+        meta.status_code == 404
+        and not os.path.exists(os.path.join(env["data_dir"], "files", file_id))
+        and store.query("SELECT * FROM files WHERE id = ?", (file_id,)) == []
+        and store.query(
+            "SELECT * FROM file_chunks WHERE file_id = ?", (file_id,)) == []
+    )
+
+
+def test_orphan_uploading_over_24h_cleaned_on_init(env):
+    file_id, _ = upload_chunks(env, PNG_HEAD + b"never-completed")
+    part = os.path.join(env["data_dir"], "files", file_id, "0.part")
+    assert os.path.exists(part)
+    _age_file(env, file_id, created_at=time.time() - 25 * 3600)
+    _trigger_init_cleanup(env)
+    assert _file_gone(env, file_id)
+
+
+def test_orphan_complete_unreferenced_over_24h_cleaned_on_complete(env):
+    orphan_id, _ = upload_file(env, PNG_HEAD + b"uploaded-never-sent")
+    # Prepare a second upload first so the trigger is the complete
+    # call alone (its init already ran before the orphan was aged).
+    other_id, _ = upload_chunks(env, PNG_HEAD + b"second")
+    _age_file(env, orphan_id, completed_at=time.time() - 25 * 3600)
+    resp = complete_upload(env, other_id)
+    assert resp.status_code == 200, resp.text
+    assert _file_gone(env, orphan_id)
+    # The file being completed is untouched.
+    assert call(env["client"], env["member"], "GET",
+                f"/files/{other_id}").status_code == 200
+
+
+def test_orphans_under_24h_kept(env):
+    uploading_id, _ = upload_chunks(env, PNG_HEAD + b"still-uploading")
+    complete_id, _ = upload_file(env, PNG_HEAD + b"just-completed")
+    now = time.time()
+    _age_file(env, uploading_id, created_at=now - 23 * 3600)
+    _age_file(env, complete_id, completed_at=now - 23 * 3600)
+    _trigger_init_cleanup(env)
+    for file_id in (uploading_id, complete_id):
+        meta = call(env["client"], env["member"], "GET",
+                    f"/files/{file_id}/meta")
+        assert meta.status_code == 200
+        assert os.path.exists(
+            os.path.join(env["data_dir"], "files", file_id))
+
+
+def test_referenced_complete_file_not_cleaned(env):
+    data = PNG_HEAD + b"sent-attachment"
+    file_id, _ = upload_file(env, data)
+    sent = call(env["client"], env["member"], "POST", "/rooms/lobby/messages",
+                {"client_msg_id": "orphan-keep", "text": "",
+                 "file_id": file_id})
+    assert sent.status_code == 201, sent.text
+    old = time.time() - 25 * 3600
+    _age_file(env, file_id, created_at=old, completed_at=old)
+    _trigger_init_cleanup(env)
+    resp = call(env["client"], env["member"], "GET", f"/files/{file_id}")
+    assert resp.status_code == 200
+    assert resp.content == data
 
 
 def test_cli_init_admin(tmp_path):
@@ -862,7 +1015,7 @@ def test_delete_messages_admin_only_and_history(env):
 
 
 def test_delete_message_with_attachment_removes_file(env):
-    file_id, _ = upload_file(env, b"\x89PNG-delete-me")
+    file_id, _ = upload_file(env, PNG_HEAD + b"delete-me")
     mid = _send(env, env["member"], "lobby", "d-file", "", file_id=file_id)
     resp = call(env["client"], env["admin"], "POST",
                 "/admin/rooms/lobby/messages/delete",

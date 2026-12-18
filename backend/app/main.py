@@ -56,6 +56,24 @@ ALLOWED_MIME = {
     "image/png", "image/jpeg", "image/gif", "image/webp",
     "application/pdf", "text/plain", "text/markdown", "application/zip",
 }
+ORPHAN_FILE_TTL = 24 * 3600           # uncompleted / unreferenced file TTL
+
+
+def image_magic_matches(mime: str, head: bytes) -> bool:
+    """True iff the file head carries the signature of the declared
+    image mime. Declared mime is the only claim checked: a mismatch
+    is rejected by the caller, never reclassified to the real type."""
+    if mime == "image/png":
+        return head[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime == "image/jpeg":
+        return head[:3] == b"\xff\xd8\xff"
+    if mime == "image/gif":
+        return head[:6] in (b"GIF87a", b"GIF89a")
+    if mime == "image/webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return False
+
+
 BLOCKED_EXT = {
     ".exe", ".dll", ".so", ".dylib", ".sh", ".bat", ".cmd", ".ps1",
     ".msi", ".apk", ".com", ".scr", ".jar", ".elf", ".bin",
@@ -2616,9 +2634,31 @@ def create_app(data_dir: str) -> FastAPI:
     def file_dir(file_id: str) -> str:
         return os.path.join(store.files_dir, file_id)
 
+    def cleanup_orphan_files(exclude_id: str | None = None) -> None:
+        """Delete orphaned uploads older than ORPHAN_FILE_TTL:
+        (1) never completed (.part chunks + file_chunks + file row),
+        (2) completed but never referenced by any message (uploaded
+        then cancelled / abandoned before sending). Piggybacked on
+        init/complete like the nonce cleanup in authenticate(); those
+        endpoints are rare, so no timer is needed. cleanup_files
+        re-checks message references, so sent attachments are safe.
+        exclude_id spares the file a complete call is finishing."""
+        cutoff = time.time() - ORPHAN_FILE_TTL
+        rows = store.query(
+            "SELECT id FROM files WHERE"
+            " (status = 'uploading' AND created_at < ?)"
+            " OR (status = 'complete'"
+            "     AND COALESCE(completed_at, created_at) < ?"
+            "     AND NOT EXISTS (SELECT 1 FROM messages"
+            "                     WHERE messages.file_id = files.id))",
+            (cutoff, cutoff),
+        )
+        cleanup_files([r["id"] for r in rows if r["id"] != exclude_id])
+
     @app.post("/files/init", status_code=201)
     async def file_init(request: Request):
         identity = await authenticate(request)
+        cleanup_orphan_files()
         body = parse_body(request, FileInit)
         if body.size > MAX_FILE_BYTES:
             raise ApiError(413, f"file exceeds {MAX_FILE_BYTES} bytes limit")
@@ -2677,6 +2717,7 @@ def create_app(data_dir: str) -> FastAPI:
     @app.post("/files/{file_id}/complete")
     async def file_complete(request: Request, file_id: str):
         identity = await authenticate(request)
+        cleanup_orphan_files(exclude_id=file_id)
         row = get_upload(file_id, identity)
         if row["status"] == "complete":
             return {"file_id": file_id, "status": "complete"}
@@ -2689,6 +2730,7 @@ def create_app(data_dir: str) -> FastAPI:
             raise ApiError(409, f"missing chunks: {missing[:20]}")
         digest = hashlib.sha256()
         total = 0
+        head = b""
         blob_tmp = os.path.join(file_dir(file_id), "blob.tmp")
         with open(blob_tmp, "wb") as out:
             for i in range(chunk_count):
@@ -2697,12 +2739,21 @@ def create_app(data_dir: str) -> FastAPI:
                         block = fh.read(64 * 1024)
                         if not block:
                             break
+                        if len(head) < 12:
+                            head = (head + block)[:12]
                         digest.update(block)
                         total += len(block)
                         out.write(block)
         if total != row["size"] or digest.hexdigest() != row["sha256"]:
             os.unlink(blob_tmp)
             raise ApiError(422, "size or sha256 mismatch")
+        # Declared image/* must carry that format's magic bytes; a
+        # disguised file is rejected outright, never reclassified.
+        if row["mime"].startswith("image/") and not image_magic_matches(
+                row["mime"], head):
+            os.unlink(blob_tmp)
+            raise ApiError(
+                422, "image content does not match declared mime type")
         os.replace(blob_tmp, os.path.join(file_dir(file_id), "blob"))
         for i in range(chunk_count):
             os.unlink(os.path.join(file_dir(file_id), f"{i}.part"))
@@ -2725,7 +2776,8 @@ def create_app(data_dir: str) -> FastAPI:
             os.path.join(file_dir(file_id), "blob"),
             media_type=row["mime"],
             filename=safe_name,
-            headers={"X-Content-Sha256": row["sha256"]},
+            headers={"X-Content-Sha256": row["sha256"],
+                     "X-Content-Type-Options": "nosniff"},
         )
 
     @app.get("/files/{file_id}/meta")

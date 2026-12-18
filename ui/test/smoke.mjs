@@ -72,14 +72,34 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v12'), '首页显示界面版本 v12');
+assert(html.includes('界面 v13'), '首页显示界面版本 v13');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
-assert(cssText.includes('--gc-bottom-inset:max(env(safe-area-inset-bottom,0px),52px)'), '安卓底部导航兜底留白 52px');
-assert(!cssText.includes('safe-area-inset-top'), '顶部不再叠加 safe-area-inset-top');
-assert(cssText.includes('#gc-root:focus-within .gc-inputbar{padding-bottom:8px}'), '聚焦收留白逻辑保留');
+assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
+assert(!cssText.includes(':focus-within'), '旧 focus-within 切留白规则已移除');
+assert(!cssText.includes('max(env(safe-area-inset-bottom,0px),52px)'), '安卓 52px 写死留白已移除（仅推导兜底上限）');
+assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
+{ const T = window.__GC_TEST__;
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1,focused:true,safeArea:0}).keyboard === true, '推导：聚焦+bottomGap>120 键盘打开');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:760,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 40, '推导：键盘关闭留白=实测导航栏');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:700,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 52, '推导：留白兜底上限 52');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1.5,focused:true}).skip === true, '推导：scale 容差守卫跳过');
+  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:50,scale:1.005,focused:true}).bottomGap === 250, '推导：offsetTop 计入 bottomGap');
+  assert(T.menuPos({top:300,bottom:340,left:10},{width:150,height:200},{width:390,height:800}).flip === false, '菜单定位：优先上方');
+  assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).flip === true, '菜单定位：贴顶翻转下方');
+  assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).left === 232, '菜单定位：横向钳制屏内');
+  assert(T.mentionAt('@Lee8787 hi','Lee') === -1 && T.mentionAt('@Lee hi','Lee') === 0, '@ 词边界：前缀名不误判');
+  assert(T.mentionAt('@疯子好','疯子') === -1 && T.mentionAt('@疯子 好','疯子') === 0, '@ 词边界：中文名');
+  assert(T.enterShouldSend(false,false,false) && !T.enterShouldSend(true,false,false) && !T.enterShouldSend(false,true,false) && !T.enterShouldSend(false,false,true), 'Enter 发送判定：桌面发/触摸不发/Shift 换行');
+  assert(T.mimeFromName('a.JPG','') === 'image/jpeg' && T.mimeFromName('a.png','application/octet-stream') === 'image/png', 'mime 扩展名兜底');
+  assert(T.compressionPlan('image/png',4*1048576,4000,3000).action === 'none', '压缩：PNG ≤5MB 原图直发');
+  assert(T.compressionPlan('image/png',6*1048576,4000,3000).action === 'resize-png', '压缩：PNG >5MB 只缩尺寸');
+  assert(T.compressionPlan('image/jpeg',3*1048576,4000,3000).quality === 0.85, '压缩：照片 JPEG 0.85');
+  assert(T.compressionPlan('image/webp',3*1048576,4000,3000,true).action === 'none', '压缩：动画 WebP 不转码');
+  assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
+}
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 12, '__GC_BUNDLE_VERSION__ = 12');
+assert(window.__GC_BUNDLE_VERSION__ === 13, '__GC_BUNDLE_VERSION__ = 13');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -110,14 +130,27 @@ assert(window.document.activeElement === ta, '发送前输入框聚焦');
 window.document.querySelector('#gc-send').click();
 await sleep(200);
 assert(calls.includes('sendmessage'), '发送调用 sendmessage');
-assert(window.document.activeElement !== ta, '安卓发送后输入框已 blur（留白恢复）');
+assert(window.document.activeElement === ta, '发送不再 blur（visualViewport 单一事实源）');
 
+// 头像点按光标处插入 @ + 防重复
+{
+  const ta2 = window.document.querySelector('#gc-text');
+  ta2.value = '你好世界'; ta2.focus(); ta2.setSelectionRange(2, 2);
+  window.document.querySelector('[data-ava="muse-test"]').click();
+  await sleep(100);
+  assert(ta2.value.startsWith('你好') && ta2.value.includes('@测试 Muse') && ta2.value.trimEnd().endsWith('世界'), '光标处插入 @: ' + ta2.value);
+  const before = ta2.value;
+  window.document.querySelector('[data-ava="muse-test"]').click();
+  await sleep(100);
+  assert(ta2.value === before, '重复 @ 不叠加');
+  ta2.value = ''; ta2.dispatchEvent(new window.Event('input', { bubbles: true }));
+}
 // 管理员删除：长按菜单 -> 两次确认（bundle 确认 + 原生敏感确认），取消不删
 const bubble1 = window.document.querySelector('[data-bubble="1"]');
 bubble1.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
 await sleep(150);
 html = window.document.getElementById('gc-root').innerHTML;
-assert(html.includes('多选删除') && html.includes('>删除</button>'), '管理员长按菜单有删除/多选删除');
+assert(html.includes('>多选</button>') && html.includes('>删除</button>') && window.document.querySelector('.gc-msgmenu'), '管理员长按锚定小菜单有删除/多选');
 window.document.querySelector('[data-a="delete"]').click();
 await sleep(150);
 assert(window.document.getElementById('gc-root').innerHTML.includes('删除 1 条消息？'), '删除消息第一次确认');
