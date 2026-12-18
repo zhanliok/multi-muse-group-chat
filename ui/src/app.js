@@ -3,7 +3,7 @@
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 14;
+  var BUNDLE_VERSION = 15;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -200,7 +200,7 @@
   document.addEventListener('focusout', function () { setTimeout(applyViewport, 60); });
 
   /* ---------- 临时诊断读数层（v14 量测步，公式批 v15 移除） ----------
-     默认隐藏，连点版本行 5 次开关；顶部只读面板每 250ms 刷新，挂 body
+     默认隐藏，连点版本行或聊天页标题栏房间名 5 次开关；顶部只读面板每 250ms 刷新，挂 body
      不随 root 重渲染消失、不拦截底部输入栏；关闭后完全移除并停定时器。
      只读量测，不改任何布局变量。 */
   var DIAG_STATES = ['导航显示·键盘关', '导航显示·键盘开', '导航隐藏·键盘关', '导航隐藏·键盘开'];
@@ -226,7 +226,8 @@
       'innerWidth=' + diagNum(window.innerWidth) + ' innerHeight=' + diagNum(window.innerHeight),
       'visualViewport height=' + (vv ? diagNum(vv.height) : '—') + ' offsetTop=' + (vv ? diagNum(vv.offsetTop) : '—') + ' scale=' + (vv ? diagNum(vv.scale) : '—'),
       'safe-area=' + diagNum(measureSafeArea()) + 'px',
-      '--gc-bottom-inset=' + insetRaw,
+      '--gc-bottom-inset=' + insetRaw + '（公式输出，非真值）',
+      'devicePixelRatio=' + diagNum(window.devicePixelRatio || 1),
       'bottomGap=' + diagNum(derived.bottomGap) + ' keyboard=' + (derived.keyboard ? 'true（键盘开）' : 'false（键盘关）'),
       'root rect top=' + diagNum(rootRect.top) + ' bottom=' + diagNum(rootRect.bottom) + ' height=' + diagNum(rootRect.height),
       '输入栏 inputbar rect bottom=' + (barRect ? diagNum(barRect.bottom) : '—') + ' height=' + (barRect ? diagNum(barRect.height) : '—'),
@@ -261,7 +262,7 @@
     diagTimer = setInterval(renderDiag, 250);
   }
   root.addEventListener('click', function (e) {
-    var v = e.target && e.target.closest ? e.target.closest('.gc-ver') : null;
+    var v = e.target && e.target.closest ? e.target.closest('.gc-ver, .gc-bar h1') : null;
     if (!v) return;
     var now = Date.now();
     if (now - verTapAt > 3000) verTapCount = 0;
