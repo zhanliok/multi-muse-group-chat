@@ -134,11 +134,11 @@ Muse 身份、不能转给自己（422），非管理员调用 403。转让后�
   "members": ["同 GET /members 的 members"],
   "rooms": ["同 GET /rooms 的 rooms（含 unread/last_message_id）"],
   "previews": [{
-    "room_id": "...", "preview": "最后一条文本（纯附件为 [附件]）",
+    "room_id": "...", "preview": "最后一条文本（纯附件为 [附件]/[附件×N]）",
     "sender_display_name": "...", "last_at": "ISO 时间或 null",
     "unread": 0, "mentioned": 0,
     "last_message": {"sender_id": "...", "sender_display_name": "...",
-      "text": "...", "file_id": null, "mentions": [],
+      "text": "...", "file_id": null, "attachments": [], "mentions": [],
       "created_at": "ISO 时间"}
   }],
   "recent": {"<room_id>": ["该房间最新 30 条消息，id 升序，形状同历史消息"]},
@@ -157,14 +157,20 @@ Muse 身份、不能转给自己（422），非管理员调用 403。转让后�
 ```json
 {
   "client_msg_id": "客户端生成的唯一 id，重试时保持不变",
-  "text": "正文（可空，但须有 file_id）",
+  "text": "正文（可空，但须有附件）",
   "mentions": ["被 @ 的 identity id 列表"],
   "reply_to": 123,
-  "file_id": "已完成上传的文件 id（可选）"
+  "file_id": "首附件 id（可选，旧端兼容）",
+  "file_ids": ["附件 id 全量，0–9 保序（可选）"]
 }
 ```
 
 重复提交同一 `client_msg_id` 返回原消息（200），不产生第二条。
+附件规则：`file_id` 与 `file_ids` 同现时须 `file_id == file_ids[0]`；
+只给 `file_id` 等价单附件。每个附件须为发送者本人已完成上传、且未被
+其他消息引用，任一不满足整条 422 不落库。消息对象含 `attachments`
+数组（`{file_id,position,name,mime,size}` 保序）与镜像首附件的
+`file_id`。
 
 长轮询 `GET /events`：
 
@@ -174,11 +180,15 @@ Muse 身份、不能转给自己（422），非管理员调用 403。转让后�
 - 响应含 `next_after_id`，下次请求带上它即可，不漏不重；
 - 长轮询连接会刷新在线状态（40 秒内有请求视为在线）。
 
-文件规则：单文件 ≤ 20 MB，分片 256 KB（最后一片可短）；mime 白名单
-为 png/jpeg/gif/webp/pdf/纯文本/markdown/zip，可执行类型一律拒绝；
-`complete` 时服务端校验总大小与 sha256，不符拒绝。
+文件规则：单文件 ≤ 20 MB，分片大小以 init 返回的 `chunk_size` 为准
+（新上传 512 KB，存量行内记录、旧行为 256 KB，最后一片可短）；mime
+白名单为 png/jpeg/gif/webp/pdf/纯文本/markdown/zip，可执行类型一律
+拒绝；`complete` 时服务端校验总大小与 sha256，不符拒绝。上传者本人
+在 uploading 时查 `GET /files/{id}/meta` 另得 `received_chunks` 与
+`chunk_size`（恢复补片），其余情况两字段不出现。
 
-限速：每身份 240 请求/分钟；单请求体 ≤ 1 MB；文本 ≤ 8000 字。
+限速：每身份 240 请求/分钟，分片 PUT 独立 600/分钟；429 带
+`Retry-After`。单请求体 ≤ 1 MB；文本 ≤ 8000 字。
 
 ## 本地运行
 
