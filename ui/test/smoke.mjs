@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v16'), '首页显示界面版本 v16');
+assert(html.includes('界面 v17'), '首页显示界面版本 v17');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -149,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 16, '__GC_BUNDLE_VERSION__ = 16');
+assert(window.__GC_BUNDLE_VERSION__ === 17, '__GC_BUNDLE_VERSION__ = 17');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -432,7 +432,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   doc4.querySelector('[data-room="lobby"]').click();
   await sleep(600);
   const fileBox = doc4.querySelector('[data-file="f1"]');
-  assert(fileBox && fileBox.innerHTML.includes('点这里重试'), '图片首次加载失败显示重试入口');
+  assert(fileBox && fileBox.innerHTML.includes('加载失败') && fileBox.querySelector('[data-file-retry]'), '图片首次加载失败显示重试入口');
   fileBox.click();
   await sleep(300);
   assert(fileCalls === 2 && doc4.querySelector('[data-file="f1"] img'), '图片点击重试第二次成功显示（失败未缓存）');
@@ -497,12 +497,12 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   const f = new w4.File(['hello'], 'note.txt', { type: 'text/plain' });
   Object.defineProperty(fi, 'files', { value: [f], configurable: true });
   fi.dispatchEvent(new w4.Event('change', { bubbles: true }));
-  await sleep(4200); // 退避 1s+2s 后第三次成功
+  await sleep(5600); // 退避 1s+2s（+抖动）后第三次成功
   assert(chunkCalls === 3, '单片重试 3 次（退避）后成功: ' + chunkCalls);
   assert(doc4.getElementById('gc-root').innerHTML.includes('待发送'), '待发送预览条显示');
-  doc4.querySelector('#gc-unfile').click();
+  doc4.querySelector('[data-remove-item]').click();
   await sleep(200);
-  assert(!doc4.querySelector('#gc-unfile'), '待发送可取消');
+  assert(!doc4.querySelector('[data-remove-item]'), '待发送可逐个移除');
   w4.close();
 }
 
@@ -815,6 +815,516 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   await sleep(250);
   assert(doc.querySelectorAll('.gc-member-row').length === 2 && !doc.querySelector('.gc-member-actions') && !doc.querySelector('[data-rename]'), '房间设置共用成员行且无操作区/改名');
   w.close();
+}
+
+// ---- v17 多附件（方案 §7.2 client/bundle 矩阵） ----
+async function makeWin17(handler, opts = {}) {
+  const d = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>',
+    { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true,
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
+  const w = d.window, doc = w.document;
+  const dataX = structuredClone(data);
+  if (opts.messages) {
+    dataX.getmessages = { messages: opts.messages };
+    dataX.getcachedbootstrap.recent = { lobby: opts.messages, room2: [] };
+  }
+  dataX.getbootstrap = { ...structuredClone(dataX.getcachedbootstrap), cached: false };
+  const calls17 = [];
+  const revoked = []; let urlSeq = 0;
+  try {
+    w.URL.createObjectURL = () => 'blob:mock-' + (++urlSeq);
+    w.URL.revokeObjectURL = (u) => revoked.push(u);
+  } catch (e) {
+    Object.defineProperty(w.URL, 'createObjectURL', { value: () => 'blob:mock-' + (++urlSeq) });
+    Object.defineProperty(w.URL, 'revokeObjectURL', { value: (u) => revoked.push(u) });
+  }
+  let ioInstance = null;
+  if (opts.lazy) {
+    w.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; this.els = []; ioInstance = this; }
+      observe(el) { this.els.push(el); }
+      unobserve(el) { this.els = this.els.filter((x) => x !== el); }
+      disconnect() {}
+    };
+  }
+  w.__GC_BRIDGE__ = {
+    async call(action, args) {
+      calls17.push([action, args]);
+      const r = handler ? await handler(action, args) : undefined;
+      if (r !== undefined) return r;
+      if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: [] });
+      return Promise.resolve(structuredClone(dataX[action] ?? {}));
+    },
+    confirmSensitive() { return Promise.resolve({ cancelled: true }); },
+  };
+  w.eval(bundle);
+  const cfg = w.__GC_TEST__.uploadConfig;
+  cfg.retryDelays = [10, 20, 40];
+  cfg.sendRetryDelays = [10, 20];
+  await sleep(300);
+  return { d, w, doc, calls17, revoked,
+    io: () => ioInstance,
+    byAction: (a) => calls17.filter(([x]) => x === a).map(([, args]) => args) };
+}
+const until17 = async (cond, msg, timeout = 8000) => {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > timeout) { assert(false, msg + '（超时）'); }
+    await sleep(20);
+  }
+  assert(true, msg);
+};
+const openLobby17 = async (h) => { h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350); };
+const select17 = (h, files) => {
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: files, configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+};
+const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { type });
+
+// 多选/上限 9/无效跳过不占名额/逐项提示/单键 dataBase64/逐个移除
+{
+  let initSeq = 0;
+  const h = await makeWin17((action) => {
+    if (action === 'initupload') return { file_id: 'up' + (++initSeq), chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    return undefined;
+  });
+  await openLobby17(h);
+  const files = [
+    mkFile17(h, 'a.heic', 'xx', 'image/heic'),
+    mkFile17(h, 'empty.txt', '', 'text/plain'),
+    mkFile17(h, 'big.txt', 'x'.repeat(21 * 1024 * 1024), 'text/plain'),
+    mkFile17(h, 'x.exe', 'xx', 'application/x-msdownload'),
+    ...Array.from({ length: 11 }, (_, i) => mkFile17(h, 'f' + i + '.txt', 'hello' + i, 'text/plain')),
+  ];
+  select17(h, files);
+  await until17(() => h.doc.querySelectorAll('.gc-pendingitem').length === 9, '多选：无效跳过不占名额，有效项填满 9 个');
+  const html17 = h.doc.getElementById('gc-root').innerHTML;
+  assert(html17.includes('HEIC') && html17.includes('空文件') && html17.includes('20 MB') && html17.includes('类型不支持'),
+    '多选：无效项逐项提示原因');
+  assert(html17.includes('一次最多 9 个，已加入前 9 个'), '多选：超 9 提示不加入');
+  await until17(() => [...h.doc.querySelectorAll('.gc-pendingstate')].every((e) => e.textContent.includes('待发送')),
+    '多选：9 项全部上传 ready');
+  const chunks = h.byAction('uploadchunk');
+  assert(chunks.length === 9 && chunks.every((c) => c.dataBase64 && !('data_base64' in c)),
+    '上传：uploadchunk 只留 dataBase64 单份大字段');
+  assert(h.byAction('initupload').length === 9, '上传：每项独立 init（新选择新 file_id）');
+  h.doc.querySelector('[data-remove-item]').click();
+  await sleep(100);
+  assert(h.doc.querySelectorAll('.gc-pendingitem').length === 8, '待发送条：逐个移除');
+  h.w.close();
+}
+// 300KB 确定性指标：init+1 片+complete=3 次调用，载荷 ≤1.4 倍
+{
+  const h = await makeWin17((action) => {
+    if (action === 'initupload') return { file_id: 'big1', chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'a.txt', 'x'.repeat(300 * 1024), 'text/plain')]);
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'), '300KB 上传 ready');
+  const upCalls = h.calls17.filter(([a]) => ['initupload', 'uploadchunk', 'completeupload'].includes(a));
+  assert(upCalls.length === 3, '300KB：bridge 调用 = 3（init+1片+complete）');
+  const b64len = h.byAction('uploadchunk')[0].dataBase64.length;
+  assert(b64len <= 300 * 1024 * 1.4, '300KB：总载荷 ≤ 文件 1.4 倍（base64 单份）');
+  h.w.close();
+}
+// 分片并发 3/文件并发 2/总在飞 ≤4
+{
+  let initSeq = 0, inFlight = 0, maxInFlight = 0;
+  const perFile = {}, perFileMax = {}, events = [];
+  const h = await makeWin17(async (action, args) => {
+    if (action === 'initupload') { events.push('init:' + args.name); return { file_id: 'cf' + (++initSeq), chunk_size: 2, chunk_count: 6 }; }
+    if (action === 'uploadchunk') {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      perFile[args.fileId] = (perFile[args.fileId] || 0) + 1;
+      perFileMax[args.fileId] = Math.max(perFileMax[args.fileId] || 0, perFile[args.fileId]);
+      await sleep(40);
+      inFlight--; perFile[args.fileId]--;
+      return {};
+    }
+    if (action === 'completeupload') { events.push('complete:' + args.fileId); return {}; }
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [0, 1, 2].map((i) => mkFile17(h, 'c' + i + '.txt', '0123456789ab', 'text/plain')));
+  await until17(() => [...h.doc.querySelectorAll('.gc-pendingstate')].length === 3 &&
+    [...h.doc.querySelectorAll('.gc-pendingstate')].every((e) => e.textContent.includes('待发送')),
+    '并发：3 文件全部 ready');
+  assert(maxInFlight <= 4 && maxInFlight >= 3, '并发：总在飞 ≤4 且确有并行（max=' + maxInFlight + '）');
+  assert(Object.values(perFileMax).every((n) => n <= 3), '并发：单文件分片并发 ≤3');
+  const thirdInit = events.findIndex((e) => e === 'init:c2.txt');
+  const firstComplete = events.findIndex((e) => e.startsWith('complete:'));
+  assert(thirdInit > firstComplete && firstComplete >= 0, '并发：文件并发 2（第三个文件等首个完成才 init）');
+  h.w.close();
+}
+// 429 Retry-After 退避不计失败次数
+{
+  const attempts = {};
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'r1', chunk_size: 2, chunk_count: 1 };
+    if (action === 'uploadchunk') {
+      attempts[args.index] = (attempts[args.index] || 0) + 1;
+      const n = attempts[args.index];
+      if (n <= 2) { const e = new Error('429 Too Many Requests'); e.retryAfter = 0.01; return Promise.reject(e); }
+      if (n <= 5) return Promise.reject(new Error('抖动'));
+      return {};
+    }
+    if (action === 'completeupload') return {};
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'r.txt', 'ab', 'text/plain')]);
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '429：退避后最终成功（2 次 429 + 3 次普通失败仍未超限）');
+  assert(attempts[0] === 6, '429：不计入失败重试次数上限（共 6 次尝试）');
+  h.w.close();
+}
+// 单项失败重试经 received_chunks 只补缺片；恢复字段缺失降级整文件重传
+{
+  let phase = 1;
+  const chunkLog = [];
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'up-' + args.name, chunk_size: 2, chunk_count: 3 };
+    if (action === 'uploadchunk') {
+      chunkLog.push([phase, args.fileId, args.index]);
+      if (phase === 1 && args.index === 2) return Promise.reject(new Error('断网'));
+      if (phase === 3 && args.index === 1) return Promise.reject(new Error('断网'));
+      return {};
+    }
+    if (action === 'getfilemeta') {
+      if (args.fileId === 'up-a.txt')
+        return { status: 'uploading', received_chunks: [0, 1], chunk_size: 2 };
+      return {}; /* 旧薄壳：恢复字段缺失 */
+    }
+    if (action === 'completeupload') return {};
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'a.txt', '012345', 'text/plain')]);
+  await until17(() => !!h.doc.querySelector('[data-retry-item]'), '单项失败：标记 failed 可单独重试');
+  phase = 2;
+  h.doc.querySelector('[data-retry-item]').click();
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'), '恢复：补缺片后 ready');
+  const phase2 = chunkLog.filter(([p]) => p === 2).map(([, , i]) => i);
+  assert(JSON.stringify(phase2) === '[2]', '恢复：只补缺片 idx=2（已收 0,1 不重传）');
+  phase = 3;
+  select17(h, [mkFile17(h, 'b.txt', '012345', 'text/plain')]);
+  await until17(() => !!h.doc.querySelector('[data-retry-item]'), '降级：第二项失败可重试');
+  phase = 4;
+  h.doc.querySelector('[data-retry-item]').click();
+  await until17(() => [...h.doc.querySelectorAll('.gc-pendingstate')].every((e) => e.textContent.includes('待发送')),
+    '降级：恢复字段缺失整文件重传后 ready（不报错卡死）');
+  const phase4 = chunkLog.filter(([p, f]) => p === 4 && f === 'up-b.txt').map(([, , i]) => i).sort();
+  assert(JSON.stringify(phase4) === '[0,1,2]', '降级：整文件重传全部 3 片');
+  h.w.close();
+}
+// 移除取消调度：迟到完成不复活
+{
+  let chunkCalls = 0;
+  const h = await makeWin17(async (action) => {
+    if (action === 'initupload') return { file_id: 'rm1', chunk_size: 2, chunk_count: 10 };
+    if (action === 'uploadchunk') { chunkCalls++; await sleep(60); return {}; }
+    if (action === 'completeupload') return {};
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'rm.txt', '0123456789abcdefghij', 'text/plain')]);
+  await until17(() => chunkCalls >= 3, '移除：分片已在飞');
+  h.doc.querySelector('[data-remove-item]').click();
+  await sleep(350);
+  assert(chunkCalls === 3, '移除：未发分片不再发（在飞 3 片迟到完成不复活）');
+  assert(!h.doc.querySelector('.gc-pendingitem') && h.byAction('completeupload').length === 0,
+    '移除：待发送条清空且不 complete');
+  h.w.close();
+}
+// previewUrl objectURL 生命周期：移除/发送成功 revoke
+{
+  let initSeq = 0;
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'img' + (++initSeq), chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    if (action === 'sendmessage')
+      return { id: 601, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        file_id: args.fileIds[0], attachments: args.fileIds.map((f, i) => ({ file_id: f, position: i, name: 'x.png', mime: 'image/png', size: 2 })),
+        created_at: now };
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'a.png', 'aa', 'image/png'), mkFile17(h, 'b.png', 'bb', 'image/png')]);
+  await until17(() => h.doc.querySelectorAll('.gc-pendingitem img').length === 2, '预览：图片缩略图 objectURL 显示');
+  await until17(() => [...h.doc.querySelectorAll('.gc-pendingstate')].every((e) => e.textContent.includes('待发送')), '预览：两图 ready');
+  h.doc.querySelector('[data-remove-item]').click();
+  await sleep(100);
+  assert(h.revoked.includes('blob:mock-1'), '预览：移除该项 revoke 其 objectURL');
+  const ta = h.doc.querySelector('#gc-text'); ta.value = 'hi';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !h.doc.querySelector('.gc-pendingitem'), '发送成功：待发送条清空');
+  assert(h.revoked.includes('blob:mock-2'), '预览：发送成功 revoke objectURL');
+  const sendArgs = h.byAction('sendmessage')[0];
+  assert(JSON.stringify(sendArgs.fileIds) === '["img2"]' && sendArgs.fileId === 'img2',
+    '发送：双发 fileId（首附件）+ fileIds（全量）');
+  assert(ta.value === '', '发送成功：草稿清空');
+  h.w.close();
+}
+// 键盘三按钮 pointerdown 保焦 + click 触发只发一次
+{
+  const h = await makeWin17((action, args) => {
+    if (action === 'sendmessage')
+      return { id: 602, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [], attachments: [], created_at: now };
+    return undefined;
+  });
+  await openLobby17(h);
+  const ta = h.doc.querySelector('#gc-text');
+  ta.value = '键盘发送'; ta.focus();
+  for (const sel of ['#gc-send', '#gc-at', '#gc-attach']) {
+    const ev = new h.w.MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+    h.doc.querySelector(sel).dispatchEvent(ev);
+    assert(ev.defaultPrevented, '键盘：' + sel + ' pointerdown preventDefault 保焦');
+    assert(h.doc.activeElement === ta, '键盘：' + sel + ' pointerdown 不使 textarea 失焦');
+  }
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => h.byAction('sendmessage').length === 1 && !h.doc.querySelector('#gc-send').disabled, '键盘：pointerdown+click 只发送一次且成功后解锁');
+  h.doc.querySelector('#gc-at').click();
+  await sleep(150);
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('@ 谁'), '键盘：@ 首次点击打开成员选择器');
+  h.doc.querySelector('.gc-mask').dispatchEvent(new h.w.MouseEvent('click', { bubbles: true }));
+  await sleep(100);
+  let fileClicks = 0;
+  h.doc.querySelector('#gc-file').click = () => fileClicks++;
+  h.doc.querySelector('#gc-attach').click();
+  assert(fileClicks === 1, '键盘：附件首次点击打开文件选择器');
+  h.w.close();
+}
+// 发送等待锁定 + A 房 sending 时 B 房可编辑发送 + 等待失败中止恢复 + client_msg_id 复用
+{
+  let chunkPhase = 'gate', gateReject = null, sendPhase = 'ok';
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'w1', chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk') {
+      if (chunkPhase === 'gate') return new Promise((_, rej) => { gateReject = rej; });
+      if (chunkPhase === 'fail') return Promise.reject(new Error('断网'));
+      return {};
+    }
+    if (action === 'getfilemeta') return { status: 'uploading', received_chunks: [], chunk_size: 524288 };
+    if (action === 'completeupload') return {};
+    if (action === 'sendmessage') {
+      if (args.roomId === 'lobby' && sendPhase === '422') {
+        const e = new Error('422 附件冲突'); e.status = 422; return Promise.reject(e);
+      }
+      return { id: 700 + h.byAction('sendmessage').length, room_id: args.roomId, sender_id: 'owner-james',
+        text: args.text, mentions: [], file_id: (args.fileIds || [])[0] || null,
+        attachments: (args.fileIds || []).map((f, i) => ({ file_id: f, position: i, name: 'w.txt', mime: 'text/plain', size: 2 })),
+        created_at: now };
+    }
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'w.txt', 'ww', 'text/plain')]);
+  await sleep(200);
+  const ta = h.doc.querySelector('#gc-text'); ta.value = '等附件';
+  h.doc.querySelector('#gc-send').click();
+  await sleep(150);
+  assert(ta.readOnly && h.doc.querySelector('#gc-send').disabled, '发送等待：快照锁定输入区');
+  assert(h.doc.querySelector('#gc-send').textContent.includes('等待上传'), '发送等待：按钮显示等待上传进度');
+  assert(h.byAction('sendmessage').length === 0, '发送等待：附件未 ready 不发请求（等待而非拒绝）');
+  // 切 B 房：不受 A 房 sending 影响
+  h.doc.querySelector('#gc-back').click(); await sleep(300);
+  h.doc.querySelector('[data-room="room2"]').click(); await sleep(400);
+  const taB = h.doc.querySelector('#gc-text');
+  assert(!taB.readOnly && !h.doc.querySelector('#gc-send').disabled, '房间隔离：A 房 sending 时 B 房可编辑');
+  taB.value = 'B 房消息';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => h.byAction('sendmessage').some((a) => a.roomId === 'room2'), '房间隔离：B 房可正常发送');
+  h.doc.querySelector('#gc-back').click(); await sleep(300);
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(400);
+  const taA = h.doc.querySelector('#gc-text');
+  assert(taA.readOnly && taA.value === '等附件', '切房不丢：回 A 房仍锁定且草稿保留');
+  assert(h.doc.querySelectorAll('.gc-pendingitem').length === 1, '切房不丢：待发送项保留');
+  // 等待中附件失败 → 中止恢复
+  chunkPhase = 'fail'; gateReject(new Error('断网'));
+  await until17(() => !h.doc.querySelector('#gc-text').readOnly, '等待失败：中止发送解除锁定');
+  assert(h.doc.querySelector('#gc-text').value === '等附件', '等待失败：文字草稿保留');
+  assert(!!h.doc.querySelector('[data-retry-item]'), '等待失败：失败项标红可单独重试');
+  chunkPhase = 'ok';
+  h.doc.querySelector('[data-retry-item]').click();
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'), '等待失败：单项重试后 ready');
+  sendPhase = '422';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => h.byAction('sendmessage').filter((a) => a.roomId === 'lobby').length === 1 &&
+    !h.doc.querySelector('#gc-send').disabled, '确定性拒绝：解除锁定保留草稿附件');
+  sendPhase = 'ok';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !h.doc.querySelector('.gc-pendingitem'), '重发成功：待发送清空');
+  const lobbySends = h.byAction('sendmessage').filter((a) => a.roomId === 'lobby');
+  assert(lobbySends.length === 2 && lobbySends[0].clientMsgId === lobbySends[1].clientMsgId,
+    'client_msg_id：同一发送意图稳定复用');
+  assert(JSON.stringify(lobbySends[1].fileIds) === '["w1"]' && lobbySends[1].fileId === 'w1',
+    '发送：fileIds 按快照顺序、fileId 为首附件');
+  h.w.close();
+}
+// 响应丢失同 id 重试不重复
+{
+  let sendCalls = 0;
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'lost1', chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    if (action === 'sendmessage') {
+      sendCalls++;
+      if (sendCalls === 1) return Promise.reject(new Error('network down'));
+      return { id: 801, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        file_id: 'lost1', attachments: [{ file_id: 'lost1', position: 0, name: 'l.txt', mime: 'text/plain', size: 2 }],
+        created_at: now };
+    }
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'l.txt', 'll', 'text/plain')]);
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'), '响应丢失：附件 ready');
+  h.doc.querySelector('#gc-text').value = '丢响应';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !h.doc.querySelector('.gc-pendingitem'), '响应丢失：重试后发送成功清空');
+  const sends = h.byAction('sendmessage');
+  assert(sends.length === 2 && sends[0].clientMsgId === sends[1].clientMsgId,
+    '响应丢失：同 client_msg_id 重试');
+  assert(h.doc.querySelectorAll('[data-mid="801"]').length === 1, '响应丢失：消息只出现一次');
+  h.w.close();
+}
+// 结果不确定锁定对账：确认未落库后解锁、新 id 重发
+{
+  let sendPhase = 'down';
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'u1', chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    if (action === 'sendmessage') {
+      if (sendPhase === 'down') return Promise.reject(new Error('network down'));
+      return { id: 802, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        file_id: 'u1', attachments: [{ file_id: 'u1', position: 0, name: 'u.txt', mime: 'text/plain', size: 2 }],
+        created_at: now };
+    }
+    if (action === 'getmessages' && !args.afterId) return { messages: [] };
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'u.txt', 'uu', 'text/plain')]);
+  await until17(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'), '不确定：附件 ready');
+  const ta = h.doc.querySelector('#gc-text'); ta.value = '不确定';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !!h.doc.querySelector('#gc-reconcile'), '不确定：重试耗尽保持锁定并提示确认中');
+  assert(ta.readOnly && h.doc.getElementById('gc-root').innerHTML.includes('发送结果确认中'),
+    '不确定：锁定对账不直接解锁编辑');
+  const firstId = h.byAction('sendmessage')[0].clientMsgId;
+  h.doc.querySelector('#gc-reconcile').click();
+  await until17(() => !h.doc.querySelector('#gc-text').readOnly, '对账：刷新确认未落库后解锁');
+  assert(h.doc.querySelector('#gc-text').value === '不确定' && h.doc.querySelectorAll('.gc-pendingitem').length === 1,
+    '对账：草稿与附件保留');
+  sendPhase = 'ok';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !h.doc.querySelector('.gc-pendingitem'), '对账后重发成功');
+  const sends = h.byAction('sendmessage');
+  assert(sends[sends.length - 1].clientMsgId !== firstId, '对账：确认未落库后编辑重发用新 client_msg_id');
+  h.w.close();
+}
+// 旧薄壳丢弃 fileIds：检出不一致、提示、保留未落库项、文字草稿清空
+{
+  let initSeq = 0, sendCalls = 0;
+  const h = await makeWin17((action, args) => {
+    if (action === 'initupload') return { file_id: 'm' + (++initSeq), chunk_size: 524288, chunk_count: 1 };
+    if (action === 'uploadchunk' || action === 'completeupload') return {};
+    if (action === 'sendmessage') {
+      sendCalls++;
+      if (sendCalls === 1)
+        return { id: 803, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+          file_id: 'm1', attachments: [{ file_id: 'm1', position: 0, name: 'a.txt', mime: 'text/plain', size: 2 }],
+          created_at: now };
+      return { id: 804, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        file_id: 'm2', attachments: [{ file_id: 'm2', position: 0, name: 'b.txt', mime: 'text/plain', size: 2 }],
+        created_at: now };
+    }
+    return undefined;
+  });
+  await openLobby17(h);
+  select17(h, [mkFile17(h, 'a.txt', 'aa', 'text/plain'), mkFile17(h, 'b.txt', 'bb', 'text/plain')]);
+  await until17(() => [...h.doc.querySelectorAll('.gc-pendingstate')].every((e) => e.textContent.includes('待发送')),
+    '旧薄壳：两附件 ready');
+  const ta = h.doc.querySelector('#gc-text'); ta.value = '两附件';
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => h.doc.querySelectorAll('.gc-pendingitem').length === 1, '旧薄壳：保留未落库待发送项不静默清空');
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('附件未全部发出（已发 1/共 2）'),
+    '旧薄壳：明确提示未全部发出');
+  assert(h.doc.querySelector('.gc-pendingname').textContent === 'b.txt', '旧薄壳：保留的是未落库的 b.txt');
+  assert(ta.value === '', '旧薄壳：文字已随落库消息发出，草稿清空防重发重复文字');
+  const firstId = h.byAction('sendmessage')[0].clientMsgId;
+  h.doc.querySelector('#gc-send').click();
+  await until17(() => !h.doc.querySelector('.gc-pendingitem'), '旧薄壳：重发剩余附件成功');
+  const sends = h.byAction('sendmessage');
+  assert(JSON.stringify(sends[1].fileIds) === '["m2"]' && sends[1].text === '' &&
+    sends[1].clientMsgId !== firstId, '旧薄壳：下一次新 id 只发剩余附件且不重复文字');
+  h.w.close();
+}
+// 接收渲染：9 附件图+文件混排保序/懒加载/单项失败重试/逐个预览/meta 消除
+{
+  const atts = [];
+  for (let i = 0; i < 9; i++) {
+    atts.push(i === 1
+      ? { file_id: 'att1', position: 1, name: 'doc.pdf', mime: 'application/pdf', size: 2048 }
+      : { file_id: 'att' + i, position: i, name: 'img' + i + '.png', mime: 'image/png', size: 1024 });
+  }
+  const shuffled = [...atts].reverse();
+  const getCounts = {};
+  const h = await makeWin17((action, args) => {
+    if (action === 'getfile') {
+      getCounts[args.fileId] = (getCounts[args.fileId] || 0) + 1;
+      if (args.fileId === 'att1' && getCounts.att1 === 1) return {};
+      const pos = args.fileId.slice(3);
+      return { dataUrl: args.fileId === 'att1' ? 'data:application/pdf;base64,AA==' : 'data:image/png;base64,IMG' + pos };
+    }
+    return undefined;
+  }, { lazy: true, messages: [
+    { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '九附件',
+      mentions: [], file_id: 'att0', attachments: shuffled, created_at: now },
+  ] });
+  await openLobby17(h);
+  const boxes = () => [...h.doc.querySelectorAll('[data-file]')];
+  assert(boxes().length === 9, '接收：9 附件全部渲染');
+  assert(JSON.stringify(boxes().map((b) => b.getAttribute('data-file'))) ===
+    JSON.stringify(atts.map((a) => a.file_id)), '接收：图+文件混排按 position 保序不重排');
+  assert(h.byAction('getfile').length === 0, '接收：缩略图懒加载，进入视口前不拉 getfile');
+  assert(h.doc.querySelectorAll('.gc-imgph').length === 8, '接收：图片占位尺寸先行');
+  assert(boxes()[1].innerHTML.includes('doc.pdf') && boxes()[1].innerHTML.includes('2.0 KB'),
+    '接收：文件图标+文件名+大小（用 attachments 元素 meta）');
+  const io = h.io();
+  io.cb(io.els.map((el) => ({ target: el, isIntersecting: true })));
+  await until17(() => h.doc.querySelectorAll('[data-file] img').length === 8, '接收：进入视口后 8 图加载');
+  assert(h.byAction('getfilemeta').length === 0, '接收：meta 调用消除（不逐附件 getfilemeta）');
+  assert(!!boxes()[1].querySelector('[data-file-retry]'), '接收：单项加载失败显重试钮');
+  boxes()[1].click();
+  await until17(() => boxes()[1].innerHTML.includes('点开查看'), '接收：单项重试成功');
+  assert(getCounts.att1 === 2 && getCounts.att0 === 1, '接收：重试只重拉该项，不影响其他附件');
+  boxes()[2].querySelector('img').click();
+  await sleep(100);
+  const previewImg = h.doc.querySelector('.gc-preview img');
+  assert(previewImg && previewImg.getAttribute('src') === 'data:image/png;base64,IMG2',
+    '接收：图片逐个预览大图');
+  h.doc.querySelector('.gc-preview').click();
+  h.w.close();
+}
+// 旧单附件同路径渲染
+{
+  const h = await makeWin17((action) => {
+    if (action === 'getfilemeta') return { name: 'old.png', mime: 'image/png', size: 10 };
+    if (action === 'getfile') return { dataUrl: 'data:image/png;base64,OLD' };
+    return undefined;
+  }, { messages: [
+    { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '',
+      mentions: [], file_id: 'old1', created_at: now },
+  ] });
+  await openLobby17(h);
+  await until17(() => !!h.doc.querySelector('[data-file="old1"] img'), '旧单附件：同一渲染路径显示图片');
+  assert(h.byAction('getfilemeta').length === 1, '旧单附件：无 attachments 元素时补一次 meta');
+  h.w.close();
 }
 
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');

@@ -1,9 +1,9 @@
-/* 多 Muse 群聊界面 bundle v16 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v17 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 16;
+  var BUNDLE_VERSION = 17;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -161,7 +161,12 @@
     return out;
   }
   var applyViewportCalls = 0;
-  window.__GC_TEST__ = { viewportDerive: viewportDerive, menuPos: menuPos, mentionAt: mentionAt,
+  /* 多附件上传调度参数（方案 §4.3/§4.4）：文件并发 2、单文件分片并发 3、
+     总在飞 ≤4、512KB 片超时 30s、失败退避指数+抖动、429 按 Retry-After。 */
+  var UP = { maxPending: 9, fileConcurrency: 2, chunkConcurrency: 3, maxInFlight: 4,
+    chunkTimeoutMs: 30000, callTimeoutMs: 30000, retryDelays: [1000, 2000, 4000],
+    sendRetryDelays: [1000, 2000] };
+  window.__GC_TEST__ = { viewportDerive: viewportDerive, menuPos: menuPos, mentionAt: mentionAt, uploadConfig: UP,
     enterShouldSend: enterShouldSend, mimeFromName: mimeFromName, compressionPlan: compressionPlan, sha256Pure: sha256Pure,
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
     measureSafeArea: measureSafeArea, applyViewport: applyViewport,
@@ -255,12 +260,13 @@
     view: 'home', status: null, rooms: [], previews: {}, members: [],
     roomId: null, messages: [], personas: [], replyTo: null,
     mentions: {}, /* identityId -> displayName */
-    pendingFile: null, pendingByRoom: {}, /* 按房间保留待发送 */
-    upload: null, /* {name,percent,failed,file} */
+    pendingByRoom: {}, /* roomId -> 待发送项数组（多附件登记表，切房不丢） */
+    sendingByRoom: {}, /* roomId -> 发送状态机（按房间隔离锁定） */
+    sendIntentByRoom: {}, /* roomId -> 未完成发送意图的 client_msg_id（稳定复用） */
     recent: {}, /* roomId -> 最新约30条消息（bootstrap 预取，进房间秒显） */
     personasByRoom: {}, /* roomId -> personas（bootstrap 附带时） */
     bootstrapAt: null, noBootstrap: false, /* 旧薄壳无 bootstrap action 时回退旧链 */
-    newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null, sending: false,
+    newCount: 0, loadingOlder: false, noOlder: false, pollTimer: null,
     selecting: false, selected: {}, /* 管理员多选删除：messageId -> 1 */
     externalModels: [], /* bootstrap 附带：本房间已开启的外部模型（可见） */
     extAdmin: null /* 管理员配置列表（getexternalmodels），null=未加载 */
@@ -421,9 +427,25 @@
     '.gc-preview{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center}',
     '.gc-preview img{max-width:100%;max-height:100%;object-fit:contain}',
     '.gc-attachbar img{width:44px;height:44px;object-fit:cover;border-radius:6px;cursor:pointer;flex:none}',
+    '.gc-pendingstrip{display:flex;gap:8px;overflow-x:auto;padding:2px 0 8px;scrollbar-width:none}',
+    '.gc-pendingstrip::-webkit-scrollbar{display:none}',
+    '.gc-pendingitem{flex:none;width:78px;background:#fff;border-radius:8px;padding:6px;font-size:11px;color:#666;position:relative}',
+    '.gc-pendingitem img{width:66px;height:56px;object-fit:cover;border-radius:6px;display:block;cursor:pointer}',
+    '.gc-pendingitem .ic{font-size:30px;line-height:56px;text-align:center;display:block}',
+    '.gc-pendingname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}',
+    '.gc-pendingstate{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#999}',
+    '.gc-pendingitem.failed .gc-pendingstate{color:#fa5151}',
+    '.gc-pendingbar{height:4px;background:#e5e5e5;border-radius:2px;overflow:hidden;margin-top:4px}',
+    '.gc-pendingbar i{display:block;height:100%;background:#07c160;transition:width .2s}',
+    '.gc-pendingdel{position:absolute;top:2px;right:2px;width:24px;height:24px;border:0;border-radius:50%;background:rgba(0,0,0,.45);color:#fff;font-size:13px;line-height:24px;padding:0;cursor:pointer}',
+    '.gc-pendingretry{display:block;width:100%;margin-top:4px;border:0;border-radius:6px;background:#f0f0f0;color:#111;font-size:12px;padding:5px 0;cursor:pointer}',
+    '.gc-filebox{margin:4px 0}',
+    '.gc-imgph{min-height:140px;min-width:180px;background:rgba(0,0,0,.06);border-radius:6px;display:flex;align-items:center;justify-content:center;color:#999;font-size:13px}',
+    '.gc-bubble img{max-height:300px;object-fit:contain}',
+    '.gc-fileretry{border:0;border-radius:6px;background:rgba(0,0,0,.06);color:inherit;font-size:13px;padding:5px 12px;cursor:pointer;margin-top:4px}',
     '.gc-bubble.gc-pressing{user-select:none;-webkit-user-select:none}',
     '.gc-row.gc-switchrow{cursor:pointer;min-height:56px}',
-    '@media (prefers-color-scheme:dark){#gc-root{background:#111;color:#eee}.gc-bar,.gc-inputbar{background:#1c1c1c;border-color:#333}.gc-room,.gc-sec,.gc-bubble,.gc-sheet,.gc-input,.gc-textarea,.gc-inputrow textarea,.gc-replybar,.gc-attachbar,.gc-newbtn{background:#232323;color:#eee}.gc-room,.gc-row{border-color:#2c2c2c}.gc-input,.gc-textarea{border-color:#3a3a3a}.gc-msg.me .gc-bubble{background:#2f6b3a}.gc-menuitem{color:#eee}.gc-btn.ghost{background:#333;color:#eee}.gc-selectbar{background:#1c1c1c;border-color:#333;color:#eee}.gc-quote{background:rgba(255,255,255,.08);color:#bbb;border-color:#555}.gc-sender,.gc-sub,.gc-sec-t{color:#999}.gc-toast{background:rgba(60,60,60,.95)}.gc-msgmenu{background:#2a2a2a}.gc-msgmenu button{color:#eee}.gc-menuitem:active{background:#333}}'
+    '@media (prefers-color-scheme:dark){#gc-root{background:#111;color:#eee}.gc-bar,.gc-inputbar{background:#1c1c1c;border-color:#333}.gc-room,.gc-sec,.gc-bubble,.gc-sheet,.gc-input,.gc-textarea,.gc-inputrow textarea,.gc-replybar,.gc-attachbar,.gc-newbtn{background:#232323;color:#eee}.gc-room,.gc-row{border-color:#2c2c2c}.gc-input,.gc-textarea{border-color:#3a3a3a}.gc-pendingitem{background:#232323;color:#ccc}.gc-msg.me .gc-bubble{background:#2f6b3a}.gc-menuitem{color:#eee}.gc-btn.ghost{background:#333;color:#eee}.gc-selectbar{background:#1c1c1c;border-color:#333;color:#eee}.gc-quote{background:rgba(255,255,255,.08);color:#bbb;border-color:#555}.gc-sender,.gc-sub,.gc-sec-t{color:#999}.gc-toast{background:rgba(60,60,60,.95)}.gc-msgmenu{background:#2a2a2a}.gc-msgmenu button{color:#eee}.gc-menuitem:active{background:#333}}'
   ].join('\n');
   var styleEl = document.createElement('style'); styleEl.textContent = css; document.head.appendChild(styleEl);
 
@@ -956,7 +978,7 @@
 
   /* ---------- 房间聊天 ---------- */
   function openRoom(roomId) {
-    S.roomId = roomId; S.replyTo = null; S.mentions = {}; S.pendingFile = S.pendingByRoom[roomId] || null; S.upload = null; S.newCount = 0; S.noOlder = false; S.selecting = false; S.selected = {};
+    S.roomId = roomId; S.replyTo = null; S.mentions = {}; S.newCount = 0; S.noOlder = false; S.selecting = false; S.selected = {};
     S.personas = S.personasByRoom[roomId] || [];
     var cached = (S.recent[roomId] || []).slice();
     S.messages = cached;
@@ -1063,7 +1085,7 @@
       '<button class="gc-iconbtn" id="gc-attach" title="附件" aria-label="附件">' +
       '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>' +
       '<button class="gc-btn gc-sendbtn" id="gc-send">发送</button></div>' +
-      '<input type="file" id="gc-file" style="display:none" accept="image/png,image/jpeg,image/gif,image/webp,image/heic,image/heif,.heic,.heif,.pdf,.txt,.md,.zip"></div>';
+      '<input type="file" id="gc-file" style="display:none" multiple accept="image/png,image/jpeg,image/gif,image/webp,image/heic,image/heif,.heic,.heif,.pdf,.txt,.md,.zip"></div>';
     var ta = root.querySelector('#gc-text');
     ta.value = draftText(S.roomId);
     restoreDraftMentions();
@@ -1080,11 +1102,22 @@
     });
     root.querySelector('#gc-back').onclick = refreshHome;
     root.querySelector('#gc-roomset').onclick = renderRoomSettings;
+    /* 键盘修复（方案 §6）：发送/@/附件三按钮 pointerdown preventDefault 保焦
+       （防 textarea 失焦→键盘收起→输入栏位移→click 落空），动作仍走 click
+       （保留滑出取消与键盘/辅助技术路径、防双发）。 */
+    ['#gc-at', '#gc-send', '#gc-attach'].forEach(function (sel) {
+      root.querySelector(sel).addEventListener('pointerdown', function (e) { e.preventDefault(); });
+    });
     root.querySelector('#gc-at').onclick = function () { openAtPicker(false); };
     root.querySelector('#gc-send').onclick = sendCurrent;
     var fileInput = root.querySelector('#gc-file');
     root.querySelector('#gc-attach').onclick = function () { fileInput.click(); };
-    fileInput.onchange = function () { if (fileInput.files[0]) uploadFile(fileInput.files[0]); fileInput.value = ''; };
+    fileInput.onchange = function () {
+      var files = Array.prototype.slice.call(fileInput.files || []);
+      fileInput.value = '';
+      if (files.length) addFiles(files, S.roomId);
+      var t = root.querySelector('#gc-text'); if (t) t.focus(); /* 返回后焦点回输入框 */
+    };
     root.querySelector('#gc-newbtn').onclick = function () { S.newCount = 0; renderMessages(true); markRead(); };
     root.querySelector('#gc-selcancel').onclick = function () { exitSelect(); };
     root.querySelector('#gc-seldel').onclick = function () {
@@ -1097,7 +1130,7 @@
       if (box.scrollTop < 60) loadOlder();
       if (box.scrollHeight - box.scrollTop - box.clientHeight < 60 && S.newCount) { S.newCount = 0; updateNewBtn(); markRead(); }
     });
-    renderBars();
+    refreshComposer();
   }
   function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 110) + 'px'; }
   function updateNewBtn() {
@@ -1105,25 +1138,104 @@
     b.style.display = S.newCount ? '' : 'none';
     b.textContent = S.newCount + ' 条新消息 ↓';
   }
+  function pendingItems(roomId) { return S.pendingByRoom[roomId] || []; }
+  function itemPercent(item) {
+    if (item.state === 'ready') return 100;
+    var total = item.size || 0;
+    return total ? Math.min(100, Math.floor((item.confirmedBytes || 0) / total * 100)) : 0;
+  }
+  function itemStateText(item) {
+    if (item.state === 'ready') return '待发送 · ' + fmtSize(item.size);
+    if (item.state === 'failed') return '上传失败';
+    if (item.state === 'preparing') return '准备中…';
+    return '上传中 ' + itemPercent(item) + '%';
+  }
+  /* 待发送缩略图条 + 发送状态条；只渲染当前房间，登记表按房间隔离。 */
   function renderBars() {
     var bars = root.querySelector('#gc-bars'); if (!bars) return;
+    var roomId = S.roomId;
+    var locked = !!S.sendingByRoom[roomId];
     var html = '';
-    if (S.replyTo) html += '<div class="gc-replybar"><span>引用 ' + esc(displayName(S.replyTo.sender_id, S.replyTo.sender_display_name)) + '：' + esc(quoteText(S.replyTo.text || '[附件]')) + '</span><button class="gc-iconbtn" id="gc-unreply">✕</button></div>';
-    if (S.upload) {
-      html += '<div class="gc-attachbar"><span>' + esc(S.upload.name) + (S.upload.failed ? ' 上传失败' : ' 上传中 ' + S.upload.percent + '%') + '</span>' +
-        (S.upload.failed ? '<button class="gc-btn ghost" id="gc-retry">重发</button>' : '') +
-        '<button class="gc-iconbtn" id="gc-unupload">✕</button></div>' +
-        (S.upload.failed ? '' : '<div class="gc-progress"><i style="width:' + S.upload.percent + '%"></i></div>');
-    } else if (S.pendingFile) {
-      html += '<div class="gc-attachbar">' + (S.pendingFile.previewUrl ? '<img id="gc-pending-img" src="' + S.pendingFile.previewUrl + '" alt="待发送图片">' : '') +
-        '<span>📎 ' + esc(S.pendingFile.name) + '（' + fmtSize(S.pendingFile.size) + '）待发送，点发送发出</span><button class="gc-iconbtn" id="gc-unfile">✕</button></div>';
+    if (S.replyTo) html += '<div class="gc-replybar"><span>引用 ' + esc(displayName(S.replyTo.sender_id, S.replyTo.sender_display_name)) + '：' + esc(quoteText(S.replyTo.text || '[附件]')) + '</span>' +
+      (locked ? '' : '<button class="gc-iconbtn" id="gc-unreply">✕</button>') + '</div>';
+    var items = pendingItems(roomId);
+    if (items.length) {
+      html += '<div class="gc-pendingstrip">';
+      items.forEach(function (item) {
+        html += '<div class="gc-pendingitem' + (item.state === 'failed' ? ' failed' : '') + '" data-item="' + esc(item.itemId) + '">' +
+          (item.previewUrl ? '<img data-pending-img="' + esc(item.itemId) + '" src="' + esc(item.previewUrl) + '" alt="' + esc(item.name) + '">'
+            : '<span class="ic">' + (item.mime === 'application/pdf' ? '📕' : '📄') + '</span>') +
+          '<div class="gc-pendingname">' + esc(item.name) + '</div>' +
+          '<div class="gc-pendingstate">' + esc(itemStateText(item)) + '</div>' +
+          (item.state === 'uploading' || item.state === 'preparing'
+            ? '<div class="gc-pendingbar"><i style="width:' + itemPercent(item) + '%"></i></div>' : '') +
+          (item.state === 'failed' && !locked
+            ? '<button class="gc-pendingretry" data-retry-item="' + esc(item.itemId) + '">重试</button>' : '') +
+          (locked ? '' : '<button class="gc-pendingdel" data-remove-item="' + esc(item.itemId) + '" aria-label="移除附件">✕</button>') +
+          '</div>';
+      });
+      html += '</div>';
+    }
+    var st = S.sendingByRoom[roomId];
+    if (st && st.phase === 'uncertain') {
+      html += '<div class="gc-attachbar"><span>发送结果确认中，请勿重复发送</span>' +
+        '<button class="gc-btn ghost" id="gc-reconcile"' + (st.reconciling ? ' disabled' : '') + '>确认结果</button></div>';
+    } else if (st && st.phase === 'waiting') {
+      html += '<div class="gc-attachbar"><span>附件上传中，完成后自动发送…</span></div>' +
+        '<div class="gc-progress"><i style="width:' + snapshotPercent(st.snapshot) + '%"></i></div>';
     }
     bars.innerHTML = html;
-    var u = bars.querySelector('#gc-unreply'); if (u) u.onclick = function () { S.replyTo = null; renderBars(); };
-    var uf = bars.querySelector('#gc-unfile'); if (uf) uf.onclick = function () { S.pendingFile = null; delete S.pendingByRoom[S.roomId]; renderBars(); toast('已取消待发送'); };
-    var pi = bars.querySelector('#gc-pending-img'); if (pi) pi.onclick = function () { showPreview(S.pendingFile.previewUrl); };
-    var uu = bars.querySelector('#gc-unupload'); if (uu) uu.onclick = function () { S.upload = null; renderBars(); };
-    var rt = bars.querySelector('#gc-retry'); if (rt) rt.onclick = function () { var f = S.upload.file; S.upload = null; uploadFile(f); };
+    var u = bars.querySelector('#gc-unreply');
+    if (u) u.onclick = function () { S.replyTo = null; renderBars(); };
+    bars.querySelectorAll('[data-remove-item]').forEach(function (b) {
+      b.onclick = function () { removePendingItem(roomId, b.getAttribute('data-remove-item')); };
+    });
+    bars.querySelectorAll('[data-retry-item]').forEach(function (b) {
+      b.onclick = function () { retryPendingItem(roomId, b.getAttribute('data-retry-item')); };
+    });
+    bars.querySelectorAll('[data-pending-img]').forEach(function (img) {
+      img.onclick = function () {
+        var item = findPendingItem(roomId, img.getAttribute('data-pending-img'));
+        if (item && item.previewUrl) showPreview(item.previewUrl);
+      };
+    });
+    var rc = bars.querySelector('#gc-reconcile');
+    if (rc) rc.onclick = function () { reconcileSend(roomId); };
+  }
+  function snapshotPercent(snapshot) {
+    if (!snapshot || !snapshot.itemIds.length) return 100;
+    var done = 0, total = 0;
+    snapshot.itemIds.forEach(function (id) {
+      var item = findPendingItem(snapshot.roomId, id);
+      if (!item) return;
+      total += item.size || 0;
+      done += item.state === 'ready' ? (item.size || 0) : Math.min(item.confirmedBytes || 0, item.size || 0);
+    });
+    return total ? Math.min(100, Math.floor(done / total * 100)) : 100;
+  }
+  /* 发送锁定按房间隔离：只锁当前房间的输入区与待发送条（切房允许）。 */
+  function applyComposerLock() {
+    if (S.view !== 'room') return;
+    var st = S.sendingByRoom[S.roomId];
+    var ta = root.querySelector('#gc-text');
+    var send = root.querySelector('#gc-send');
+    var at = root.querySelector('#gc-at');
+    var attach = root.querySelector('#gc-attach');
+    var fileInput = root.querySelector('#gc-file');
+    if (ta) ta.readOnly = !!st;
+    if (at) at.disabled = !!st;
+    if (attach) attach.disabled = !!st;
+    if (fileInput) fileInput.disabled = !!st;
+    if (send) {
+      send.disabled = !!st;
+      send.textContent = !st ? '发送'
+        : st.phase === 'waiting' ? '等待上传 ' + snapshotPercent(st.snapshot) + '%'
+        : st.phase === 'uncertain' ? '确认中' : '发送中…';
+    }
+  }
+  function refreshComposer(roomId) {
+    if (roomId && roomId !== S.roomId) return;
+    renderBars(); applyComposerLock();
   }
   function msgById(id) { return S.messages.filter(function (m) { return m.id === id; })[0]; }
   function renderTextWithAt(m) {
@@ -1178,7 +1290,11 @@
         var q = msgById(m.reply_to || m.replyTo);
         html += '<div class="gc-quote">' + (q ? esc(displayName(q.sender_id, q.sender_display_name) + '：' + quoteText(q.text || '[附件]')) : '引用消息') + '</div>';
       }
-      if (m.file_id || m.fileId) html += '<div class="gc-filebox" data-file="' + esc(m.file_id || m.fileId) + '"><div class="gc-file"><span class="ic">📎</span><span>附件加载中…</span></div></div>';
+      attachmentsOf(m).forEach(function (att) {
+        html += '<div class="gc-filebox" data-file="' + esc(att.fileId) + '"' +
+          ' data-name="' + esc(att.name || '') + '" data-mime="' + esc(att.mime || '') +
+          '" data-size="' + esc(att.size == null ? '' : att.size) + '">' + fileBoxPlaceholder(att) + '</div>';
+      });
       if (m.text) html += '<span>' + renderTextWithAt(m) + '</span>';
       html += '</div></div></div>';
     });
@@ -1195,7 +1311,7 @@
       };
     });
     box.querySelectorAll('[data-bubble]').forEach(function (el) { if (!el.dataset.bound) { el.dataset.bound = 1; bindLongPress(el, +el.getAttribute('data-bubble')); } });
-    box.querySelectorAll('[data-file]').forEach(function (el) { if (!el.dataset.bound) { el.dataset.bound = 1; loadFileBox(el, el.getAttribute('data-file')); } });
+    box.querySelectorAll('[data-file]').forEach(function (el) { if (!el.dataset.bound) { el.dataset.bound = 1; observeFileBox(el); } });
     if (scrollBottom) box.scrollTop = box.scrollHeight;
     else box.scrollTop = canAppend ? prevTop : prevTop + (box.scrollHeight - prevH);
     updateNewBtn();
@@ -1473,23 +1589,92 @@
       renderMessages(false);
     }).catch(function () { S.loadingOlder = false; S.noOlder = true; });
   }
-  /* 文件 */
+  /* 文件：多附件按 position 保序混排；attachments 元素自带 name/mime/size，
+     渲染免逐附件 meta 调用（只剩 getfile）。旧单附件消息合成单元素走同一
+     路径，仅在元素缺 meta 时才补一次 getfilemeta。 */
   var fileCache = {};
-  function loadFileBox(el, fileId) {
+  function attachmentsOf(m) {
+    if (m && Array.isArray(m.attachments) && m.attachments.length) {
+      return m.attachments.map(function (a, i) {
+        return { fileId: a.file_id || a.fileId, name: a.name || null, mime: a.mime || null,
+          size: a.size == null ? null : a.size, position: a.position == null ? i : a.position };
+      }).filter(function (a) { return a.fileId; })
+        .sort(function (a, b) { return a.position - b.position; });
+    }
+    var fid = m && (m.file_id || m.fileId);
+    return fid ? [{ fileId: fid, name: null, mime: null, size: null, position: 0 }] : [];
+  }
+  function fileBoxPlaceholder(att) {
+    if (att.mime && att.mime.indexOf('image/') === 0)
+      return '<div class="gc-imgph">图片加载中…</div>';
+    if (att.name)
+      return '<div class="gc-file"><span class="ic">' + (att.mime === 'application/pdf' ? '📕' : '📄') +
+        '</span><span>' + esc(att.name) + '<br><small style="color:#888">' +
+        (att.size == null ? '' : fmtSize(att.size) + ' · ') + '加载中…</small></span></div>';
+    return '<div class="gc-file"><span class="ic">📎</span><span>附件加载中…</span></div>';
+  }
+  /* 缩略图懒加载：进入视口再拉 getfile，占位尺寸先行防布局跳动；
+     无 IntersectionObserver 时直接加载。 */
+  var fileObserver = null, fileObserved = [];
+  function observeFileBox(el) {
+    var att = { fileId: el.getAttribute('data-file'), name: el.getAttribute('data-name') || null,
+      mime: el.getAttribute('data-mime') || null,
+      size: el.getAttribute('data-size') === '' || el.getAttribute('data-size') == null ? null : +el.getAttribute('data-size') };
+    el._att = att;
+    el.onclick = function () { if (!el._loaded) loadFileBox(el, att); }; /* 占位点击也可触发加载 */
+    if (fileCache[att.fileId]) { loadFileBox(el, att); return; }
+    if (typeof IntersectionObserver === 'undefined') { loadFileBox(el, att); return; }
+    if (!fileObserver) {
+      fileObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (en.isIntersecting) {
+            fileObserver.unobserve(en.target);
+            fileObserved = fileObserved.filter(function (x) { return x !== en.target; });
+            loadFileBox(en.target, en.target._att);
+          }
+        });
+      }, { rootMargin: '200px' });
+    }
+    /* 全量重渲染后旧节点已断开，顺手清理观察列表防泄漏 */
+    fileObserved = fileObserved.filter(function (x) {
+      if (x.isConnected) return true;
+      fileObserver.unobserve(x); return false;
+    });
+    fileObserved.push(el);
+    fileObserver.observe(el);
+  }
+  function loadFileBox(el, att) {
+    var fileId = att.fileId;
+    if (el._loading) return;
     function show(meta, dataUrl) {
-      var mime = (meta && meta.mime) || '';
-      if (dataUrl && mime.indexOf('image/') === 0) el.innerHTML = '<img src="' + dataUrl + '" alt="' + esc(meta.name || '图片') + '">';
-      else if (!dataUrl) el.innerHTML = '<div class="gc-file"><span class="ic">⚠️</span><span>附件加载失败<br><small style="color:#888">点这里重试</small></span></div>';
-      else el.innerHTML = '<div class="gc-file"><span class="ic">' + (mime === 'application/pdf' ? '📕' : '📄') + '</span><span>' + esc((meta && meta.name) || '附件') + '<br><small style="color:#888">' + fmtSize(meta && meta.size) + ' · 点开查看</small></span></div>';
+      el._loading = false; el._loaded = !!dataUrl;
+      var mime = (meta && meta.mime) || att.mime || '';
+      var name = (meta && meta.name) || att.name || '附件';
+      var size = meta && meta.size != null ? meta.size : att.size;
+      if (dataUrl && mime.indexOf('image/') === 0)
+        el.innerHTML = '<img src="' + esc(dataUrl) + '" alt="' + esc(name) + '">';
+      else if (!dataUrl)
+        el.innerHTML = '<div class="gc-file"><span class="ic">⚠️</span><span>' + esc(name) +
+          ' 加载失败<br><button class="gc-fileretry" data-file-retry="' + esc(fileId) + '">重试</button></span></div>';
+      else
+        el.innerHTML = '<div class="gc-file"><span class="ic">' + (mime === 'application/pdf' ? '📕' : '📄') +
+          '</span><span>' + esc(name) + '<br><small style="color:#888">' + fmtSize(size) + ' · 点开查看</small></span></div>';
       el.onclick = function () {
         if (dataUrl && mime.indexOf('image/') === 0) showPreview(dataUrl);
         else if (dataUrl) { var w = window.open(dataUrl, '_blank'); if (!w) toast('无法打开附件'); }
-        else { delete fileCache[fileId]; el.innerHTML = '<div class="gc-file"><span class="ic">📎</span><span>附件加载中…</span></div>'; loadFileBox(el, fileId); }
+        else { /* 单项失败只重拉该项，不影响同消息其他附件 */
+          delete fileCache[fileId];
+          el.innerHTML = fileBoxPlaceholder(att);
+          loadFileBox(el, att);
+        }
       };
     }
     if (fileCache[fileId]) { show(fileCache[fileId].meta, fileCache[fileId].dataUrl); return; }
+    var needMeta = !att.name || !att.mime;
+    el._loading = true;
     Promise.all([
-      call('getfilemeta', { fileId: fileId, file_id: fileId }).catch(function () { return {}; }),
+      needMeta ? call('getfilemeta', { fileId: fileId, file_id: fileId }).catch(function () { return {}; })
+               : Promise.resolve({ name: att.name, mime: att.mime, size: att.size }),
       call('getfile', { fileId: fileId, file_id: fileId }).catch(function () { return {}; })
     ]).then(function (res) {
       var meta = res[0] || {}, f = res[1] || {};
@@ -1516,27 +1701,44 @@
     try { return hasAlphaData(ctx.getImageData(0, 0, w, h).data); } catch (e) {}
     return false;
   }
-  /* 选图→预览/压缩：返回 {blob,name,mime,previewUrl}；失败回退原图 */
-  function prepareImage(file, mime) {
-    if (mime.indexOf('image/') !== 0 || !window.createImageBitmap) {
-      return Promise.resolve({ blob: file, name: file.name, mime: mime, previewUrl: null });
+  /* 预览零拷贝：objectURL 替代 FileReader dataURL。revoke 生命周期：
+     移除该项、发送成功（或已落库）、压缩 blob 替换旧 blob 时 revoke；
+     跨房间保留期间不 revoke。 */
+  function makePreviewUrl(blob) {
+    try {
+      if (window.URL && URL.createObjectURL) return URL.createObjectURL(blob);
+    } catch (e) {}
+    return null;
+  }
+  function revokePreviewUrl(url) {
+    if (!url) return;
+    try { if (window.URL && URL.revokeObjectURL) URL.revokeObjectURL(url); } catch (e) {}
+  }
+  /* 选图→预览/压缩：返回 {blob,name,mime,previewUrl,buf}；失败回退原图。
+     压缩策略维持 v13 定版。最终 blob 为原图时复用已读的 arrayBuffer
+     （buf），避免二次全量读取；压缩 blob 的 buf 为 null，由上传管线读
+     一次并只哈希一次。existingPreview 为登记时已建的原图 objectURL：
+     用原图时直接复用，压缩替换时新建并由调用方 revoke 旧的。 */
+  function prepareImage(file, mime, existingPreview) {
+    if (mime.indexOf('image/') !== 0) {
+      return Promise.resolve({ blob: file, name: file.name, mime: mime, previewUrl: null, buf: null });
+    }
+    if (!window.createImageBitmap) {
+      return Promise.resolve({ blob: file, name: file.name, mime: mime,
+        previewUrl: existingPreview || makePreviewUrl(file), buf: null });
     }
     return file.arrayBuffer().then(function (buf) {
       var animated = mime === 'image/webp' && isAnimatedWebP(buf);
       return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return createImageBitmap(file); })
         .then(function (bmp) {
           var plan = compressionPlan(mime, file.size, bmp.width, bmp.height, animated, false);
-          var preview = function (blob) {
-            return new Promise(function (res) {
-              var r = new FileReader();
-              r.onload = function () { res(r.result); };
-              r.onerror = function () { res(null); };
-              r.readAsDataURL(blob);
-            });
+          var original = function () {
+            return { blob: file, name: file.name, mime: mime,
+              previewUrl: existingPreview || makePreviewUrl(file), buf: buf };
           };
           if (plan.action === 'none' || (plan.action === 'resize-png' && Math.max(bmp.width, bmp.height) <= plan.maxLong)) {
             /* 长边已达标的 PNG 重编码只会变大，直接原图 */
-            return preview(file).then(function (u) { return { blob: file, name: file.name, mime: mime, previewUrl: u }; });
+            return original();
           }
           var scale = Math.min(1, plan.maxLong / Math.max(bmp.width, bmp.height));
           var w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
@@ -1558,107 +1760,551 @@
             });
           };
           return attempt(plan.quality || 0.85).then(function (blob) {
-            if (chooseCompressed(file.size, blob.size) === 'original') {
-              return preview(file).then(function (u) { return { blob: file, name: file.name, mime: mime, previewUrl: u }; });
-            }
+            if (chooseCompressed(file.size, blob.size) === 'original') return original();
             var name = file.name.replace(/\.[^.]+$/, '') + (outMime === 'image/jpeg' ? '.jpg' : '.png');
-            return preview(blob).then(function (u) {
-              toast('图片已压缩到 ' + fmtSize(blob.size) + '（原 ' + fmtSize(file.size) + '）');
-              return { blob: blob, name: name, mime: outMime, previewUrl: u };
-            });
+            toast('图片已压缩到 ' + fmtSize(blob.size) + '（原 ' + fmtSize(file.size) + '）');
+            return { blob: blob, name: name, mime: outMime, previewUrl: makePreviewUrl(blob), buf: null };
           });
         });
     }).catch(function () {
       toast('图片压缩失败，已按原图发送');
-      return { blob: file, name: file.name, mime: mime, previewUrl: null };
+      return { blob: file, name: file.name, mime: mime,
+        previewUrl: existingPreview || makePreviewUrl(file), buf: null };
     });
   }
-  function callWithRetry(action, args, stage) {
-    var delays = [1000, 2000, 4000];
-    function attempt(n) {
-      var timeout = new Promise(function (_, rej) { setTimeout(function () { rej(new Error('超时')); }, 15000); });
-      return Promise.race([call(action, args), timeout]).catch(function (e) {
-        if (n >= 3) throw new Error(stage + '失败：' + errText(e));
-        return new Promise(function (r) { setTimeout(r, delays[n]); }).then(function () { return attempt(n + 1); });
-      });
+  function sleepMs(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function callWithTimeout(action, args, timeoutMs) {
+    var timer = null;
+    var timeout = new Promise(function (_, rej) {
+      timer = setTimeout(function () {
+        var e = new Error('超时'); e.isTimeout = true; rej(e);
+      }, timeoutMs);
+    });
+    return Promise.race([call(action, args), timeout]).then(
+      function (v) { clearTimeout(timer); return v; },
+      function (e) { clearTimeout(timer); throw e; });
+  }
+  function is429(e) {
+    if (!e) return false;
+    if (e.status === 429 || e.code === 429 || e.statusCode === 429) return true;
+    return /\b429\b|too many requests|rate.?limit/i.test(errText(e));
+  }
+  function retryAfterMs(e) {
+    var v = null;
+    if (e) {
+      if (e.retryAfter != null) v = e.retryAfter;
+      else if (e.retry_after != null) v = e.retry_after;
+      else if (e.retryAfterMs != null) return Math.min(60000, Math.max(0, +e.retryAfterMs || 0));
+      else if (e.headers && (e.headers['retry-after'] != null || e.headers['Retry-After'] != null))
+        v = e.headers['retry-after'] != null ? e.headers['retry-after'] : e.headers['Retry-After'];
     }
-    return attempt(0);
+    if (v == null) return null;
+    var n = +v;
+    if (isFinite(n)) return Math.min(60000, Math.max(0, n * 1000)); /* Retry-After 秒 */
+    var t = Date.parse(v);
+    return isFinite(t) ? Math.min(60000, Math.max(0, t - Date.now())) : null;
+  }
+  /* 通用重试：429 按 Retry-After 退避且不计失败次数；其余失败指数退避+抖动。
+     超时不取消在途调用（靠服务端同 idx 幂等兜底）。 */
+  async function callWithRetry(action, args, stage, timeoutMs) {
+    var failures = 0, waits429 = 0;
+    for (;;) {
+      try {
+        return await callWithTimeout(action, args, timeoutMs || UP.callTimeoutMs);
+      } catch (e) {
+        if (is429(e) && waits429 < 30) {
+          var wait = retryAfterMs(e);
+          if (wait == null) wait = 1000 * Math.pow(2, Math.min(waits429, 4)) + Math.random() * 500;
+          waits429++;
+          await sleepMs(wait);
+          continue;
+        }
+        if (failures >= UP.retryDelays.length)
+          throw new Error(stage + '失败：' + errText(e));
+        await sleepMs(UP.retryDelays[failures] + Math.random() * 500);
+        failures++;
+      }
+    }
   }
   function bufToB64(buf) {
     var bytes = new Uint8Array(buf), s = '';
     for (var i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(s);
   }
-  function uploadFile(file) {
-    var mime = mimeFromName(file.name, file.type);
-    if (/heic|heif/i.test(mime) || /\.(heic|heif)$/i.test(file.name)) {
-      toast('暂不支持 HEIC 图片，请转成 JPG/PNG 后再发'); return;
-    }
-    if (file.size > 20 * 1024 * 1024) { toast('文件不能超过 20 MB'); return; }
-    var roomId = S.roomId;
-    S.upload = { name: file.name, percent: 0, failed: false, file: file }; renderBars();
-    prepareImage(file, mime).then(function (prep) {
-      var blob = prep.blob;
-      return blob.arrayBuffer().then(function (buf) {
-        return sha256Hex(buf).then(function (sha) {
-          return call('initupload', { name: prep.name, size: blob.size, sha256: sha, mime: prep.mime }).then(function (init) {
-            var fileId = init.file_id || init.fileId;
-            var chunkSize = init.chunk_size || init.chunkSize || 262144;
-            var count = init.chunk_count || init.chunkCount || Math.ceil(blob.size / chunkSize) || 1;
-            var chain = Promise.resolve();
-            for (var i = 0; i < count; i++) {
-              (function (idx) {
-                chain = chain.then(function () {
-                  var slice = buf.slice(idx * chunkSize, Math.min((idx + 1) * chunkSize, blob.size));
-                  var b64 = bufToB64(slice);
-                  return callWithRetry('uploadchunk', { fileId: fileId, file_id: fileId, index: idx, idx: idx, dataBase64: b64, data_base64: b64 }, '上传第 ' + (idx + 1) + '/' + count + ' 片')
-                    .then(function () {
-                      if (S.upload && S.roomId === roomId) { S.upload.percent = Math.round((idx + 1) / count * 100); renderBars(); }
-                    });
-                });
-              })(i);
-            }
-            return chain.then(function () {
-              return call('completeupload', { fileId: fileId, file_id: fileId })
-                .catch(function (e) { var t = errText(e); throw new Error('完成校验失败：' + (/does not match declared mime/.test(t) ? '图片内容与格式不一致，请换一张图再发' : t)); });
-            }).then(function () {
-              var pending = { fileId: fileId, name: prep.name, mime: prep.mime, size: blob.size, previewUrl: prep.previewUrl };
-              S.pendingByRoom[roomId] = pending;
-              if (S.roomId === roomId) { S.upload = null; S.pendingFile = pending; renderBars(); }
-              toast('附件已上传，点发送发出');
-            });
-          });
+
+  /* ---------- 待发送登记表（房间 + 项 id） ---------- */
+  function findPendingItem(roomId, itemId) {
+    return pendingItems(roomId).filter(function (i) { return i.itemId === itemId; })[0] || null;
+  }
+  function isRegistered(item) { return findPendingItem(item.roomId, item.itemId) === item; }
+  function notifyItem(item) {
+    var ls = item._listeners || []; item._listeners = [];
+    ls.forEach(function (fn) { fn(); });
+  }
+  function waitAnyItemChange(items) {
+    return new Promise(function (resolve) {
+      var done = false;
+      function fn() {
+        if (done) return; done = true;
+        items.forEach(function (i) {
+          i._listeners = (i._listeners || []).filter(function (x) { return x !== fn; });
         });
-      });
-    }).catch(function (e) {
-      if (S.upload && S.roomId === roomId) { S.upload.failed = true; renderBars(); }
-      toast(errText(e).indexOf('失败') >= 0 ? errText(e) : '上传失败：' + errText(e));
+        resolve();
+      }
+      items.forEach(function (i) { (i._listeners = i._listeners || []).push(fn); });
+      setTimeout(fn, 2000); /* 兜底轮询，防漏通知卡死等待 */
     });
   }
-  function sendCurrent() {
-    if (S.sending) return;
-    var ta = root.querySelector('#gc-text');
-    var text = ta.value.trim();
-    if (!text && !S.pendingFile) { toast('先写点什么或加个附件'); return; }
-    if (S.upload && !S.upload.failed) { toast('附件还在上传'); return; }
-    var mentionIds = Object.keys(S.mentions).filter(function (id) { return mentionAt(text, S.mentions[id]) >= 0; });
-    var args = {
-      roomId: S.roomId, room_id: S.roomId, text: text, mentions: mentionIds,
-      clientMsgId: uid(), client_msg_id: null, replyTo: S.replyTo ? S.replyTo.id : null, reply_to: S.replyTo ? S.replyTo.id : null,
-      fileId: S.pendingFile ? S.pendingFile.fileId : null, file_id: S.pendingFile ? S.pendingFile.fileId : null
-    };
-    args.client_msg_id = args.clientMsgId;
-    S.sending = true;
-    call('sendmessage', args).then(function (m) {
-      S.sending = false;
-      ta.value = ''; saveDraft(S.roomId, '', {}); autoGrow(ta);
-      S.mentions = {}; S.replyTo = null; S.pendingFile = null; delete S.pendingByRoom[S.roomId]; renderBars();
-      if (m && m.id) { S.messages = sortMsgs(S.messages.concat([m])); syncRecent(S.roomId); renderMessages(true); markRead(); }
-      else pollRoom();
-    }).catch(function (e) { S.sending = false; toast('发送失败：' + errText(e)); });
+  var ACCEPT_MIMES = { 'image/png': 1, 'image/jpeg': 1, 'image/gif': 1, 'image/webp': 1,
+    'application/pdf': 1, 'text/plain': 1, 'text/markdown': 1, 'application/zip': 1 };
+  var ACCEPT_EXTS = { png: 1, jpg: 1, jpeg: 1, gif: 1, webp: 1, pdf: 1, txt: 1, md: 1, zip: 1 };
+  function validateFile(file) {
+    var mime = mimeFromName(file.name, file.type);
+    var ext = String(file.name || '').split('.').pop().toLowerCase();
+    if (/heic|heif/i.test(mime) || ext === 'heic' || ext === 'heif')
+      return { mime: mime, reason: '暂不支持 HEIC 图片，请转成 JPG/PNG 后再发' };
+    if (!file.size) return { mime: mime, reason: '是空文件' };
+    if (file.size > 20 * 1024 * 1024) return { mime: mime, reason: '超过 20 MB' };
+    if (!ACCEPT_MIMES[mime] && !ACCEPT_EXTS[ext]) return { mime: mime, reason: '类型不支持' };
+    return { mime: mime, reason: null };
+  }
+  /* 多选加入：逐项校验、无效跳过不占名额并逐项提示原因；有效项按选择
+     顺序填入，与已有待发送合计最多 9 个，超出的不加入并提示。 */
+  function addFiles(files, roomId) {
+    if (S.sendingByRoom[roomId]) { toast('正在发送，等发完再加附件'); return; }
+    var invalid = [], valid = [];
+    files.forEach(function (file) {
+      var v = validateFile(file);
+      if (v.reason) invalid.push(file.name + '：' + v.reason);
+      else valid.push({ file: file, mime: v.mime });
+    });
+    if (invalid.length) toast('已跳过 ' + invalid.join('；'));
+    var room = S.pendingByRoom[roomId] || (S.pendingByRoom[roomId] = []);
+    var capacity = Math.max(0, UP.maxPending - room.length);
+    var toAdd = valid.slice(0, capacity);
+    if (valid.length > capacity)
+      toast('一次最多 ' + UP.maxPending + ' 个，已加入前 ' + toAdd.length + ' 个，其余未加入');
+    toAdd.forEach(function (entry) {
+      var item = {
+        itemId: uid(), roomId: roomId, fileId: null,
+        name: entry.file.name, mime: entry.mime, size: entry.file.size,
+        kind: entry.mime.indexOf('image/') === 0 ? 'image' : 'file',
+        state: 'preparing', confirmedBytes: 0, error: null,
+        previewUrl: entry.mime.indexOf('image/') === 0 ? makePreviewUrl(entry.file) : null,
+        file: entry.file, blob: null, buf: null, sha256: null, chunkSize: 524288,
+        cancelled: false, _everConfirmed: {}, _listeners: []
+      };
+      room.push(item);
+      enqueueUpload(item);
+    });
+    refreshComposer(roomId);
+  }
+  /* 移除即取消调度：未发分片不再发，在飞分片迟到完成不复活（回调查登记表）；
+     previewUrl 随移除 revoke；已 init 的服务端文件留待孤儿 TTL 清理。 */
+  function removePendingItem(roomId, itemId, opts) {
+    opts = opts || {};
+    var st = S.sendingByRoom[roomId];
+    if (st && !opts.force && st.snapshot.itemIds.indexOf(itemId) >= 0) return false;
+    var room = pendingItems(roomId);
+    var idx = -1;
+    room.forEach(function (i, n) { if (i.itemId === itemId) idx = n; });
+    if (idx < 0) return false;
+    var item = room[idx];
+    room.splice(idx, 1);
+    if (!room.length) delete S.pendingByRoom[roomId];
+    item.cancelled = true;
+    revokePreviewUrl(item.previewUrl); item.previewUrl = null;
+    notifyItem(item);
+    refreshComposer(roomId);
+    if (!opts.silent) toast('已移除附件');
+    return true;
+  }
+  function retryPendingItem(roomId, itemId) {
+    var item = findPendingItem(roomId, itemId);
+    if (!item || item.state !== 'failed' || S.sendingByRoom[roomId]) return;
+    item.state = item.blob ? 'uploading' : 'preparing';
+    item.error = null;
+    item._resumeCheck = !!item.fileId; /* 以原 fileId 查已收分片补缺片 */
+    refreshComposer(roomId);
+    enqueueUpload(item);
   }
 
+  /* ---------- 上传调度：文件并发 2 / 单文件分片并发 3 / 总在飞 ≤4 ---------- */
+  var uploadQueue = [], activeUploadFiles = 0, chunkInFlight = 0, chunkSlotWaiters = [];
+  function enqueueUpload(item) {
+    if (item._queued || item._running) return;
+    item._queued = true;
+    uploadQueue.push(item);
+    pumpUploads();
+  }
+  function pumpUploads() {
+    while (activeUploadFiles < UP.fileConcurrency && uploadQueue.length) {
+      var item = uploadQueue.shift();
+      item._queued = false;
+      if (!isRegistered(item)) continue; /* 已移除：跳过不复活 */
+      activeUploadFiles++;
+      item._running = true;
+      var done = function () {
+        item._running = false;
+        activeUploadFiles--;
+        pumpUploads();
+      };
+      runItemUpload(item).then(done, done);
+    }
+  }
+  function acquireChunkSlot() {
+    if (chunkInFlight < UP.maxInFlight) { chunkInFlight++; return Promise.resolve(); }
+    return new Promise(function (resolve) { chunkSlotWaiters.push(resolve); });
+  }
+  function releaseChunkSlot() {
+    var next = chunkSlotWaiters.shift();
+    if (next) next(); /* 槽位直接转交，在飞计数不变 */
+    else chunkInFlight--;
+  }
+  function chunkCount(item) { return Math.max(1, Math.ceil((item.size || 0) / item.chunkSize)); }
+  function chunkLen(item, idx) {
+    return Math.max(0, Math.min(item.chunkSize, (item.size || 0) - idx * item.chunkSize));
+  }
+  function allChunkIdx(item) {
+    var out = [];
+    for (var i = 0; i < chunkCount(item); i++) out.push(i);
+    return out;
+  }
+  /* 进度按唯一已确认字节聚合：每片只计一次，重试/恢复不重复计数，单调不回退。 */
+  function markChunkConfirmed(item, idx) {
+    if (!item._everConfirmed[idx]) {
+      item._everConfirmed[idx] = 1;
+      item.confirmedBytes = Math.min(item.size || 0, (item.confirmedBytes || 0) + chunkLen(item, idx));
+    }
+  }
+  function refreshComposerThrottled(item) {
+    var now = Date.now();
+    if (item._lastRender && now - item._lastRender < 150) return;
+    item._lastRender = now;
+    refreshComposer(item.roomId);
+  }
+  async function uploadChunks(item, missing) {
+    var queue = missing.slice(), failure = null;
+    async function worker() {
+      while (queue.length && !failure && isRegistered(item)) {
+        var idx = queue.shift();
+        await acquireChunkSlot();
+        try {
+          if (failure || !isRegistered(item)) return;
+          var slice = item.buf.slice(idx * item.chunkSize,
+            Math.min((idx + 1) * item.chunkSize, item.size));
+          /* 只留 dataBase64 单份大字段（去 data_base64 双份键） */
+          await callWithRetry('uploadchunk',
+            { fileId: item.fileId, file_id: item.fileId, index: idx, idx: idx, dataBase64: bufToB64(slice) },
+            '上传第 ' + (idx + 1) + '/' + chunkCount(item) + ' 片', UP.chunkTimeoutMs);
+          if (isRegistered(item)) {
+            markChunkConfirmed(item, idx);
+            notifyItem(item);
+            refreshComposerThrottled(item);
+          }
+        } catch (e) {
+          if (!failure) failure = e;
+        } finally {
+          releaseChunkSlot();
+        }
+      }
+    }
+    var workers = [];
+    var n = Math.min(UP.chunkConcurrency, missing.length);
+    for (var i = 0; i < n; i++) workers.push(worker());
+    await Promise.all(workers);
+    if (failure) throw failure;
+  }
+  /* 恢复：经 getfilemeta 取 received_chunks 只补缺片；status=complete 直接
+     ready；恢复字段缺失（旧薄壳/旧后端）或查询失败时降级为整文件重传该项，
+     不报错卡死。返回 null 表示已完成。 */
+  async function resumeMissingChunks(item) {
+    var meta = null;
+    try {
+      meta = await callWithTimeout('getfilemeta',
+        { fileId: item.fileId, file_id: item.fileId }, UP.callTimeoutMs);
+    } catch (e) { meta = null; }
+    if (meta && meta.status === 'complete') return null;
+    if (meta && Array.isArray(meta.received_chunks)) {
+      var cs = meta.chunk_size || meta.chunkSize;
+      if (cs && cs !== item.chunkSize) {
+        item.chunkSize = cs;
+        item._everConfirmed = {}; item.confirmedBytes = 0;
+      }
+      var received = {};
+      meta.received_chunks.forEach(function (idx) {
+        received[idx] = 1;
+        markChunkConfirmed(item, idx);
+      });
+      return allChunkIdx(item).filter(function (idx) { return !received[idx]; });
+    }
+    return allChunkIdx(item);
+  }
+  function markItemReady(item) {
+    item.state = 'ready';
+    item.confirmedBytes = item.size || 0;
+    item.error = null;
+    notifyItem(item);
+    refreshComposer(item.roomId);
+    var items = pendingItems(item.roomId);
+    if (!S.sendingByRoom[item.roomId] && items.length &&
+        items.every(function (i) { return i.state === 'ready'; }))
+      toast('附件已上传，点发送发出');
+  }
+  async function runItemUpload(item) {
+    try {
+      if (!isRegistered(item)) return;
+      if (!item.blob) {
+        item.state = 'preparing'; refreshComposer(item.roomId);
+        var prep = await prepareImage(item.file, item.mime, item.previewUrl);
+        if (!isRegistered(item)) {
+          if (prep.previewUrl && prep.previewUrl !== item.previewUrl) revokePreviewUrl(prep.previewUrl);
+          return;
+        }
+        item.blob = prep.blob; item.name = prep.name; item.mime = prep.mime;
+        item.size = prep.blob.size;
+        item.kind = prep.mime.indexOf('image/') === 0 ? 'image' : 'file';
+        if (prep.previewUrl && prep.previewUrl !== item.previewUrl) {
+          revokePreviewUrl(item.previewUrl); /* 压缩 blob 替换旧预览 */
+          item.previewUrl = prep.previewUrl;
+        }
+        item._prepBuf = prep.buf;
+      }
+      if (!item.buf) {
+        item.buf = item._prepBuf || await item.blob.arrayBuffer();
+        item._prepBuf = null;
+      }
+      if (!isRegistered(item)) return;
+      if (!item.sha256) item.sha256 = await sha256Hex(item.buf); /* 最终 blob 只哈希一次 */
+      if (!isRegistered(item)) return;
+      var missing;
+      if (!item.fileId) {
+        item.state = 'uploading'; refreshComposer(item.roomId);
+        var init = await callWithRetry('initupload',
+          { name: item.name, size: item.size, sha256: item.sha256, mime: item.mime },
+          '初始化上传', UP.callTimeoutMs);
+        if (!isRegistered(item)) return;
+        item.fileId = init.file_id || init.fileId;
+        if (!item.fileId) throw new Error('初始化上传失败：未返回文件 id');
+        item.chunkSize = init.chunk_size || init.chunkSize || 524288; /* 按 init 返回切片 */
+        missing = allChunkIdx(item);
+      } else if (item._resumeCheck) {
+        item._resumeCheck = false;
+        item.state = 'uploading'; refreshComposer(item.roomId);
+        missing = await resumeMissingChunks(item);
+        if (!isRegistered(item)) return;
+        if (missing === null) { markItemReady(item); return; }
+      } else {
+        missing = allChunkIdx(item);
+      }
+      item.state = 'uploading'; refreshComposer(item.roomId); notifyItem(item);
+      await uploadChunks(item, missing);
+      if (!isRegistered(item)) return;
+      try {
+        await callWithRetry('completeupload',
+          { fileId: item.fileId, file_id: item.fileId }, '完成校验', UP.callTimeoutMs);
+      } catch (e) {
+        var t = errText(e);
+        throw new Error(/does not match declared mime/.test(t)
+          ? '图片内容与格式不一致，请换一张图再发' : t);
+      }
+      if (!isRegistered(item)) return;
+      markItemReady(item);
+    } catch (e) {
+      if (!isRegistered(item)) return;
+      item.state = 'failed';
+      item.error = errText(e);
+      notifyItem(item);
+      refreshComposer(item.roomId);
+      toast(item.name + ' 上传失败，可单独重试');
+    }
+  }
 
+  /* ---------- 发送状态机（方案 §5.3） ---------- */
+  function isDeterministicSendError(e) {
+    if (!e || e.isTimeout) return false;
+    var status = e.status || e.code || e.statusCode;
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) return true;
+    return /\b(400|401|403|404|409|413|422)\b/.test(errText(e));
+  }
+  function sendCurrent() {
+    var roomId = S.roomId;
+    if (!roomId || S.sendingByRoom[roomId]) return;
+    var ta = root.querySelector('#gc-text');
+    var text = ta ? ta.value.trim() : '';
+    var items = pendingItems(roomId).slice();
+    if (!text && !items.length) { toast('先写点什么或加个附件'); return; }
+    var failed = items.filter(function (i) { return i.state === 'failed'; });
+    if (failed.length) {
+      toast('有附件上传失败，请先重试或移除：' + failed.map(function (i) { return i.name; }).join('、'));
+      return;
+    }
+    /* 快照：文字/mentions/replyTo/附件清单/client_msg_id（意图内稳定复用） */
+    var clientMsgId = S.sendIntentByRoom[roomId] || uid();
+    S.sendIntentByRoom[roomId] = clientMsgId;
+    var snapshot = {
+      roomId: roomId, text: text,
+      mentionIds: Object.keys(S.mentions).filter(function (id) { return mentionAt(text, S.mentions[id]) >= 0; }),
+      replyToId: S.replyTo ? S.replyTo.id : null,
+      itemIds: items.map(function (i) { return i.itemId; }),
+      clientMsgId: clientMsgId
+    };
+    saveDraft(roomId, text, S.mentions); /* 快照落盘：切房回来草稿与锁定状态一致 */
+    var state = {
+      phase: items.every(function (i) { return i.state === 'ready'; }) ? 'sending' : 'waiting',
+      snapshot: snapshot, args: null, fileIds: null, reconciling: false
+    };
+    S.sendingByRoom[roomId] = state;
+    refreshComposer(roomId);
+    doSend(roomId, state);
+  }
+  async function doSend(roomId, state) {
+    var snapshot = state.snapshot;
+    /* 等待全部附件 ready；等待中任一项 failed → 中止、解锁、恢复可编辑，
+       文字草稿与已 ready 项保留，client_msg_id 保留供下次复用。 */
+    for (;;) {
+      var items = snapshot.itemIds.map(function (id) { return findPendingItem(roomId, id); });
+      if (items.some(function (i) { return !i; })) {
+        delete S.sendingByRoom[roomId];
+        refreshComposer(roomId);
+        toast('附件已被移除，已暂停发送');
+        return;
+      }
+      var failedItem = items.filter(function (i) { return i.state === 'failed'; })[0];
+      if (failedItem) {
+        delete S.sendingByRoom[roomId];
+        refreshComposer(roomId);
+        toast('附件「' + failedItem.name + '」上传失败，已暂停发送，可重试后重发');
+        return;
+      }
+      if (items.every(function (i) { return i.state === 'ready'; })) break;
+      state.phase = 'waiting';
+      refreshComposer(roomId);
+      await waitAnyItemChange(items);
+    }
+    state.phase = 'sending';
+    state.fileIds = items.map(function (i) { return i.fileId; });
+    /* 双发 fileId（首附件）+ fileIds（全量），薄壳映射为后端 file_ids */
+    state.args = {
+      roomId: roomId, room_id: roomId, text: snapshot.text, mentions: snapshot.mentionIds,
+      clientMsgId: snapshot.clientMsgId, client_msg_id: snapshot.clientMsgId,
+      replyTo: snapshot.replyToId, reply_to: snapshot.replyToId,
+      fileId: state.fileIds[0] || null, file_id: state.fileIds[0] || null,
+      fileIds: state.fileIds.slice(), file_ids: state.fileIds.slice()
+    };
+    refreshComposer(roomId);
+    /* 响应丢失/超时以同一 client_msg_id 重试，服务端幂等返回既有消息 */
+    for (var n = 0; ; n++) {
+      try {
+        var m = await callWithTimeout('sendmessage', state.args, UP.callTimeoutMs);
+        finishSendSuccess(roomId, state, m);
+        return;
+      } catch (e) {
+        if (isDeterministicSendError(e)) {
+          delete S.sendingByRoom[roomId];
+          refreshComposer(roomId);
+          toast('发送失败：' + errText(e));
+          return;
+        }
+        if (n < UP.sendRetryDelays.length) {
+          var wait = is429(e) ? retryAfterMs(e) : null;
+          await sleepMs(wait != null ? wait : UP.sendRetryDelays[n] + Math.random() * 500);
+          continue;
+        }
+        /* 结果不确定：保持锁定对账，不直接解锁编辑复用同一 id 重发 */
+        state.phase = 'uncertain';
+        refreshComposer(roomId);
+        toast('发送结果确认中，请点「确认结果」');
+        return;
+      }
+    }
+  }
+  function finishSendSuccess(roomId, state, m) {
+    var snapshot = state.snapshot;
+    var fileIds = state.fileIds || [];
+    /* 发送后附件集合校验（防旧薄壳静默丢弃 fileIds）：返回无 attachments
+       字段时以镜像 file_id 为已落库集合比对。 */
+    var landed = [];
+    if (m && Array.isArray(m.attachments))
+      landed = m.attachments.map(function (a) { return a.file_id || a.fileId; }).filter(Boolean);
+    else if (m && (m.file_id || m.fileId)) landed = [m.file_id || m.fileId];
+    var landedSet = {};
+    landed.forEach(function (id) { landedSet[id] = 1; });
+    var landedCount = fileIds.filter(function (id) { return landedSet[id]; }).length;
+    var consistent = landedCount === fileIds.length && landed.length === fileIds.length;
+    delete S.sendingByRoom[roomId];
+    delete S.sendIntentByRoom[roomId]; /* 成功或不一致后下一次都是新发送意图 */
+    /* 已落库项移除（防重复引用冲突）并 revoke 预览；未落库项保留待重发 */
+    snapshot.itemIds.forEach(function (itemId) {
+      var item = findPendingItem(roomId, itemId);
+      if (item && landedSet[item.fileId])
+        removePendingItem(roomId, itemId, { force: true, silent: true });
+    });
+    /* 文字已随落库消息发出：一致与不一致都清空草稿，避免重发剩余附件时重复文字 */
+    saveDraft(roomId, '');
+    if (S.view === 'room' && S.roomId === roomId) {
+      var ta = root.querySelector('#gc-text');
+      if (ta) { ta.value = ''; autoGrow(ta); }
+      S.mentions = {}; S.replyTo = null;
+    }
+    if (m && m.id) {
+      if (S.view === 'room' && S.roomId === roomId) {
+        if (!S.messages.some(function (x) { return x.id === m.id; })) {
+          S.messages = sortMsgs(S.messages.concat([m]));
+          syncRecent(roomId);
+          renderMessages(true); markRead();
+        }
+      } else if (S.recent[roomId] && !S.recent[roomId].some(function (x) { return x.id === m.id; })) {
+        S.recent[roomId] = sortMsgs(S.recent[roomId].concat([m])).slice(-30);
+      }
+    } else if (S.view === 'room' && S.roomId === roomId) {
+      pollRoom();
+    }
+    refreshComposer(roomId);
+    if (!consistent)
+      toast('附件未全部发出（已发 ' + landedCount + '/共 ' + fileIds.length + '），请更新薄壳后重发剩余附件');
+  }
+  /* 结果不确定对账：同 id 重试拿确定响应，或刷新消息列表确认无该
+     client_msg_id；确认未落库才解锁编辑，且下一次发送生成新 id。 */
+  async function reconcileSend(roomId) {
+    var state = S.sendingByRoom[roomId];
+    if (!state || state.phase !== 'uncertain' || state.reconciling) return;
+    state.reconciling = true;
+    refreshComposer(roomId);
+    try {
+      var m = await callWithTimeout('sendmessage', state.args, UP.callTimeoutMs);
+      state.reconciling = false;
+      finishSendSuccess(roomId, state, m);
+      return;
+    } catch (e) {
+      if (isDeterministicSendError(e)) {
+        delete S.sendingByRoom[roomId];
+        refreshComposer(roomId);
+        toast('发送失败：' + errText(e));
+        return;
+      }
+    }
+    try {
+      var r = await callWithTimeout('getmessages',
+        { roomId: roomId, room_id: roomId, limit: 50 }, UP.callTimeoutMs);
+      var found = arr(r, ['messages']).filter(function (msg) {
+        return (msg.client_msg_id || msg.clientMsgId) === state.snapshot.clientMsgId;
+      })[0];
+      if (found) {
+        state.reconciling = false;
+        finishSendSuccess(roomId, state, found);
+        return;
+      }
+      delete S.sendingByRoom[roomId];
+      delete S.sendIntentByRoom[roomId]; /* 确认未落库：下一次用新 id */
+      refreshComposer(roomId);
+      toast('确认未发出，可修改后重新发送');
+    } catch (e2) {
+      state.reconciling = false;
+      refreshComposer(roomId);
+      toast('仍无法确认发送结果，请稍后再试');
+    }
+  }
   function extRoomSection() {
     var html = '<div class="gc-sec"><div class="gc-sec-t">外部模型（本房间）' +
       (isAdmin() ? '' : ' · 管理员统一开关') + '</div>';
@@ -1778,6 +2424,9 @@
             S.rooms = S.rooms.filter(function (x) { return x.id !== goneId; });
             delete S.previews[goneId]; delete S.recent[goneId];
             delete S.personasByRoom[goneId]; delete drafts[goneId];
+            pendingItems(goneId).forEach(function (i) { i.cancelled = true; revokePreviewUrl(i.previewUrl); });
+            delete S.pendingByRoom[goneId]; delete S.sendingByRoom[goneId];
+            delete S.sendIntentByRoom[goneId];
             toast('房间已删除');
             return refreshHome();
           });
