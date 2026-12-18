@@ -165,9 +165,12 @@
     try {
       if (!safeProbe) {
         safeProbe = document.createElement('div');
+        safeProbe.id = 'gc-safe-probe';
         safeProbe.style.cssText = 'position:fixed;left:0;bottom:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-bottom:env(safe-area-inset-bottom,0px)';
-        root.appendChild(safeProbe);
       }
+      /* 挂 body 不挂 root：root.innerHTML 重渲染（切房/返回）会移出子节点；
+         disconnected 时重挂，保证切房后仍能实测 safe-area */
+      if (!safeProbe.isConnected) (document.body || root).appendChild(safeProbe);
       return parseFloat(getComputedStyle(safeProbe).paddingBottom) || 0;
     } catch (e) { return 0; }
   }

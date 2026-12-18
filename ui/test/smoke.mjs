@@ -298,6 +298,19 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   const T = window.__GC_TEST__;
   assert(T.viewportDerive({innerHeight:800,vvHeight:800,vvOffsetTop:0,scale:1,focused:false,safeArea:34}).inset === 34, '推导：safe-area 非零路径 inset=34');
   assert(typeof T.measureSafeArea() === 'number', 'safe-area 探针元素实测返回数值');
+  {
+    const doc = window.document;
+    const probe = doc.getElementById('gc-safe-probe');
+    assert(probe && probe.parentNode === doc.body, 'safe-area 探针挂 body（不挂 #gc-root）');
+    const savedHtml = doc.getElementById('gc-root').innerHTML;
+    doc.getElementById('gc-root').innerHTML = ''; /* 模拟切房/返回重渲染 */
+    assert(typeof T.measureSafeArea() === 'number' && doc.getElementById('gc-safe-probe') === probe && probe.isConnected,
+      'root 重渲染后探针仍在文档、可继续测量');
+    probe.remove(); /* 模拟探针被移出文档 */
+    assert(!probe.isConnected && typeof T.measureSafeArea() === 'number' && probe.isConnected && probe.parentNode === doc.body,
+      '探针 disconnected 时自动重挂 body');
+    doc.getElementById('gc-root').innerHTML = savedHtml;
+  }
   const px = new Uint8ClampedArray(200*200*4).fill(255); px[(199*200+199)*4+3] = 0;
   assert(T.hasAlphaData(px) === true, '透明判定全图扫描：角外透明检出');
   assert(T.hasAlphaData(new Uint8ClampedArray(16).fill(255)) === false, '透明判定：全不透明为 false');
