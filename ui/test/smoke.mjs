@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v15'), '首页显示界面版本 v15');
+assert(html.includes('界面 v16'), '首页显示界面版本 v16');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -80,11 +80,61 @@ assert(!cssText.includes(':focus-within'), '旧 focus-within 切留白规则已�
 assert(!cssText.includes('max(env(safe-area-inset-bottom,0px),52px)'), '安卓 52px 写死留白已移除（仅推导兜底上限）');
 assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
 { const T = window.__GC_TEST__;
-  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1,focused:true,safeArea:0}).keyboard === true, '推导：聚焦+bottomGap>120 键盘打开');
-  assert(T.viewportDerive({innerHeight:800,vvHeight:760,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 40, '推导：键盘关闭留白=实测导航栏');
-  assert(T.viewportDerive({innerHeight:800,vvHeight:700,vvOffsetTop:0,scale:1,focused:false,safeArea:0}).inset === 52, '推导：留白兜底上限 52');
-  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:0,scale:1.5,focused:true}).skip === true, '推导：scale 容差守卫跳过');
-  assert(T.viewportDerive({innerHeight:800,vvHeight:500,vvOffsetTop:50,scale:1.005,focused:true}).bottomGap === 250, '推导：offsetTop 计入 bottomGap');
+  const VD = (o) => T.viewportDerive({topGap:0,innerWidth:376,widthChanged:false,settled:true,baselineHeight:690,androidOverlay:true,safeArea:0,scale:1,vvOffsetTop:0,...o});
+  // 四组真实样本（方案 §9.5）
+  let r = VD({innerHeight:690,vvHeight:690,focused:false});
+  assert(r.keyboard===false && r.inset===39 && r.top===0 && r.height===690 && r.nextBaseline===690, '样本：导航隐藏键盘关 inset=39 常驻补');
+  r = VD({innerHeight:690,vvHeight:690,focused:false});
+  assert(r.keyboard===false && r.inset===39 && r.top===0 && r.height===690 && r.top+r.height===690, '样本：导航显示键盘关 inset=39 恰补齐');
+  r = VD({innerHeight:423,vvHeight:423.1,focused:true});
+  assert(r.keyboard===true && r.keyboardResize===true && r.inset===0 && r.top===0 && r.height===423.1 && Math.abs(r.top+r.height-423.1)<1e-9, '样本：导航隐藏键盘开 resize 判定 inset=0');
+  r = VD({innerHeight:384,vvHeight:384,focused:true});
+  assert(r.keyboard===true && r.inset===0 && r.top===0 && r.height===384 && r.top+r.height===384, '样本：导航显示键盘开 inset=0');
+  // 签名用钳制后 bottomGap（§9.4）：vvH>innerH 时 bottomGap=0 命中签名
+  r = VD({innerHeight:690,vvHeight:720,focused:false});
+  assert(r.bottomGap===0 && r.inset===39, '签名：vvH>innerH bottomGap钳制0 inset=39');
+  // 双标志/pan 不架空
+  r = VD({innerHeight:890,vvHeight:690,focused:true});
+  assert(r.keyboardPan===true && r.inset===8, 'pan 型 bottomGap>120 inset=8');
+  r = VD({innerHeight:890,vvHeight:690,focused:true,baselineHeight:null});
+  assert(r.inset===8, '基线 null + pan inset=8 不施加常驻补');
+  r = VD({innerHeight:690,vvHeight:651,focused:false});
+  assert(r.keyboard===false, '仅导航差 39 不触发 keyboard');
+  // 签名/safeArea
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,safeArea:20}).inset===39, 'overlay safeArea=20→39');
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,safeArea:48}).inset===48, 'overlay safeArea=48→48');
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,safeArea:60}).inset===60, 'overlay safeArea=60→60 真值不截断');
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,safeArea:34,androidOverlay:false}).inset===34, '非 overlay safeArea=34→34');
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,androidOverlay:false}).inset===0, '非安卓不补');
+  // 基线转移表
+  assert(VD({innerHeight:690,vvHeight:400,focused:true,widthChanged:true}).nextBaseline===null, '转移：聚焦宽度变化→null');
+  assert(VD({innerHeight:690,vvHeight:400,focused:true,baselineHeight:null}).nextBaseline===null, '转移：聚焦基线null保持');
+  assert(VD({innerHeight:690,vvHeight:400,focused:true}).nextBaseline===690, '转移：聚焦基线不变');
+  assert(VD({innerHeight:345,vvHeight:345,focused:false,settled:true}).nextBaseline===345, '转移：未聚焦 settle 收缩重建（分屏）');
+  assert(VD({innerHeight:690,vvHeight:690,focused:false,settled:false,baselineHeight:null}).nextBaseline===690, '转移：首帧建立基线');
+  assert(VD({innerHeight:690,vvHeight:500,focused:false,settled:false}).nextBaseline===690, '转移：未 settle max 临时保护');
+  assert(VD({innerHeight:400,vvHeight:400,focused:true,widthChanged:true}).inset===0, '聚焦旋转基线null不补39');
+  // 分屏序列：重建后聚焦不误判
+  r = VD({innerHeight:345,vvHeight:345,focused:true,baselineHeight:345});
+  assert(r.keyboard===false, '分屏重建基线后聚焦不误判键盘');
+  // 关39→开0→关39 序列
+  let base=690; const seq=[];
+  for (const [vvH,foc] of [[690,false],[423.1,true],[690,false]]) {
+    const x=VD({innerHeight:vvH,vvHeight:vvH,focused:foc,baselineHeight:base}); seq.push(x.inset); base=x.nextBaseline;
+  }
+  assert(seq.join(',')==='39,0,39', '序列 关39→开0→关39 中间态不残留');
+  // 几何不变量/混合/shift封顶
+  r = VD({innerHeight:800,vvHeight:500,vvOffsetTop:50,topGap:20,focused:true});
+  assert(r.top===30 && r.height===520 && r.top+r.height===550, '几何：混合型 top/height 不变量 bottom=offsetTop+vvH');
+  r = VD({innerHeight:800,vvHeight:800,topGap:100,focused:false});
+  assert(r.top===-64 && r.height===864, '几何：shift 封顶 64');
+  // 兜底
+  r = VD({innerHeight:800,vvHeight:500,scale:1.5,focused:true});
+  assert(r.skip===true && r.nextBaseline===690, 'scale≠1 skip 且 nextBaseline 不变');
+  assert(VD({innerHeight:800,vvHeight:500,vvOffsetTop:50,scale:1.005,focused:true}).bottomGap===250, 'offsetTop 计入 bottomGap');
+  assert(VD({innerHeight:800,vvHeight:900,focused:false}).bottomGap===0, 'bottomGap 负值钳制 0');
+  r = VD({innerHeight:800,vvHeight:NaN,focused:true});
+  assert(r.skip===true && r.bottomGap===0 && r.nextBaseline===690, 'vvHeight 非有限 skip 且基线不变');
   assert(T.menuPos({top:300,bottom:340,left:10},{width:150,height:200},{width:390,height:800}).flip === false, '菜单定位：优先上方');
   assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).flip === true, '菜单定位：贴顶翻转下方');
   assert(T.menuPos({top:60,bottom:100,left:350},{width:150,height:200},{width:390,height:800}).left === 232, '菜单定位：横向钳制屏内');
@@ -99,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 15, '__GC_BUNDLE_VERSION__ = 15');
+assert(window.__GC_BUNDLE_VERSION__ === 16, '__GC_BUNDLE_VERSION__ = 16');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -296,7 +346,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
 // ---- PR#7 整改覆盖：草稿兼容/恢复、增量、图片重试、长按、复制、上传重试、样式 ----
 {
   const T = window.__GC_TEST__;
-  assert(T.viewportDerive({innerHeight:800,vvHeight:800,vvOffsetTop:0,scale:1,focused:false,safeArea:34}).inset === 34, '推导：safe-area 非零路径 inset=34');
+  assert(T.viewportDerive({topGap:0,innerHeight:800,innerWidth:376,widthChanged:false,settled:true,vvHeight:800,vvOffsetTop:0,scale:1,focused:false,safeArea:34,baselineHeight:800,androidOverlay:false}).inset === 34, '推导：safe-area 非零路径 inset=34');
   assert(typeof T.measureSafeArea() === 'number', 'safe-area 探针元素实测返回数值');
   {
     const doc = window.document;
@@ -460,8 +510,28 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
 // 500ms 长按定时器可控推进（只拦截 delay=500 的 setTimeout，其余真实计时）
 async function makeWin14(opts = {}) {
   const d = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>',
-    { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
+    { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true,
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
   const w = d.window, doc = w.document;
+  Object.defineProperty(w.navigator, 'userAgent', { value: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
+  // visualViewport mock + rect 桩（§5.1/§5.5/§5.6 回归）：naturalGap 为未施加 top 时的 rect.top
+  if (opts.innerWidth != null) Object.defineProperty(w, 'innerWidth', { value: opts.innerWidth, configurable: true });
+  if (opts.innerHeight != null) Object.defineProperty(w, 'innerHeight', { value: opts.innerHeight, configurable: true });
+  Object.defineProperty(w.navigator, 'maxTouchPoints', { value: 5, configurable: true });
+  if (opts.safeArea != null) {
+    const origGCS = w.getComputedStyle.bind(w);
+    w.getComputedStyle = (el, pseudo) => el && el.id === 'gc-safe-probe'
+      ? { paddingBottom: opts.safeArea + 'px' } : origGCS(el, pseudo);
+  }
+  let vvMock = null;
+  if (opts.vv) {
+    vvMock = { height: opts.vv.height, offsetTop: opts.vv.offsetTop || 0, scale: opts.vv.scale == null ? 1 : opts.vv.scale,
+      addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(w, 'visualViewport', { value: vvMock, configurable: true });
+    const rootEl = doc.getElementById('gc-root'), naturalGap = opts.naturalGap || 0;
+    rootEl.getBoundingClientRect = () => ({ top: naturalGap + (parseFloat(rootEl.style.top) || 0),
+      bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0 });
+  }
   const timers500 = new Map(); let tid = 1000000;
   const realST = w.setTimeout.bind(w), realCT = w.clearTimeout.bind(w);
   w.setTimeout = (fn, ms, ...a) => { if (ms === 500) { const id = ++tid; timers500.set(id, () => fn(...a)); return id; } return realST(fn, ms, ...a); };
@@ -492,7 +562,7 @@ async function makeWin14(opts = {}) {
   };
   w.eval(bundle);
   await sleep(300);
-  return { d, w, doc, callsX, sensX, fileGetCalls, get openCount() { return openCount; },
+  return { d, w, doc, callsX, sensX, fileGetCalls, vv: vvMock, get openCount() { return openCount; },
     flush500() { const fns = [...timers500.values()]; timers500.clear(); fns.forEach((f) => f()); },
     pending500: () => timers500.size };
 }
@@ -512,60 +582,78 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   assert(cssText.includes('.gc-member-line .gc-tag{flex:none;white-space:nowrap'), 'CSS 成员标签 nowrap');
   assert(cssText.includes('.gc-member-name,.gc-renamebtn{max-width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'), 'CSS 改名按钮单行省略');
   assert((cssText.match(/@media/g) || []).length === 1 && cssText.includes('@media (prefers-color-scheme:dark)'), 'CSS 无成员区断点媒体查询（仅深色模式）');
-  assert(cssText.includes('.gc-diag{position:fixed;top:0;'), 'CSS 诊断层顶部固定，不拦截输入栏');
+  assert(!cssText.includes('.gc-diag'), 'CSS 诊断层已移除（公式批）');
 }
-// applyViewport 调用点 + 诊断层开关/字段 + 附件图标 DOM
+// applyViewport 调用点 + 诊断层已移除 + 附件图标 DOM + prevInnerWidth 时序
 {
   const h = await makeWin14(); const { w, doc } = h;
   assert(w.__GC_TEST__.applyViewportCalls() >= 1, 'applyViewport 首次渲染后已调用');
   assert(doc.getElementById('gc-root').style.getPropertyValue('--gc-vvh') !== '', 'applyViewport 首次调用写入 --gc-vvh');
-  assert(!doc.querySelector('.gc-diag'), '诊断层默认隐藏');
+  assert(!doc.querySelector('.gc-diag'), '诊断层已移除');
   const ver = () => doc.querySelector('.gc-ver');
-  for (let i = 0; i < 4; i++) ver().click();
-  assert(!doc.querySelector('.gc-diag'), '连点版本行 4 次诊断层不开');
-  ver().click();
-  const diag = doc.querySelector('.gc-diag');
-  assert(diag && diag.parentNode === doc.body, '连点版本行 5 次诊断层打开（挂 body）');
-  const dt = diag.textContent;
-  for (const f of ['bundle v15', 'innerWidth', 'innerHeight', 'visualViewport', 'offsetTop', 'scale', 'safe-area', '--gc-bottom-inset', '公式输出，非真值', 'devicePixelRatio', 'bottomGap', 'keyboard', 'root rect', 'inputbar', 'inputrow'])
-    assert(dt.includes(f), '诊断读数字段齐全: ' + f);
-  assert(diag.querySelectorAll('[data-diag-state]').length === 4, '诊断状态标签四组（导航显隐×键盘开关）');
-  diag.querySelector('[data-diag-state="导航隐藏·键盘开"]').click();
-  assert(doc.querySelector('.gc-diag-body').textContent.includes('状态 导航隐藏·键盘开'), '诊断状态标签可点选打在读数上');
+  for (let i = 0; i < 5; i++) ver().click();
+  assert(!doc.querySelector('.gc-diag'), '连点版本行不再开诊断层');
   const before = w.__GC_TEST__.applyViewportCalls();
   doc.querySelector('[data-room="lobby"]').click();
   assert(w.__GC_TEST__.applyViewportCalls() === before + 1, '进入房间渲染后 applyViewport 恰调用一次');
-  await sleep(350); // 跨过一次 250ms 刷新
-  assert(doc.querySelector('.gc-diag'), '进房间诊断层不消失');
-  assert(doc.querySelector('.gc-diag-body').textContent.includes('输入栏 inputbar rect bottom='), '诊断层房间内刷新输入栏读数');
+  const title = () => doc.querySelector('.gc-bar h1');
+  for (let i = 0; i < 5; i++) title().click();
+  assert(!doc.querySelector('.gc-diag'), '连点标题栏不再开诊断层');
   const attach = doc.querySelector('#gc-attach');
   assert(attach.getAttribute('aria-label') === '附件' && !!attach.querySelector('svg'), '附件按钮 aria-label + 内联 SVG 图标');
   let fileClicks = 0; doc.querySelector('#gc-file').click = () => fileClicks++;
   attach.click();
-  assert(fileClicks === 1, '附件点击仍触发 file input（诊断层不拦截输入栏）');
+  assert(fileClicks === 1, '附件点击仍触发 file input');
   assert(doc.querySelector('#gc-send').classList.contains('gc-sendbtn'), '发送按钮带 gc-sendbtn');
-  doc.querySelector('[data-diag-close]').click();
-  assert(!doc.querySelector('.gc-diag'), '关闭诊断层完全移除');
-  await sleep(300);
-  assert(!doc.querySelector('.gc-diag'), '诊断层关闭后不复活（刷新定时器已停）');
-  const title = () => doc.querySelector('.gc-bar h1');
-  assert(!!title() && !!doc.querySelector('.gc-inputbar'), '聊天页标题栏与输入栏同页（诊断同框量测）');
-  for (let i = 0; i < 4; i++) title().click();
-  assert(!doc.querySelector('.gc-diag'), '连点聊天页标题栏 4 次诊断层不开');
-  title().click();
-  assert(!!doc.querySelector('.gc-diag'), '连点聊天页标题栏 5 次诊断层打开');
-  assert(doc.querySelector('.gc-diag-body').textContent.includes('devicePixelRatio='), '诊断读数含 devicePixelRatio');
-  for (let i = 0; i < 5; i++) title().click();
-  assert(!doc.querySelector('.gc-diag'), '再连点标题栏 5 次诊断层关闭');
-  doc.querySelector('#gc-back').click(); await sleep(300);
-  for (let i = 0; i < 5; i++) ver().click();
-  assert(!!doc.querySelector('.gc-diag'), '回首页连点 5 次诊断层再开');
-  for (let i = 0; i < 5; i++) ver().click();
-  assert(!doc.querySelector('.gc-diag'), '再连点 5 次诊断层关闭');
+  // prevInnerWidth 时序：首载 prev=innerWidth；宽度变化首个事件 widthChanged、推导后更新
+  const st0 = w.__GC_TEST__.viewportState();
+  assert(st0.prevInnerWidth === w.innerWidth, 'prevInnerWidth 首载等于 innerWidth');
+  Object.defineProperty(w, 'innerWidth', { value: w.innerWidth + 100, configurable: true });
+  w.__GC_TEST__.applyViewport(true);
+  assert(w.__GC_TEST__.viewportState().prevInnerWidth === w.innerWidth, 'prevInnerWidth 推导后更新为新宽度');
+  const baseAfter = w.__GC_TEST__.viewportState().baselineHeight;
+  w.__GC_TEST__.applyViewport(true);
+  assert(w.__GC_TEST__.viewportState().baselineHeight === baseAfter, '同宽度后续事件基线稳定（widthChanged 不重复触发）');
   const before2 = w.__GC_TEST__.applyViewportCalls();
+  doc.querySelector('#gc-back').click(); await sleep(300);
   doc.querySelector('[data-room="lobby"]').click();
   assert(w.__GC_TEST__.applyViewportCalls() === before2 + 1, '再次进入房间 applyViewport 再调用一次');
   w.close();
+}
+// visualViewport mock 回归（§5.1 幂等 / §5.5 settle / §5.6 首帧签名 / vv 缺失回落）
+{
+  const rootStyle = (doc) => doc.getElementById('gc-root').style;
+  // 首帧签名：基线建立同帧复算，首帧即 inset=39
+  const h1 = await makeWin14({ innerWidth: 376, innerHeight: 690, vv: { height: 690 }, naturalGap: 0 });
+  assert(rootStyle(h1.doc).getPropertyValue('--gc-bottom-inset') === '39px', '首帧签名 inset=39（同帧复算）');
+  assert(rootStyle(h1.doc).top === '0px' && rootStyle(h1.doc).getPropertyValue('--gc-vvh') === '690px', '首帧 top=0 height=690');
+  h1.w.close();
+  // measureTop 幂等：连续两次量测+apply top/height 不变（naturalGap 20 与封顶 100）
+  for (const [gap, wantTop, wantH] of [[20, '-20px', '710px'], [100, '-64px', '754px']]) {
+    const h = await makeWin14({ innerWidth: 376, innerHeight: 690, vv: { height: 690 }, naturalGap: gap });
+    h.w.__GC_TEST__.applyViewport(true);
+    const t1 = rootStyle(h.doc).top, v1 = rootStyle(h.doc).getPropertyValue('--gc-vvh');
+    h.w.__GC_TEST__.applyViewport(true);
+    assert(t1 === wantTop && v1 === wantH, `measureTop naturalGap=${gap} top=${wantTop} height=${wantH}`);
+    assert(rootStyle(h.doc).top === t1 && rootStyle(h.doc).getPropertyValue('--gc-vvh') === v1,
+      `measureTop naturalGap=${gap} 二次 apply 幂等`);
+    assert(rootStyle(h.doc).getPropertyValue('--gc-bottom-inset') === '39px', `naturalGap=${gap} inset=39`);
+    h.w.close();
+  }
+  // vv 缺失回落：inset=safeArea 且不写 top
+  const h2 = await makeWin14({ safeArea: 34 });
+  assert(rootStyle(h2.doc).getPropertyValue('--gc-bottom-inset') === '34px', 'vv 缺失 inset=safeArea');
+  assert(rootStyle(h2.doc).top === '', 'vv 缺失不写 top');
+  h2.w.close();
+  // settle 序列：resize 中间态后 60/300ms 复算，最终态 top/inset 正确
+  const h3 = await makeWin14({ innerWidth: 376, innerHeight: 690, vv: { height: 690 }, naturalGap: 20 });
+  h3.vv.height = 500; // 中间态（键盘动画中途）
+  h3.w.dispatchEvent(new h3.w.Event('resize'));
+  h3.vv.height = 690; // 300ms settle 前回到最终态
+  await sleep(420);
+  assert(rootStyle(h3.doc).top === '-20px' && rootStyle(h3.doc).getPropertyValue('--gc-vvh') === '710px' &&
+    rootStyle(h3.doc).getPropertyValue('--gc-bottom-inset') === '39px', 'settle 序列最终 top/inset 正确');
+  h3.w.close();
 }
 // 长按真实顺序：定时器/contextmenu 双路径单例、click 抑制、图片/文件误触
 {
