@@ -1,9 +1,9 @@
-/* 多 Muse 群聊界面 bundle v13 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
+/* 多 Muse 群聊界面 bundle v14 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
    敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 13;
+  var BUNDLE_VERSION = 14;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -155,10 +155,12 @@
     });
     return out;
   }
+  var applyViewportCalls = 0;
   window.__GC_TEST__ = { viewportDerive: viewportDerive, menuPos: menuPos, mentionAt: mentionAt,
     enterShouldSend: enterShouldSend, mimeFromName: mimeFromName, compressionPlan: compressionPlan, sha256Pure: sha256Pure,
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
-    measureSafeArea: measureSafeArea };
+    measureSafeArea: measureSafeArea, applyViewport: applyViewport,
+    applyViewportCalls: function () { return applyViewportCalls; } };
 
   var safeProbe = null;
   function measureSafeArea() {
@@ -176,6 +178,7 @@
   }
   /* visualViewport 单一事实源：可视高度/底部留白写 CSS 变量 */
   function applyViewport() {
+    applyViewportCalls++;
     var vv = window.visualViewport;
     var focused = !!(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName || ''));
     if (!vv) { root.style.setProperty('--gc-vvh', '100dvh'); return; }
@@ -195,6 +198,76 @@
   window.addEventListener('resize', applyViewport);
   document.addEventListener('focusin', function () { setTimeout(applyViewport, 60); });
   document.addEventListener('focusout', function () { setTimeout(applyViewport, 60); });
+
+  /* ---------- 临时诊断读数层（v14 量测步，公式批 v15 移除） ----------
+     默认隐藏，连点版本行 5 次开关；顶部只读面板每 250ms 刷新，挂 body
+     不随 root 重渲染消失、不拦截底部输入栏；关闭后完全移除并停定时器。
+     只读量测，不改任何布局变量。 */
+  var DIAG_STATES = ['导航显示·键盘关', '导航显示·键盘开', '导航隐藏·键盘关', '导航隐藏·键盘开'];
+  var diagEl = null, diagTimer = null, diagState = DIAG_STATES[0];
+  var verTapCount = 0, verTapAt = 0;
+  function diagNum(n) { return (Math.round((+n || 0) * 10) / 10).toFixed(1); }
+  function diagText() {
+    var vv = window.visualViewport;
+    var focused = !!(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName || ''));
+    var derived = vv ? viewportDerive({ innerHeight: window.innerHeight, vvHeight: vv.height, vvOffsetTop: vv.offsetTop, scale: vv.scale, focused: focused, safeArea: measureSafeArea() })
+      : { bottomGap: 0, keyboard: false };
+    var insetRaw = '';
+    try { insetRaw = getComputedStyle(root).getPropertyValue('--gc-bottom-inset').trim(); } catch (e) {}
+    if (!insetRaw) insetRaw = root.style.getPropertyValue('--gc-bottom-inset') || '—';
+    var rootRect = root.getBoundingClientRect();
+    var inputbar = root.querySelector('.gc-inputbar');
+    var inputrow = root.querySelector('.gc-inputrow');
+    var barRect = inputbar ? inputbar.getBoundingClientRect() : null;
+    var rowRect = inputrow ? inputrow.getBoundingClientRect() : null;
+    return [
+      '状态 ' + diagState,
+      'bundle v' + BUNDLE_VERSION,
+      'innerWidth=' + diagNum(window.innerWidth) + ' innerHeight=' + diagNum(window.innerHeight),
+      'visualViewport height=' + (vv ? diagNum(vv.height) : '—') + ' offsetTop=' + (vv ? diagNum(vv.offsetTop) : '—') + ' scale=' + (vv ? diagNum(vv.scale) : '—'),
+      'safe-area=' + diagNum(measureSafeArea()) + 'px',
+      '--gc-bottom-inset=' + insetRaw,
+      'bottomGap=' + diagNum(derived.bottomGap) + ' keyboard=' + (derived.keyboard ? 'true（键盘开）' : 'false（键盘关）'),
+      'root rect top=' + diagNum(rootRect.top) + ' bottom=' + diagNum(rootRect.bottom) + ' height=' + diagNum(rootRect.height),
+      '输入栏 inputbar rect bottom=' + (barRect ? diagNum(barRect.bottom) : '—') + ' height=' + (barRect ? diagNum(barRect.height) : '—'),
+      '输入行 inputrow rect bottom=' + (rowRect ? diagNum(rowRect.bottom) : '—')
+    ].join('\n');
+  }
+  function renderDiag() {
+    if (!diagEl) return;
+    var body = diagEl.querySelector('.gc-diag-body');
+    if (body) body.textContent = diagText();
+    diagEl.querySelectorAll('[data-diag-state]').forEach(function (b) {
+      b.classList.toggle('on', b.getAttribute('data-diag-state') === diagState);
+    });
+  }
+  function closeDiag() {
+    if (diagTimer) { clearInterval(diagTimer); diagTimer = null; }
+    if (diagEl) { diagEl.remove(); diagEl = null; }
+  }
+  function toggleDiag() {
+    if (diagEl) { closeDiag(); return; }
+    diagEl = document.createElement('div');
+    diagEl.className = 'gc-diag';
+    diagEl.innerHTML = '<div class="gc-diag-body"></div><div class="gc-diag-labels">' +
+      DIAG_STATES.map(function (s) { return '<button data-diag-state="' + esc(s) + '">' + esc(s) + '</button>'; }).join('') +
+      '<button data-diag-close="1">关闭诊断</button></div>';
+    (document.body || root).appendChild(diagEl);
+    diagEl.querySelectorAll('[data-diag-state]').forEach(function (b) {
+      b.onclick = function () { diagState = b.getAttribute('data-diag-state'); renderDiag(); };
+    });
+    diagEl.querySelector('[data-diag-close]').onclick = closeDiag;
+    renderDiag();
+    diagTimer = setInterval(renderDiag, 250);
+  }
+  root.addEventListener('click', function (e) {
+    var v = e.target && e.target.closest ? e.target.closest('.gc-ver') : null;
+    if (!v) return;
+    var now = Date.now();
+    if (now - verTapAt > 3000) verTapCount = 0;
+    verTapAt = now;
+    if (++verTapCount >= 5) { verTapCount = 0; toggleDiag(); }
+  });
 
   /* ---------- 状态 ---------- */
   var S = {
@@ -277,10 +350,11 @@
     '#gc-root *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
     '.gc-bar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#f7f7f7;border-bottom:1px solid #ddd}',
     '.gc-bar h1{flex:1;margin:0;font-size:17px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.gc-iconbtn{flex:none;width:44px;height:44px;min-width:44px;border:0;background:none;font-size:20px;cursor:pointer;color:#111;border-radius:8px}',
+    '.gc-iconbtn{flex:none;width:44px;height:44px;min-width:44px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-family:inherit;line-height:1;border:0;background:none;font-size:20px;cursor:pointer;color:inherit;border-radius:8px}',
+    '.gc-iconbtn svg{display:block;flex:none}',
     '.gc-scroll{flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}',
     '.gc-room{display:flex;gap:12px;align-items:center;padding:12px 14px;background:#fff;border-bottom:1px solid #eee;cursor:pointer}',
-    '.gc-ava{flex:none;width:46px;height:46px;border-radius:8px;background:#07c160;color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:600;position:relative}',
+    '.gc-ava{flex:none;width:46px;height:46px;border-radius:8px;background:#07c160;color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:600;position:relative;-webkit-touch-callout:none}',
     '.gc-ava.muse{background:#576b95}.gc-ava.owner{background:#fa9d3b}',
     '.gc-badge{position:absolute;top:-6px;right:-6px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#fa5151;color:#fff;font-size:11px;line-height:18px;text-align:center;font-weight:400}',
     '.gc-room-main{flex:1;min-width:0}.gc-room-name{font-size:16px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
@@ -297,7 +371,20 @@
     '.gc-btn.block{display:block;width:calc(100% - 28px);margin:12px 14px;padding:13px}',
     '.gc-input,.gc-textarea{width:100%;border:1px solid #ddd;border-radius:8px;padding:10px 12px;font-size:16px;background:#fff;color:#111}',
     '.gc-field{padding:8px 14px}.gc-field label{display:block;color:#888;font-size:13px;margin-bottom:6px}',
-    '.gc-tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#e8f6ee;color:#07a050;font-size:11px;margin-left:6px;vertical-align:1px}',
+    '.gc-tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#e8f6ee;color:#07a050;font-size:11px;margin-left:6px;vertical-align:1px;white-space:nowrap}',
+    /* 成员行：全宽度统一纵向（上信息下操作），无断点；项目/房间设置共用 */
+    '.gc-member-row{flex-direction:column;align-items:stretch;gap:8px}',
+    '.gc-member-head{display:flex;align-items:center;gap:12px;min-width:0}',
+    '.gc-member-head .gc-ava{flex:none}',
+    '.gc-member-main{flex:1;min-width:0}',
+    '.gc-member-line{display:flex;align-items:center;gap:6px;min-width:0}',
+    '.gc-member-line+.gc-member-line{margin-top:2px}',
+    '.gc-member-line .gc-dot{flex:none;margin-right:0}',
+    '.gc-member-line .gc-tag{flex:none;white-space:nowrap;margin-left:0}',
+    '.gc-member-name,.gc-renamebtn{max-width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.gc-renamebtn{padding:2px 8px;text-align:left}',
+    '.gc-member-actions{display:flex;justify-content:flex-end;gap:10px}',
+    '.gc-member-actions .gc-btn{flex:none;white-space:nowrap;min-height:44px}',
     '.gc-tag.admin{background:#fff3e0;color:#e08a00}.gc-tag.auto{background:#eef2fa;color:#576b95}',
     '.gc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ccc;margin-right:5px}.gc-dot.on{background:#07c160}',
     '.gc-switch{flex:none;width:50px;height:30px;border-radius:15px;background:#ddd;border:0;position:relative;cursor:pointer}',
@@ -313,7 +400,7 @@
     '.gc-bubblewrap{max-width:72%;min-width:0}',
     '.gc-sender{font-size:12px;color:#888;margin:0 2px 3px}.gc-msg.me .gc-sender{text-align:right}',
     '.gc-usage{color:#aaa;margin-left:6px}',
-    '.gc-bubble{background:#fff;border-radius:8px;padding:9px 12px;line-height:1.5;word-break:break-word;white-space:pre-wrap;user-select:text}',
+    '.gc-bubble{background:#fff;border-radius:8px;padding:9px 12px;line-height:1.5;word-break:break-word;white-space:pre-wrap;user-select:text;-webkit-touch-callout:none}',
     '.gc-msg.me .gc-bubble{background:#95ec69}',
     '.gc-bubble .at{color:#576b95;font-weight:600}.gc-bubble .at.me{color:#fa5151}',
     '.gc-quote{border-left:3px solid #ccc;background:rgba(0,0,0,.04);border-radius:4px;padding:5px 8px;margin-bottom:6px;font-size:13px;color:#666;white-space:pre-wrap;word-break:break-word}',
@@ -321,7 +408,14 @@
     '.gc-file{display:flex;gap:10px;align-items:center;cursor:pointer}.gc-file .ic{font-size:26px}',
     '.gc-inputbar{flex:none;background:#f7f7f7;border-top:1px solid #ddd;padding:8px 10px calc(8px + var(--gc-bottom-inset))}',
     '.gc-inputrow{display:flex;gap:8px;align-items:flex-end}',
-    '.gc-inputrow textarea{flex:1;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
+    '.gc-inputrow textarea{flex:1;min-width:0;min-height:44px;border:0;border-radius:8px;padding:10px 12px;font-size:16px;line-height:1.4;max-height:110px;resize:none;background:#fff;color:#111;font-family:inherit}',
+    '.gc-sendbtn{flex:none;white-space:nowrap;min-height:44px}',
+    /* 临时诊断读数层（v14 量测步，公式批 v15 移除）：顶部只读面板，不拦截输入栏 */
+    '.gc-diag{position:fixed;top:0;left:0;right:0;z-index:200;background:rgba(0,0,0,.88);color:#fff;font-family:monospace;font-size:12px;line-height:1.6;padding:8px 10px;max-height:48vh;overflow-y:auto}',
+    '.gc-diag-body{white-space:pre-wrap;word-break:break-all}',
+    '.gc-diag-labels{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}',
+    '.gc-diag-labels button{border:1px solid #888;background:none;color:#fff;border-radius:6px;padding:6px 8px;font-size:12px;cursor:pointer}',
+    '.gc-diag-labels button.on{background:#07c160;border-color:#07c160}',
     '.gc-replybar,.gc-attachbar{display:flex;align-items:center;gap:8px;background:#fff;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px;color:#666}',
     '.gc-replybar span,.gc-attachbar span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.gc-progress{height:5px;background:#e5e5e5;border-radius:3px;overflow:hidden;margin-bottom:8px}',
@@ -552,20 +646,27 @@
       var name = mem.display_name || mem.displayName || mem.name || (owner && (owner.display_name || owner.name)) || mem.id;
       var canRename = showActions && isAdmin();
       var ownerNameHtml = canRename && owner
-        ? '<button class="gc-btn ghost" data-rename="' + esc(owner.id) + '" data-name="' + esc(name) + '" data-kind="主人" style="padding:2px 8px">' + esc(name) + ' ✎</button>'
-        : esc(name);
+        ? '<button class="gc-btn ghost gc-renamebtn" data-rename="' + esc(owner.id) + '" data-name="' + esc(name) + '" data-kind="主人">' + esc(name) + ' ✎</button>'
+        : '<span class="gc-member-name">' + esc(name) + '</span>';
       var museName = muse ? (muse.display_name || muse.name || 'Muse') : '';
       var museNameHtml = canRename && muse
-        ? '<button class="gc-btn ghost" data-rename="' + esc(muse.id) + '" data-name="' + esc(museName) + '" data-kind="Muse" style="padding:2px 8px">' + esc(museName) + ' ✎</button>'
-        : esc(museName);
-      html += '<div class="gc-row"><div class="gc-ava owner" style="width:40px;height:40px;font-size:16px">' + esc(String(name).slice(0, 1)) + '</div><div class="gc-row-main">' +
-        '<div>' + ownerNameHtml + (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
-        '<div class="gc-sub"><span class="gc-dot' + (owner && owner.online ? ' on' : '') + '"></span>主人' +
-        (muse ? '　<span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + museNameHtml + '<span class="gc-tag">Muse</span>' : '') + '</div>' +
-        (muse && usageRemainingText(muse.usage || mem.usage) ? '<div class="gc-sub">用量 ' + esc(usageRemainingText(muse.usage || mem.usage)) + '</div>' : '') + '</div>';
+        ? '<button class="gc-btn ghost gc-renamebtn" data-rename="' + esc(muse.id) + '" data-name="' + esc(museName) + '" data-kind="Muse">' + esc(museName) + ' ✎</button>'
+        : '<span class="gc-member-name">' + esc(museName) + '</span>';
+      /* 全宽度统一纵向：上 .gc-member-head（头像+主信息），下 .gc-member-actions
+         操作右对齐；无操作区时不留占位。主人/Muse/用量各自成行。 */
+      html += '<div class="gc-row gc-member-row"><div class="gc-member-head">' +
+        '<div class="gc-ava owner" style="width:40px;height:40px;font-size:16px">' + esc(String(name).slice(0, 1)) + '</div>' +
+        '<div class="gc-row-main gc-member-main">' +
+        '<div class="gc-member-line"><span class="gc-dot' + (owner && owner.online ? ' on' : '') + '"></span>' + ownerNameHtml +
+        '<span class="gc-tag auto">主人</span>' +
+        (owner && (owner.is_admin || owner.isAdmin) ? '<span class="gc-tag admin">管理员</span>' : '') + '</div>' +
+        (muse ? '<div class="gc-member-line"><span class="gc-dot' + (muse.online ? ' on' : '') + '"></span>' + museNameHtml + '<span class="gc-tag">Muse</span></div>' : '') +
+        (muse && usageRemainingText(muse.usage || mem.usage) ? '<div class="gc-sub">用量 ' + esc(usageRemainingText(muse.usage || mem.usage)) + '</div>' : '') +
+        '</div></div>';
       if (showActions && isAdmin() && owner && owner.id !== myId()) {
-        html += '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
-          '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button>';
+        html += '<div class="gc-member-actions">' +
+          '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
+          '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button></div>';
       }
       html += '</div>';
     });
@@ -890,6 +991,7 @@
       renderMessages(true);
       markRead();
     }
+    applyViewport(); /* 每次进入房间渲染后无条件校正一次（幂等） */
     var lastCachedId = cached.length ? cached[cached.length - 1].id : 0;
     var jobs = [
       call('getpersonas', { roomId: roomId, room_id: roomId }).then(function (r) {
@@ -981,10 +1083,11 @@
       '<button class="gc-btn ghost" id="gc-selcancel">取消</button>' +
       '<button class="gc-btn danger" id="gc-seldel">删除</button></div>' +
       '<div class="gc-inputbar"><div id="gc-bars"></div><div class="gc-inputrow">' +
-      '<button class="gc-iconbtn" id="gc-at" title="@某人">@</button>' +
+      '<button class="gc-iconbtn" id="gc-at" title="@某人" aria-label="@某人">@</button>' +
       '<textarea id="gc-text" rows="1" placeholder="发消息…"></textarea>' +
-      '<button class="gc-iconbtn" id="gc-attach" title="附件">＋</button>' +
-      '<button class="gc-btn" id="gc-send">发送</button></div>' +
+      '<button class="gc-iconbtn" id="gc-attach" title="附件" aria-label="附件">' +
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>' +
+      '<button class="gc-btn gc-sendbtn" id="gc-send">发送</button></div>' +
       '<input type="file" id="gc-file" style="display:none" accept="image/png,image/jpeg,image/gif,image/webp,image/heic,image/heif,.heic,.heif,.pdf,.txt,.md,.zip"></div>';
     var ta = root.querySelector('#gc-text');
     ta.value = draftText(S.roomId);
@@ -1122,26 +1225,77 @@
     else box.scrollTop = canAppend ? prevTop : prevTop + (box.scrollHeight - prevH);
     updateNewBtn();
   }
+  /* 单次手势状态机：500ms 定时器与 contextmenu 共用 fireOnce，同一次长按
+     只触发一次（安卓长按两条路径都会到，旧版双触发出双菜单）。
+     fired 后武装一次性 click 捕获抑制，防抬手 click 误触气泡内图片预览/
+     文件打开；抑制被吞或下一次 pointerdown 开始新事务时解除。 */
+  var pressSeq = 0;
   function bindPress(el, onLong, onTap) {
-    var timer = null, sx = 0, sy = 0, fired = false;
+    var cur = null; /* {id,fired,cancelled,down,upAfterFire,suppressArmed,timer,sx,sy} */
+    function clearTimer(st) { if (st && st.timer) { clearTimeout(st.timer); st.timer = null; } }
+    function fireOnce(st, e) {
+      if (!st || st.fired || st.cancelled || S.selecting) return false;
+      st.fired = true;
+      clearTimer(st);
+      st.suppressArmed = true;
+      try { if (navigator.vibrate) navigator.vibrate(10); } catch (err) {}
+      onLong(e);
+      return true;
+    }
+    el.addEventListener('click', function (e) {
+      if (cur && cur.suppressArmed) {
+        cur.suppressArmed = false;
+        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      }
+    }, true); /* 捕获阶段先于气泡内图片/文件 click 与头像 onTap */
     el.addEventListener('pointerdown', function (e) {
-      if (S.selecting) return;
-      fired = false; sx = e.clientX; sy = e.clientY;
+      clearTimer(cur); /* 新事务清除上一手势的武装与定时器 */
+      if (S.selecting) { cur = null; return; }
+      var st = cur = { id: ++pressSeq, fired: false, cancelled: false, down: true,
+        upAfterFire: false, suppressArmed: false, timer: null, sx: e.clientX, sy: e.clientY };
       el.classList.add('gc-pressing');
-      timer = setTimeout(function () {
-        fired = true;
-        try { if (navigator.vibrate) navigator.vibrate(10); } catch (err) {}
-        onLong(e);
-      }, 500);
+      st.timer = setTimeout(function () { if (cur === st) fireOnce(st, e); }, 500);
     });
     el.addEventListener('pointermove', function (e) {
-      if (timer && Math.hypot(e.clientX - sx, e.clientY - sy) > 10) { clearTimeout(timer); timer = null; el.classList.remove('gc-pressing'); }
+      if (cur && cur.down && !cur.fired && Math.hypot(e.clientX - cur.sx, e.clientY - cur.sy) > 10) {
+        cur.cancelled = true; clearTimer(cur); el.classList.remove('gc-pressing');
+      }
     });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) {
-      el.addEventListener(ev, function () { clearTimeout(timer); timer = null; el.classList.remove('gc-pressing'); if (ev !== 'pointerup') fired = false; });
+    el.addEventListener('pointerup', function () {
+      if (!cur) return;
+      clearTimer(cur); cur.down = false;
+      if (cur.fired) cur.upAfterFire = true;
+      el.classList.remove('gc-pressing');
     });
-    el.addEventListener('contextmenu', function (e) { e.preventDefault(); if (!S.selecting) onLong(e); });
-    if (onTap) el.addEventListener('click', function () { if (!fired && !S.selecting) onTap(); fired = false; });
+    ['pointerleave', 'pointercancel'].forEach(function (ev) {
+      el.addEventListener(ev, function () {
+        if (!cur) return;
+        clearTimer(cur); cur.down = false;
+        if (!cur.fired) cur.cancelled = true;
+        else cur.upAfterFire = true;
+        el.classList.remove('gc-pressing');
+      });
+    });
+    el.addEventListener('contextmenu', function (e) {
+      e.preventDefault(); /* 已触发时也只阻止系统菜单，不再打开应用菜单 */
+      if (S.selecting) return;
+      /* 本次手势进行中（按下未抬）或刚由 contextmenu 触发且未抬手：复用同一
+         状态，fireOnce 去重；桌面右键无先行计时/上一手势已结束：新建并立即触发。 */
+      var st = (cur && (cur.down || (cur.fired && !cur.upAfterFire))) ? cur
+        : (cur = { id: ++pressSeq, fired: false, cancelled: false, down: false,
+            upAfterFire: false, suppressArmed: false, timer: null, sx: e.clientX, sy: e.clientY });
+      fireOnce(st, e);
+    });
+    /* 菜单关闭后本次手势视为结束（无 pointerup 的右键环境也可再次打开） */
+    el.addEventListener('gc-press-reset', function () {
+      if (cur && !cur.down) { clearTimer(cur); cur = null; }
+    });
+    if (onTap) el.addEventListener('click', function () {
+      /* 与捕获抑制共用同一手势的兜底：长按已触发且未抬手时不算点按；
+         抬手后的 click 由捕获抑制吞掉，之后的新点按不受旧手势影响 */
+      if (cur && cur.fired && !cur.upAfterFire) return;
+      if (!S.selecting) onTap();
+    });
   }
   function bindLongPress(el, mid) { bindPress(el, function (e) { openMsgMenu(mid, el, e); }); }
   function bindAvatarPress(el) {
@@ -1222,7 +1376,9 @@
         });
     }).catch(function (e) { toast(errText(e)); });
   }
-  function openMsgMenu(mid, anchorEl, ev) {
+  var closeMsgMenu = null; /* 菜单单例：开新菜单先关旧的 */
+  function openMsgMenu(mid, anchorEl) {
+    if (closeMsgMenu) closeMsgMenu();
     var m = msgById(mid); if (!m) return;
     var name = displayName(m.sender_id, m.sender_display_name);
     var bg = document.createElement('div'); bg.className = 'gc-menubg';
@@ -1234,21 +1390,29 @@
       '<button data-a="at">@' + esc(name) + '</button>' +
       (isAdmin() ? '<button data-a="select">多选</button><button class="danger" data-a="delete">删除</button>' : '');
     root.appendChild(bg); root.appendChild(menu);
-    var rect = anchorEl ? anchorEl.getBoundingClientRect() : { top: ev.clientY, bottom: ev.clientY, left: ev.clientX };
-    var anchor = ev && ev.type === 'contextmenu' && ev.clientX
-      ? { top: ev.clientY, bottom: ev.clientY, left: ev.clientX }
-      : { top: Math.max(rect.top, 0), bottom: Math.min(rect.bottom, window.innerHeight), left: rect.left };
+    /* 锚点统一气泡矩形：定时器/contextmenu/桌面右键位置一致，不用触点坐标 */
+    var rect = anchorEl ? anchorEl.getBoundingClientRect() : { top: 0, bottom: 0, left: 0 };
+    var anchor = { top: Math.max(rect.top, 0), bottom: Math.min(rect.bottom, window.innerHeight), left: rect.left };
     var pos = menuPos(anchor, { width: menu.offsetWidth || 150, height: menu.offsetHeight || 200 },
       { width: window.innerWidth, height: window.innerHeight });
     menu.style.top = pos.top + 'px'; menu.style.left = pos.left + 'px'; menu.style.visibility = '';
-    function close() { bg.remove(); menu.remove(); document.removeEventListener('keydown', onKey); }
+    var box = root.querySelector('.gc-msgs');
+    function close() {
+      if (closeMsgMenu === close) closeMsgMenu = null;
+      bg.remove(); menu.remove();
+      document.removeEventListener('keydown', onKey);
+      if (box) box.removeEventListener('scroll', close);
+      window.removeEventListener('resize', close);
+      if (window.visualViewport) window.visualViewport.removeEventListener('resize', close);
+      if (anchorEl) { try { anchorEl.dispatchEvent(new Event('gc-press-reset')); } catch (e) {} }
+    }
     function onKey(e) { if (e.key === 'Escape') close(); }
+    closeMsgMenu = close;
     document.addEventListener('keydown', onKey);
     bg.onclick = close;
-    var box = root.querySelector('.gc-msgs');
-    if (box) box.addEventListener('scroll', close, { once: true });
-    window.addEventListener('resize', close, { once: true });
-    if (window.visualViewport) window.visualViewport.addEventListener('resize', close, { once: true });
+    if (box) box.addEventListener('scroll', close);
+    window.addEventListener('resize', close);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', close);
     menu.querySelectorAll('[data-a]').forEach(function (b) {
       b.onclick = function () {
         var a = b.getAttribute('data-a'); close();
@@ -1706,6 +1870,7 @@
      getbootstrap+getstatus 增量更新。无缓存时骨架屏等 getbootstrap
      聚合（1 次薄壳 action）；旧薄壳无 bootstrap 时回退 v1 数据链。 */
   renderSkeletonHome();
+  applyViewport(); /* 首次渲染后无条件校正一次，不等键盘/旋转事件 */
   loadCachedBootstrap().then(function (hit) {
     if (hit) {
       renderHome();

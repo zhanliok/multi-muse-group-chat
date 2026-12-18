@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v13'), '首页显示界面版本 v13');
+assert(html.includes('界面 v14'), '首页显示界面版本 v14');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -99,7 +99,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 13, '__GC_BUNDLE_VERSION__ = 13');
+assert(window.__GC_BUNDLE_VERSION__ === 14, '__GC_BUNDLE_VERSION__ = 14');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -454,6 +454,270 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   await sleep(200);
   assert(!doc4.querySelector('#gc-unfile'), '待发送可取消');
   w4.close();
+}
+
+// ---- v14 第一批：长按单次手势/click 抑制、成员纵向、图标、applyViewport、诊断层 ----
+// 500ms 长按定时器可控推进（只拦截 delay=500 的 setTimeout，其余真实计时）
+async function makeWin14(opts = {}) {
+  const d = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>',
+    { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
+  const w = d.window, doc = w.document;
+  const timers500 = new Map(); let tid = 1000000;
+  const realST = w.setTimeout.bind(w), realCT = w.clearTimeout.bind(w);
+  w.setTimeout = (fn, ms, ...a) => { if (ms === 500) { const id = ++tid; timers500.set(id, () => fn(...a)); return id; } return realST(fn, ms, ...a); };
+  w.clearTimeout = (id) => { if (timers500.delete(id)) return; realCT(id); };
+  const dataX = structuredClone(data);
+  if (opts.messages) {
+    dataX.getmessages = { messages: opts.messages };
+    dataX.getcachedbootstrap.recent = { lobby: opts.messages, room2: [] };
+  }
+  if (opts.members) {
+    dataX.getmembers = { members: opts.members };
+    dataX.getcachedbootstrap.members = opts.members;
+  }
+  dataX.getbootstrap = { ...structuredClone(dataX.getcachedbootstrap), cached: false };
+  const callsX = [], sensX = [], fileGetCalls = {};
+  let openCount = 0;
+  w.open = () => { openCount++; return {}; };
+  w.__GC_BRIDGE__ = {
+    call(action, args) {
+      callsX.push(action);
+      if (action === 'getfilemeta') { const f = (opts.files || {})[args.fileId]; return Promise.resolve(f ? { name: f.name, mime: f.mime, size: 10 } : {}); }
+      if (action === 'getfile') { fileGetCalls[args.fileId] = (fileGetCalls[args.fileId] || 0) + 1; const f = (opts.files || {})[args.fileId]; return Promise.resolve(f && f.dataUrl ? { dataUrl: f.dataUrl } : {}); }
+      if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: [] });
+      if (action === 'sendmessage') { callsX.push('sendmessage:' + JSON.stringify(args.mentions)); return Promise.resolve({ id: 900, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: args.text, mentions: args.mentions, created_at: now }); }
+      return Promise.resolve(structuredClone(dataX[action] ?? {}));
+    },
+    confirmSensitive(req) { sensX.push(req); return Promise.resolve({ cancelled: true }); },
+  };
+  w.eval(bundle);
+  await sleep(300);
+  return { d, w, doc, callsX, sensX, fileGetCalls, get openCount() { return openCount; },
+    flush500() { const fns = [...timers500.values()]; timers500.clear(); fns.forEach((f) => f()); },
+    pending500: () => timers500.size };
+}
+const ptr14 = (w, el, type, x = 100, y = 100) =>
+  el.dispatchEvent(new w.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.querySelectorAll('.gc-menubg').length];
+{
+  // CSS 契约：图标/输入栏/成员纵向/诊断层（jsdom 无布局，只验契约）
+  assert(cssText.includes('.gc-iconbtn{flex:none;width:44px;height:44px;min-width:44px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-family:inherit;line-height:1'), 'CSS 图标按钮居中零 padding');
+  assert(cssText.includes('.gc-inputrow textarea{flex:1;min-width:0;min-height:44px'), 'CSS textarea min-width:0/min-height:44px');
+  assert(cssText.includes('.gc-sendbtn{flex:none;white-space:nowrap;min-height:44px}'), 'CSS 发送按钮 nowrap/flex:none/min-height:44px');
+  assert(cssText.includes('-webkit-touch-callout:none'), 'CSS 气泡/头像 touch-callout 抑制');
+  assert(cssText.includes('.gc-member-row{flex-direction:column;align-items:stretch'), 'CSS 成员行全宽度纵向');
+  assert(cssText.includes('.gc-member-actions{display:flex;justify-content:flex-end'), 'CSS 成员操作区右对齐');
+  assert(cssText.includes('.gc-member-actions .gc-btn{flex:none;white-space:nowrap;min-height:44px}'), 'CSS 成员操作按钮 nowrap/flex:none/min-height:44px');
+  assert(cssText.includes('.gc-member-main{flex:1;min-width:0}'), 'CSS 成员主信息 min-width:0');
+  assert(cssText.includes('.gc-member-line .gc-tag{flex:none;white-space:nowrap'), 'CSS 成员标签 nowrap');
+  assert(cssText.includes('.gc-member-name,.gc-renamebtn{max-width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'), 'CSS 改名按钮单行省略');
+  assert((cssText.match(/@media/g) || []).length === 1 && cssText.includes('@media (prefers-color-scheme:dark)'), 'CSS 无成员区断点媒体查询（仅深色模式）');
+  assert(cssText.includes('.gc-diag{position:fixed;top:0;'), 'CSS 诊断层顶部固定，不拦截输入栏');
+}
+// applyViewport 调用点 + 诊断层开关/字段 + 附件图标 DOM
+{
+  const h = await makeWin14(); const { w, doc } = h;
+  assert(w.__GC_TEST__.applyViewportCalls() >= 1, 'applyViewport 首次渲染后已调用');
+  assert(doc.getElementById('gc-root').style.getPropertyValue('--gc-vvh') !== '', 'applyViewport 首次调用写入 --gc-vvh');
+  assert(!doc.querySelector('.gc-diag'), '诊断层默认隐藏');
+  const ver = () => doc.querySelector('.gc-ver');
+  for (let i = 0; i < 4; i++) ver().click();
+  assert(!doc.querySelector('.gc-diag'), '连点版本行 4 次诊断层不开');
+  ver().click();
+  const diag = doc.querySelector('.gc-diag');
+  assert(diag && diag.parentNode === doc.body, '连点版本行 5 次诊断层打开（挂 body）');
+  const dt = diag.textContent;
+  for (const f of ['bundle v14', 'innerWidth', 'innerHeight', 'visualViewport', 'offsetTop', 'scale', 'safe-area', '--gc-bottom-inset', 'bottomGap', 'keyboard', 'root rect', 'inputbar', 'inputrow'])
+    assert(dt.includes(f), '诊断读数字段齐全: ' + f);
+  assert(diag.querySelectorAll('[data-diag-state]').length === 4, '诊断状态标签四组（导航显隐×键盘开关）');
+  diag.querySelector('[data-diag-state="导航隐藏·键盘开"]').click();
+  assert(doc.querySelector('.gc-diag-body').textContent.includes('状态 导航隐藏·键盘开'), '诊断状态标签可点选打在读数上');
+  const before = w.__GC_TEST__.applyViewportCalls();
+  doc.querySelector('[data-room="lobby"]').click();
+  assert(w.__GC_TEST__.applyViewportCalls() === before + 1, '进入房间渲染后 applyViewport 恰调用一次');
+  await sleep(350); // 跨过一次 250ms 刷新
+  assert(doc.querySelector('.gc-diag'), '进房间诊断层不消失');
+  assert(doc.querySelector('.gc-diag-body').textContent.includes('输入栏 inputbar rect bottom='), '诊断层房间内刷新输入栏读数');
+  const attach = doc.querySelector('#gc-attach');
+  assert(attach.getAttribute('aria-label') === '附件' && !!attach.querySelector('svg'), '附件按钮 aria-label + 内联 SVG 图标');
+  let fileClicks = 0; doc.querySelector('#gc-file').click = () => fileClicks++;
+  attach.click();
+  assert(fileClicks === 1, '附件点击仍触发 file input（诊断层不拦截输入栏）');
+  assert(doc.querySelector('#gc-send').classList.contains('gc-sendbtn'), '发送按钮带 gc-sendbtn');
+  doc.querySelector('[data-diag-close]').click();
+  assert(!doc.querySelector('.gc-diag'), '关闭诊断层完全移除');
+  await sleep(300);
+  assert(!doc.querySelector('.gc-diag'), '诊断层关闭后不复活（刷新定时器已停）');
+  doc.querySelector('#gc-back').click(); await sleep(300);
+  for (let i = 0; i < 5; i++) ver().click();
+  assert(!!doc.querySelector('.gc-diag'), '回首页连点 5 次诊断层再开');
+  for (let i = 0; i < 5; i++) ver().click();
+  assert(!doc.querySelector('.gc-diag'), '再连点 5 次诊断层关闭');
+  const before2 = w.__GC_TEST__.applyViewportCalls();
+  doc.querySelector('[data-room="lobby"]').click();
+  assert(w.__GC_TEST__.applyViewportCalls() === before2 + 1, '再次进入房间 applyViewport 再调用一次');
+  w.close();
+}
+// 长按真实顺序：定时器/contextmenu 双路径单例、click 抑制、图片/文件误触
+{
+  const msgs = [
+    { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '文本消息', mentions: [], created_at: now },
+    { id: 2, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '', mentions: [], file_id: 'f-img', created_at: now },
+    { id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '', mentions: [], file_id: 'f-doc', created_at: now },
+    { id: 4, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '', mentions: [], file_id: 'f-fail', created_at: now },
+  ];
+  const h = await makeWin14({ messages: msgs, files: {
+    'f-img': { name: 'a.png', mime: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' },
+    'f-doc': { name: 'a.pdf', mime: 'application/pdf', dataUrl: 'data:application/pdf;base64,AA==' },
+    'f-fail': { name: 'b.bin', mime: 'application/octet-stream' },
+  } });
+  const { w, doc } = h;
+  doc.querySelector('[data-room="lobby"]').click();
+  await sleep(350);
+  const bub = (id) => doc.querySelector(`[data-bubble="${id}"]`);
+  const escKey = () => doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  // 定时器先触发 → contextmenu 后到
+  ptr14(w, bub(1), 'pointerdown'); h.flush500();
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '长按定时器触发菜单恰好一个');
+  ptr14(w, bub(1), 'contextmenu');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '定时器后 contextmenu 不出双菜单');
+  ptr14(w, bub(1), 'pointerup'); ptr14(w, bub(1), 'click');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '长按抬手 click 被抑制，菜单仍在');
+  escKey();
+  assert(JSON.stringify(menus14(doc)) === '[0,0]', 'Esc 关闭菜单');
+  // contextmenu 先触发 → 定时器被清
+  ptr14(w, bub(1), 'pointerdown'); ptr14(w, bub(1), 'contextmenu');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]' && h.pending500() === 0, 'contextmenu 先触发菜单一个且定时器已清');
+  h.flush500();
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '推进过 500ms 仍只有一个菜单');
+  ptr14(w, bub(1), 'pointerup'); ptr14(w, bub(1), 'click');
+  doc.querySelector('.gc-menubg').click();
+  assert(JSON.stringify(menus14(doc)) === '[0,0]', '点遮罩关闭菜单');
+  // 连续两次 contextmenu + 桌面右键立即打开 + 管理员菜单项
+  ptr14(w, bub(1), 'contextmenu'); ptr14(w, bub(1), 'contextmenu');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '连续两次 contextmenu 仍只有一个菜单');
+  assert(doc.querySelector('.gc-msgmenu').innerHTML.includes('>多选</button>') && doc.querySelector('.gc-msgmenu').innerHTML.includes('>删除</button>'), '管理员长按菜单含多选/删除');
+  escKey();
+  ptr14(w, bub(1), 'contextmenu');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '桌面 contextmenu 立即打开（关闭后可再开）');
+  doc.querySelector('#gc-msgs').dispatchEvent(new w.Event('scroll', { bubbles: true }));
+  assert(JSON.stringify(menus14(doc)) === '[0,0]', '滚动关闭菜单');
+  // 移动 >10px 取消
+  ptr14(w, bub(1), 'pointerdown', 100, 100); ptr14(w, bub(1), 'pointermove', 140, 100); h.flush500();
+  assert(JSON.stringify(menus14(doc)) === '[0,0]', '长按移动 >10px 不开菜单（可控定时器）');
+  ptr14(w, bub(1), 'pointerup', 140, 100);
+  // 图片：短按预览、长按不预览、抑制后短按不误吞
+  const img = () => doc.querySelector('[data-file="f-img"] img');
+  assert(!!img(), '图片消息已加载');
+  ptr14(w, img(), 'click');
+  assert(!!doc.querySelector('.gc-preview'), '短按图片预览正常打开');
+  doc.querySelector('.gc-preview').click();
+  assert(!doc.querySelector('.gc-preview'), '预览可关闭');
+  ptr14(w, img(), 'pointerdown'); h.flush500();
+  assert(JSON.stringify(menus14(doc)) === '[1,1]', '长按图片气泡菜单一个');
+  ptr14(w, img(), 'pointerup'); ptr14(w, img(), 'click');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]' && !doc.querySelector('.gc-preview'), '长按图片抬手 click 抑制，不误开预览');
+  escKey();
+  ptr14(w, img(), 'pointerdown'); ptr14(w, img(), 'pointerup'); ptr14(w, img(), 'click');
+  assert(!!doc.querySelector('.gc-preview'), '抑制后下一次短按不被误吞，预览打开');
+  doc.querySelector('.gc-preview').click();
+  // 文件：长按不打开、短按打开
+  const docBox = () => doc.querySelector('[data-file="f-doc"]');
+  ptr14(w, docBox(), 'pointerdown'); h.flush500(); ptr14(w, docBox(), 'pointerup'); ptr14(w, docBox(), 'click');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]' && h.openCount === 0, '长按文件气泡不误打开文件');
+  escKey();
+  ptr14(w, docBox(), 'click');
+  assert(h.openCount === 1, '短按文件正常打开');
+  // 加载失败附件：长按不重试、短按重试
+  const failBox = () => doc.querySelector('[data-file="f-fail"]');
+  const failBefore = h.fileGetCalls['f-fail'];
+  ptr14(w, failBox(), 'pointerdown'); h.flush500(); ptr14(w, failBox(), 'pointerup'); ptr14(w, failBox(), 'click');
+  assert(JSON.stringify(menus14(doc)) === '[1,1]' && h.fileGetCalls['f-fail'] === failBefore, '长按失败附件不误触发重试');
+  escKey();
+  ptr14(w, failBox(), 'click');
+  await sleep(200);
+  assert(h.fileGetCalls['f-fail'] === failBefore + 1, '短按失败附件正常重试');
+  // 多选模式不开菜单
+  ptr14(w, bub(1), 'contextmenu');
+  doc.querySelector('[data-a="select"]').click();
+  await sleep(150);
+  ptr14(w, bub(1), 'pointerdown'); h.flush500(); ptr14(w, bub(1), 'contextmenu');
+  assert(JSON.stringify(menus14(doc)) === '[0,0]', '多选模式长按不开菜单');
+  ptr14(w, bub(1), 'pointerup');
+  doc.querySelector('#gc-selcancel').click();
+  await sleep(150);
+  w.close();
+}
+// 头像长按同序：只插入一个 @、mentions 一条、聚焦一次；点按仍可用
+{
+  const h = await makeWin14(); const { w, doc } = h;
+  doc.querySelector('[data-room="lobby"]').click();
+  await sleep(350);
+  const ta = doc.querySelector('#gc-text');
+  ta.value = '';
+  let focusCount = 0;
+  ta.addEventListener('focus', () => focusCount++);
+  const ava = doc.querySelector('[data-ava="muse-test"]');
+  ptr14(w, ava, 'pointerdown'); h.flush500(); ptr14(w, ava, 'contextmenu'); ptr14(w, ava, 'pointerup'); ptr14(w, ava, 'click');
+  assert(ta.value === '@测试 Muse ' && ta.value.split('@测试 Muse').length === 2, '头像长按只插入一个 @: ' + JSON.stringify(ta.value));
+  assert(focusCount === 1, '头像长按只聚焦一次（双触发被状态机挡住）');
+  doc.querySelector('#gc-send').click();
+  await sleep(250);
+  assert(h.callsX.includes('sendmessage:["muse-test"]'), '头像长按 mentions 状态只有一条');
+  const ta2 = doc.querySelector('#gc-text');
+  ta2.value = '';
+  doc.querySelector('[data-ava="muse-test"]').click();
+  await sleep(100);
+  assert(ta2.value === '@测试 Muse ', '头像点按仍插入 @');
+  w.close();
+}
+// 成员区结构：纵向分层、操作区仅管理员看他人、属性与敏感确认不变、房间设置共用
+{
+  const longOwner = '这是一个特别特别长的成员主人名字用来验证省略';
+  const longMuse = '这是一个特别特别长的 Muse 名字用来验证省略';
+  const members = [
+    { id: 'm1', display_name: 'James', identities: [
+      { id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: [] },
+      { id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now } }] },
+    { id: 'm2', display_name: longOwner, identities: [
+      { id: 'owner-test', kind: 'owner', display_name: longOwner, is_admin: false, online: false, personas: [] },
+      { id: 'muse-test', kind: 'muse', display_name: longMuse, is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: now } }] },
+  ];
+  const h = await makeWin14({ members }); const { w, doc } = h;
+  doc.querySelector('#gc-gear').click();
+  await sleep(350);
+  const rows = doc.querySelectorAll('.gc-member-row');
+  assert(rows.length === 2, '项目设置成员行两行');
+  assert(!!rows[0].querySelector('.gc-member-head') && !!rows[0].querySelector('.gc-member-main'), '成员行 head/main 分层');
+  assert(!rows[0].querySelector('.gc-member-actions'), '管理员看自己无操作区');
+  const actions = doc.querySelectorAll('.gc-member-actions');
+  assert(actions.length === 1 && !!actions[0].querySelector('[data-transfer]') && !!actions[0].querySelector('[data-remove]'), '管理员看他人有操作区（转让/移除各一）');
+  assert(rows[1].querySelectorAll('.gc-member-line').length === 2, '主人行与 Muse 行各自成行');
+  const renameBtns = [...doc.querySelectorAll('[data-rename]')];
+  assert(renameBtns.length === 4 && renameBtns.every((b) => b.classList.contains('gc-renamebtn') && b.getAttribute('data-name') && b.getAttribute('data-kind')), '改名按钮省略类与 data-rename/data-name/data-kind 属性齐全');
+  assert(renameBtns.some((b) => b.getAttribute('data-name') === longOwner) && renameBtns.some((b) => b.getAttribute('data-name') === longMuse), '长主人名/长 Muse 名改名按钮完整');
+  const html14 = doc.getElementById('gc-root').innerHTML;
+  assert(html14.includes('>主人</span>') && html14.includes('>管理员</span>') && html14.includes('用量 剩余 45%'), '成员标签与用量同时存在结构完整');
+  doc.querySelector('[data-transfer]').click();
+  await sleep(150);
+  assert(h.sensX.length === 1 && h.sensX[0].type === 'transferadmin', '转让点击走原敏感确认');
+  doc.querySelector('[data-remove]').click();
+  await sleep(150);
+  assert(h.sensX.length === 2 && h.sensX[1].action === 'removemember', '移除点击走原敏感确认');
+  renameBtns[0].click();
+  await sleep(150);
+  assert(!!doc.querySelector('[data-k="name"]'), '改名点击打开原改名弹层');
+  doc.querySelector('[data-act="cancel"]').click();
+  await sleep(100);
+  // 房间设置共用成员行、无操作区无占位
+  doc.querySelector('#gc-back').click();
+  await sleep(350);
+  doc.querySelector('[data-room="lobby"]').click();
+  await sleep(350);
+  doc.querySelector('#gc-roomset').click();
+  await sleep(250);
+  assert(doc.querySelectorAll('.gc-member-row').length === 2 && !doc.querySelector('.gc-member-actions') && !doc.querySelector('[data-rename]'), '房间设置共用成员行且无操作区/改名');
+  w.close();
 }
 
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');
