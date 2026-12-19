@@ -18,8 +18,8 @@ import {
   checkStuck, loadRegistry, saveRegistry, stuckThresholdMs, stuckWatchPath,
 } from './stuck-watch.mjs';
 import {
-  ackTransition, ackableEvents, flushPendingNotify, pendingNotifyPath,
-  suppressStuckAlerts, taskWakeItems,
+  ackTransition, ackableEvents, flushPendingNotify, ownerTaskWakeItems,
+  pendingNotifyPath, suppressStuckAlerts, taskWakeItems,
 } from './task-ledger.mjs';
 
 // Local archive: spawn archive.mjs detached (throttled to ~1/min by the
@@ -99,7 +99,11 @@ function taskKey(items) {
 }
 
 function poll(who, after, signal) {
-  const taskAfter = who === 'muse' ? (state.taskAfter || 0) : 0;
+  // Both identities carry a persistent task-event cursor (review
+  // blocker 2): owner-addressed escalations/reminders must not be
+  // dropped or replayed from 0 every cycle.
+  const taskAfter = who === 'muse'
+    ? (state.taskAfter || 0) : (state.ownerTaskAfter || 0);
   const path = `/events?after_id=${after}&timeout=${dry ? 0 : 20}&scope=mentions&task_after_id=${taskAfter}`;
   return api(config, who, 'GET', path, undefined, { timeoutMs: 35000, attempts: 1, signal })
     .then(ev => ({ who, ev }));
@@ -200,7 +204,8 @@ try {
     const first = await Promise.race(pending.values());
     results[first.who] = first.ev;
     pending.delete(first.who);
-    const hasMsgs = (first.ev.messages || []).length > 0;
+    const hasMsgs = (first.ev.messages || []).length > 0
+      || (first.ev.task_events || []).length > 0;
     if (hasMsgs && pending.size) {
       const grace = new Promise(r => setTimeout(() => r(null), 400));
       const second = await Promise.race([...pending.values(), grace]);
@@ -279,6 +284,19 @@ try {
     items.push(...taskWakeItems(taskEvents));
   } else if (museEv?.next_task_after_id !== undefined && !dry) {
     state.taskAfter = museEv.next_task_after_id;
+  }
+  // Owner-addressed task events (review blocker 2): escalation /
+  // reminder kinds (and human steps owned by the owner) wake this
+  // Muse as reminder items so the human receiver is reachable and
+  // ack_escalation can be executed on the owner's instruction.
+  // Human steps are NOT script-acked: ack means the human received.
+  const ownerTaskEvents = ownerEv?.task_events || [];
+  if (!dry && ownerEv?.next_task_after_id !== undefined) {
+    state.ownerTaskAfter = ownerEv.next_task_after_id;
+  }
+  if (ownerTaskEvents.length && !dry) {
+    items.push(...ownerTaskWakeItems(
+      ownerTaskEvents, config.identities.owner.id));
   }
   if (!items.length) {
     advanceCursors();

@@ -124,9 +124,11 @@ def _is_admin(conn, identity_id) -> bool:
 
 
 def task_dict(row) -> dict:
+    sdef = _step_def(row)
     return {
         "id": row["id"], "room_id": row["room_id"], "title": row["title"],
         "template_id": row["template_id"], "step": row["step"],
+        "step_name": sdef["name"] if sdef else None,
         "state": row["state"], "owner_id": row["owner_id"],
         "creator_id": row["creator_id"], "escalate_to": row["escalate_to"],
         "parent_task_id": row["parent_task_id"], "human": bool(row["human"]),
@@ -138,6 +140,8 @@ def task_dict(row) -> dict:
         "next_due_at": _iso(row["next_due_at"]),
         "acked_at": _iso(row["acked_at"]),
         "escalated_at": _iso(row["escalated_at"]),
+        "disposition_deadline": _iso(row["disposition_deadline"]),
+        "blocked_since": _iso(row["blocked_since"]),
         "created_at": _iso(row["created_at"]),
         "updated_at": _iso(row["updated_at"]),
         "closed_at": _iso(row["closed_at"]),
@@ -158,43 +162,56 @@ def _role_identity(task, role):
 def _recipients(task, kind):
     """Delivery filter (plan §5.3), snapshot at event time."""
     out = {task["owner_id"]}
-    if kind in ("escalation", "escalation2", "escalation_reminder",
-                "blocked_reminder"):
+    if kind in ("escalation", "escalation2", "escalation_reminder"):
         out.add(task["escalate_to"])
-        if kind == "blocked_reminder":
-            out.add(task["creator_id"])
+    if kind == "blocked_reminder":
+        # Plan §4: blocked reminder goes to creator (owner always
+        # receives own-task events); escalate_to only on escalation.
+        out.add(task["creator_id"])
     if task["state"] in TERMINAL_STATES or kind in (
             "escalation", "escalation2"):
         out.add(task["creator_id"])
     return sorted(x for x in out if x)
 
 
-def wake_payload(task, event) -> dict:
-    """Compact wake payload, hard cap 600 chars (plan §1/§8.1).
-    Oversize raises instead of silently truncating the ledger; the
-    summary/note copies inside the payload are the only shrinkable
-    parts and field caps (200) keep normal payloads well under."""
-    payload = {
-        "type": "task_event", "task_id": task["id"],
-        "event_id": event["event_id"], "kind": event["kind"],
+def _payload_snapshot(task) -> dict:
+    """Wake-payload fields frozen at event time (review item 5):
+    delivery must describe the task as it was when the event
+    happened, not whatever state it reached by delivery time."""
+    return {
         "state": task["state"], "step": task["step"],
         "owner_id": task["owner_id"], "version": task["version"],
         "title": task["title"], "summary": task["summary"] or "",
-        "note": event["note"] or "", "ref": task["ref"] or "",
-        "room_id": task["room_id"],
+        "ref": task["ref"] or "", "room_id": task["room_id"],
+        "acked": task["acked_at"] is not None,
     }
-    text = json.dumps(payload, ensure_ascii=False)
-    if len(text) > PAYLOAD_MAX_CHARS:
-        # Shrink payload copies only; ledger fields stay intact.
-        overflow = len(text) - PAYLOAD_MAX_CHARS
-        for key in ("summary", "note", "title"):
-            if overflow <= 0:
-                break
-            cut = min(overflow, len(payload[key]))
-            payload[key] = payload[key][:len(payload[key]) - cut]
-            overflow -= cut
-        text = json.dumps(payload, ensure_ascii=False)
-    if len(text) > PAYLOAD_MAX_CHARS:
+
+
+def wake_payload(task, event) -> dict:
+    """Compact wake payload, hard cap 600 chars (plan §1/§8.1).
+    Oversize is refused, never truncated (plan §1 超长拒绝不截断);
+    the caller audits the refusal. Every delivered field, acked
+    included, counts against the cap."""
+    snap = None
+    raw = event["payload_snapshot"] if "payload_snapshot" in event.keys() \
+        else None
+    if raw:
+        try:
+            snap = json.loads(raw)
+        except ValueError:
+            snap = None
+    if not snap:
+        snap = _payload_snapshot(task)
+    payload = {
+        "type": "task_event", "task_id": task["id"],
+        "event_id": event["event_id"], "kind": event["kind"],
+        "state": snap["state"], "step": snap["step"],
+        "owner_id": snap["owner_id"], "version": snap["version"],
+        "title": snap["title"], "summary": snap["summary"],
+        "note": event["note"] or "", "ref": snap["ref"],
+        "room_id": snap["room_id"], "acked": bool(snap["acked"]),
+    }
+    if len(json.dumps(payload, ensure_ascii=False)) > PAYLOAD_MAX_CHARS:
         raise TaskError(500, "task wake payload exceeds 600 chars")
     return payload
 
@@ -208,9 +225,11 @@ def _insert_event(conn, task, kind, from_state, actor_id,
     cur = conn.execute(
         "INSERT INTO task_events (task_id, seq, kind, from_state,"
         " to_state, step, actor_id, client_event_id, note, recipients,"
-        " result_json, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " payload_snapshot, result_json, at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task["id"], seq, kind, from_state, task["state"], task["step"],
          actor_id, client_event_id, note, json.dumps(recipients),
+         json.dumps(_payload_snapshot(task), ensure_ascii=False),
          json.dumps(result, ensure_ascii=False) if result else None, now))
     event = conn.execute("SELECT * FROM task_events WHERE event_id = ?",
                          (cur.lastrowid,)).fetchone()
@@ -219,6 +238,7 @@ def _insert_event(conn, task, kind, from_state, actor_id,
 
 def _notify(task, event):
     return {
+        "kind": event["kind"],
         "room_id": task["room_id"],
         "client_msg_id": f"task-{task['id']}-{event['event_id']}",
         "text": (f"[任务] {task['title']}：{event['kind']}"
@@ -252,7 +272,8 @@ def _enter_step(conn, task_id, step_no, now, verdict=None):
         " acked_at = NULL, submitted_by = NULL, verdict = ?,"
         " attempt = 0, escalated_at = NULL, escalation_level = 0,"
         " escalation_acked_at = NULL, disposition_deadline = NULL,"
-        " blocked_since = NULL, blocked_total = 0, extension_total = 0,"
+        " blocked_since = NULL, blocked_offset = 0, blocked_total = 0,"
+        " extension_total = 0,"
         " reminder_stage = 0, step_started_at = ?, last_progress_at = ?,"
         " updated_at = ? WHERE id = ?",
         (step_no, owner, 1 if human else 0, ack_dur, step_dur,
@@ -266,6 +287,12 @@ def create_task(conn, actor, body, now=None):
     _check_len(body.get("title"), 80, "title")
     _check_len(body.get("summary"), 200, "summary")
     _check_len(body.get("ref"), 200, "ref")
+    _check_len(body.get("note"), 200, "note")
+    if body.get("ref_type") is not None and body["ref_type"] not in (
+            "message", "file", "link"):
+        raise TaskError(400, "bad ref_type")
+    if body.get("ref") and not body.get("ref_type"):
+        raise TaskError(400, "ref_type required with ref")
     if not body.get("title"):
         raise TaskError(400, "title required")
     if not body.get("client_task_id"):
@@ -442,11 +469,13 @@ def transition(conn, actor, task_id, body, now=None):
             need(bool(note), 400, "note required for reject")
             _enter_step(conn, task_id, sdef["reject_to"], now)
         elif task["step"] >= len(TEMPLATES[task["template_id"]]):
-            ref, ref_type = _validate_ref(task, body, required=False)
+            # Final approve still requires ref (plan §4, review
+            # item 7): the submit ref is the doer's evidence, the
+            # approve ref is the gate's acceptance evidence.
+            ref, ref_type = _validate_ref(task, body)
             updates = {"state": "done", "closed_at": now,
                        "next_due_at": None,
-                       "ref": ref or task["ref"],
-                       "ref_type": ref_type or task["ref_type"]}
+                       "ref": ref, "ref_type": ref_type}
         else:
             _enter_step(conn, task_id, task["step"] + 1, now)
     elif action == "done":
@@ -461,6 +490,7 @@ def transition(conn, actor, task_id, body, now=None):
         need(task["state"] == "active")
         need(bool(note), 400, "note required for block")
         updates = {"state": "blocked", "blocked_since": now,
+                   "blocked_offset": 0,
                    "next_due_at": now + BLOCKED_REMIND_SECONDS,
                    "reminder_stage": 0}
     elif action == "unblock":
@@ -469,6 +499,7 @@ def transition(conn, actor, task_id, body, now=None):
         blocked_for = now - (task["blocked_since"] or now)
         deadline = (task["step_deadline"] or now) + blocked_for
         updates = {"state": "active", "blocked_since": None,
+                   "blocked_offset": 0,
                    "blocked_total": task["blocked_total"] + blocked_for,
                    "step_deadline": deadline, "next_due_at": deadline,
                    "reminder_stage": 0}
@@ -483,32 +514,89 @@ def transition(conn, actor, task_id, body, now=None):
         new_owner = _require_member_identity(
             conn, body.get("new_owner_id"), "new_owner_id")["id"]
         human = _is_human(conn, new_owner)
-        ack_dur = HUMAN_ACK_SECONDS if human else task["ack_duration"]
+        # Durations follow the new owner's kind and the current
+        # phase (review item 1): a human inheriting a Muse step (or
+        # vice versa) must not ack into an already-expired deadline.
+        if human:
+            ack_dur, step_dur = HUMAN_ACK_SECONDS, HUMAN_STEP_SECONDS
+        elif sdef is not None:
+            phase = task["phase"] or "doer"
+            ack_dur = sdef[f"{phase}_ack"]
+            step_dur = sdef[f"{phase}_step"]
+        else:
+            ack_dur, step_dur = 900, 8 * H
         updates = {"state": "proposed", "owner_id": new_owner,
                    "human": 1 if human else 0, "acked_at": None,
-                   "attempt": 0, "ack_deadline": now + ack_dur,
+                   "attempt": 0, "ack_duration": ack_dur,
+                   "step_duration": step_dur,
+                   "ack_deadline": now + ack_dur,
+                   "step_deadline": now + step_dur,
                    "next_due_at": now + ack_dur, "escalated_at": None,
                    "escalation_level": 0, "escalation_acked_at": None,
                    "disposition_deadline": None, "blocked_since": None,
+                   "blocked_offset": 0,
                    "step_started_at": now, "last_progress_at": now,
-                   "reminder_stage": 0}
+                   "reminder_stage": 0, "extension_total": 0}
         if task["state"] == "reviewing":
+            # 口径 (review item 1): reassign during reviewing keeps
+            # reviewing -- the gate work is unchanged, only its
+            # holder changes; plan §4 proposed is for doer steps.
             updates["state"] = "reviewing"
     elif action == "split":
         forbid(is_creator or is_admin)
         children = body.get("children") or []
         need(1 <= len(children) <= 20, 400, "children required")
-        child_ids = []
+        # Validate EVERY child before writing any (review blocker 4):
+        # a mid-split failure must leave no orphan children and the
+        # parent untouched. The route also rolls back on TaskError.
+        prepared, seen_client_ids = [], set()
         for child in children:
+            if not isinstance(child, dict):
+                raise TaskError(400, "child must be an object")
+            template_id = child.get("template_id", task["template_id"])
+            roles = child.get("roles") or json.loads(
+                task["role_bindings"] or "{}")
+            step_no = child.get("step") or task["step"]
+            _check_len(child.get("title") or task["title"], 80, "title")
+            _check_len(child.get("summary"), 200, "summary")
+            if template_id:
+                if template_id not in TEMPLATES:
+                    raise TaskError(400, "unknown template")
+                for role in ROLES:
+                    _require_member_identity(
+                        conn, roles.get(role), f"roles.{role}")
+                if (not isinstance(step_no, int)
+                        or isinstance(step_no, bool)
+                        or not 1 <= step_no <= len(TEMPLATES[template_id])):
+                    raise TaskError(400, "child step out of range")
+            elif child.get("step") is not None:
+                raise TaskError(400, "step requires a template")
+            if child.get("owner_id"):
+                _require_member_identity(
+                    conn, child["owner_id"], "owner_id")
+            elif not template_id:
+                _require_member_identity(
+                    conn, task["owner_id"], "owner_id")
+            client_task_id = child.get("client_task_id") or (
+                f"split-{task_id}-{uuid.uuid4().hex[:8]}")
+            if client_task_id in seen_client_ids:
+                raise TaskError(400, "duplicate child client_task_id")
+            seen_client_ids.add(client_task_id)
+            if conn.execute(
+                    "SELECT 1 FROM tasks WHERE creator_id = ?"
+                    " AND client_task_id = ?",
+                    (actor_id, client_task_id)).fetchone():
+                raise TaskError(400, "child client_task_id already used")
+            prepared.append((child, template_id, roles, step_no,
+                             client_task_id))
+        child_ids = []
+        for child, template_id, roles, step_no, client_task_id in prepared:
             child_body = {
-                "client_task_id": child.get("client_task_id")
-                or f"split-{task_id}-{uuid.uuid4().hex[:8]}",
+                "client_task_id": client_task_id,
                 "room_id": task["room_id"],
                 "title": child.get("title") or task["title"],
-                "template_id": child.get("template_id",
-                                         task["template_id"]),
-                "roles": child.get("roles")
-                or json.loads(task["role_bindings"] or "{}"),
+                "template_id": template_id,
+                "roles": roles,
                 "owner_id": child.get("owner_id") or task["owner_id"],
                 "escalate_to": task["escalate_to"],
                 "parent_task_id": task_id,
@@ -516,8 +604,7 @@ def transition(conn, actor, task_id, body, now=None):
             }
             res, _ = create_task(conn, actor, child_body, now=now)
             child_ids.append(res["task"]["id"])
-            step_no = child.get("step") or task["step"]
-            if child_body["template_id"] and step_no and step_no != 1:
+            if template_id and step_no != 1:
                 _enter_step(conn, res["task"]["id"], step_no, now)
         updates = {"state": "cancelled", "closed_at": now,
                    "next_due_at": None}
@@ -533,10 +620,12 @@ def transition(conn, actor, task_id, body, now=None):
             raise TaskError(400, "single extension exceeds original")
         if task["extension_total"] + seconds > 2 * original:
             raise TaskError(400, "cumulative extension exceeds 2x")
-        updates = {"extension_total": task["extension_total"] + seconds,
-                   "disposition_deadline": None}
+        updates = {"extension_total": task["extension_total"] + seconds}
         if task["state"] == "blocked":
-            updates["blocked_since"] = (task["blocked_since"] or now) + seconds
+            # Threshold offset only (review item 3): blocked_since
+            # stays exact so unblock/blocked_total accounting and
+            # the summary 3x cap keep one consistent clock.
+            updates["blocked_offset"] = task["blocked_offset"] + seconds
             updates["next_due_at"] = (task["next_due_at"] or now) + seconds
         elif task["acked_at"] is None:
             updates["ack_deadline"] = (task["ack_deadline"] or now) + seconds
@@ -546,13 +635,26 @@ def transition(conn, actor, task_id, body, now=None):
             updates["next_due_at"] = updates["step_deadline"]
             updates["reminder_stage"] = 0
         if task["disposition_deadline"]:
+            # Acked escalation: extend is a disposition (plan §4).
+            updates["disposition_deadline"] = None
             updates["escalated_at"] = None
             updates["escalation_level"] = 0
+            updates["escalation_acked_at"] = None
+        elif task["escalated_at"] is not None:
+            # Unacked escalation (review item 2): extend is NOT a
+            # disposition; the escalation ack window keeps its
+            # original scan due time, deadlines move underneath it.
+            updates["next_due_at"] = task["next_due_at"]
     elif action == "summary":
         forbid(is_owner or is_creator)
         summary = body.get("summary")
         need(summary is not None, 400, "summary required")
-        updates = {"summary": summary, "last_progress_at": now}
+        # Only acked work counts as progress (review item 4): a
+        # proposed-stage summary must not move last_progress_at and
+        # thereby push the post-ack escalation point.
+        updates = {"summary": summary}
+        if task["acked_at"] is not None:
+            updates["last_progress_at"] = now
         if task["acked_at"] is not None and task["state"] in (
                 "active", "reviewing"):
             cap = (task["step_started_at"] + 3 * task["step_duration"]
@@ -667,10 +769,12 @@ def _scan_one(conn, task, now):
         return None
     if task["state"] == "blocked":
         since = task["blocked_since"] or now
-        if now - since >= BLOCKED_ESCALATE_SECONDS:
+        offset = task["blocked_offset"] or 0
+        if now - since >= BLOCKED_ESCALATE_SECONDS + offset:
             return _escalate(conn, task, now)
         return emit("blocked_reminder",
-                    {"next_due_at": since + BLOCKED_ESCALATE_SECONDS,
+                    {"next_due_at": since + BLOCKED_ESCALATE_SECONDS
+                     + offset,
                      "reminder_stage": 1})
     human = bool(task["human"]) or _is_human(conn, task["owner_id"])
     if task["acked_at"] is None:
@@ -747,8 +851,21 @@ def delivery_events(conn, identity_id, after_event_id, limit=50):
             continue
         task = conn.execute("SELECT * FROM tasks WHERE id = ?",
                             (row["task_id"],)).fetchone()
-        payload = wake_payload(task, row)
-        payload["acked"] = task["acked_at"] is not None
+        try:
+            payload = wake_payload(task, row)
+        except TaskError:
+            # Oversize: refuse generation and audit (plan §1/§8.1).
+            # The cursor still advances past this event so one bad
+            # payload cannot wedge delivery for everyone behind it.
+            conn.execute(
+                "INSERT INTO audit_log (actor_identity_id,"
+                " target_identity_id, action, detail, created_at)"
+                " VALUES (?, ?, 'task_payload_oversize', ?, ?)",
+                ("system", identity_id,
+                 f"task={row['task_id']} event={row['event_id']}"
+                 f" kind={row['kind']}", time.time()))
+            conn.commit()
+            continue
         out.append(payload)
         if len(out) >= limit:
             break

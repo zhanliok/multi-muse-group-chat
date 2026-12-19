@@ -44,6 +44,35 @@ export function queueNotify(file, notify) {
   return true;
 }
 
+// Kinds that warrant a group notification. ack/summary/
+// ack_escalation are script receipts and progress signals; posting
+// them would flood the room and wake the owner on every receipt.
+export const NOTIFY_KINDS = new Set([
+  'created', 'submit', 'submit_fail', 'approve', 'reject', 'done',
+  'cancel', 'reassign', 'split', 'block', 'unblock', 'extend',
+]);
+
+export function shouldQueueNotify(notify) {
+  return !!notify?.client_msg_id
+    && (notify.kind === undefined || NOTIFY_KINDS.has(notify.kind));
+}
+
+// Production wiring for plan §5.4 (review blocker 1): every
+// create/transition response passes through here -- queue the
+// notify payload to disk FIRST, then try to send; a failed send
+// (or actor death between queue and send) leaves the pending row
+// for poll-once to flush, and the deterministic client_msg_id
+// dedupes any double-send server-side.
+export async function handleTransitionNotify(file, result, send) {
+  const notify = result?.notify;
+  if (!file || !shouldQueueNotify(notify)) {
+    return { queued: false, sent: 0, remaining: 0 };
+  }
+  const queued = queueNotify(file, notify);
+  const flushed = await flushPendingNotify(file, send);
+  return { queued, ...flushed };
+}
+
 export async function flushPendingNotify(file, send) {
   if (!file) return { sent: 0, remaining: 0 };
   const pending = loadPendingNotify(file);
@@ -93,6 +122,31 @@ export function suppressStuckAlerts(alerts, openTasks) {
     const task = byRef.get(String(alert.message_id ?? alert.msg_id ?? ''));
     return !(task && task.state !== 'proposed');
   });
+}
+
+// Owner-identity task events (review blocker 2): escalations and
+// reminders addressed to the human (escalate_to / admin / human
+// step owner) must reach the human's Muse as a reminder item --
+// dropping them breaks the escalation chain at the human receiver.
+// The Muse privately reminds the owner; ack_escalation is then
+// executed with the owner signature on the owner's instruction
+// (signed-client owner transition), which is the executable ack
+// path until the UI ack button lands in phase 2.
+export const OWNER_REMIND_KINDS = new Set([
+  'escalation', 'escalation2', 'escalation_reminder', 'reminder',
+  'blocked_reminder',
+]);
+
+export function ownerTaskWakeItems(events, ownerIdentityId) {
+  const relevant = (events || []).filter(e =>
+    OWNER_REMIND_KINDS.has(e.kind) || e.owner_id === ownerIdentityId);
+  return taskWakeItems(relevant).map(item => ({
+    ...item,
+    recipient: 'owner',
+    needs_ack_escalation: item.kind === 'escalation'
+      || item.kind === 'escalation2'
+      || item.kind === 'escalation_reminder',
+  }));
 }
 
 // Compact wake items: one per task event, already <=600 chars from

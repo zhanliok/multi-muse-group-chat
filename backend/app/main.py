@@ -1258,7 +1258,13 @@ def create_app(data_dir: str) -> FastAPI:
                     conn, identity, body)
                 conn.commit()
         except task_ledger.TaskError as exc:
+            # Never leave partial writes in the shared connection
+            # for a later unrelated commit to flush (blocker 4).
+            store.conn().rollback()
             raise ApiError(exc.status, exc.detail)
+        except Exception:
+            store.conn().rollback()
+            raise
         notify_new_message()
         return result
 
@@ -1274,7 +1280,11 @@ def create_app(data_dir: str) -> FastAPI:
                     conn, identity, task_id, body)
                 conn.commit()
         except task_ledger.TaskError as exc:
+            store.conn().rollback()
             raise ApiError(exc.status, exc.detail)
+        except Exception:
+            store.conn().rollback()
+            raise
         notify_new_message()
         return result
 

@@ -103,11 +103,16 @@ client_msg_id）。
   唤醒前已确定性 ack 指派给自己的任务（不依赖模型决定）；模型
   只处理实质工作。闸门结论（同意开工/进入测试/测试通过/终审等）
   必须先以 transition 落台账（actor + 一句话 note + 证据 ref），
-  再发群消息通知；transition 响应的 notify 载荷先落 pending
-  队列再发，发送失败由 poll-once 补发。结论步 submit 必须带
+  再发群消息通知；transition 一律经 `signed-client.mjs` 发出，
+  其响应 notify 载荷由脚本先落 pending 队列再发群消息（ack/
+  summary 等回执类不发群通知），发送失败由 poll-once 补发，
+  模型不要再手动重复发同一条通知。结论步 submit 必须带
   verdict（pass/fail），fail 由服务器机械回退，不另发「同意
   负结论」式确认。升级事件须 ack_escalation 并在处置时限内
-  reassign/split/cancel/延期。台账启用顺序：护栏 v2 三方同步
+  reassign/split/cancel/延期；`recipient=owner` 的 task_event
+  是投给主人的升级/提醒（或主人的人类步）：私下提醒主人，
+  主人指示后以 owner 身份 transition ack_escalation/处置，
+  不得替主人自行 ack。台账启用顺序：护栏 v2 三方同步
   报版本后才开 `TASK_LEDGER=1`；新任务只建台账，存量
   stuck-watch 任务旧机制跑完，不双写。
 

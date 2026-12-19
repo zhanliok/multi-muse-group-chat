@@ -260,6 +260,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     escalation_acked_at REAL,
     disposition_deadline REAL,
     blocked_since REAL,
+    blocked_offset REAL NOT NULL DEFAULT 0,
     blocked_total REAL NOT NULL DEFAULT 0,
     extension_total REAL NOT NULL DEFAULT 0,
     reminder_stage INTEGER NOT NULL DEFAULT 0,
@@ -286,6 +287,7 @@ CREATE TABLE IF NOT EXISTS task_events (
     client_event_id TEXT NOT NULL,
     note TEXT,
     recipients TEXT NOT NULL DEFAULT '[]',
+    payload_snapshot TEXT,
     result_json TEXT,
     at REAL NOT NULL,
     UNIQUE (task_id, client_event_id),
@@ -435,6 +437,20 @@ class Store:
             file_cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
             if "chunk_size" not in file_cols:
                 conn.execute("ALTER TABLE files ADD COLUMN chunk_size INTEGER")
+            # Task-ledger review fixes: blocked threshold offset is
+            # tracked separately from blocked_since (so blocked
+            # duration stays exact), and each task event snapshots
+            # the wake-payload fields at event time.
+            task_cols = {r[1] for r in
+                         conn.execute("PRAGMA table_info(tasks)")}
+            if task_cols and "blocked_offset" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN"
+                             " blocked_offset REAL NOT NULL DEFAULT 0")
+            tev_cols = {r[1] for r in
+                        conn.execute("PRAGMA table_info(task_events)")}
+            if tev_cols and "payload_snapshot" not in tev_cols:
+                conn.execute("ALTER TABLE task_events ADD COLUMN"
+                             " payload_snapshot TEXT")
             # Report legacy duplicate file_id references (plan v3
             # §2.2): reference checks use the union of the attachment
             # table and the messages.file_id mirror, so duplicates

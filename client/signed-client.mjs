@@ -7,6 +7,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { readUsage } from './usage.mjs';
+import {
+  handleTransitionNotify, pendingNotifyPath,
+} from './task-ledger.mjs';
 
 export function loadConfig() {
   const path = process.env.GROUP_CHAT_CONFIG;
@@ -66,7 +69,28 @@ export async function api(config, who, method, path, bodyObj, opts = {}) {
         err.status = res.status; err.data = data;
         if (res.status < 500) throw err;
         lastErr = err;
-      } else return data;
+      } else {
+        // Task-ledger notify wiring (plan §5.4, review blocker 1):
+        // a create/transition response's notify payload is queued
+        // to the pending file BEFORE the group message is sent, so
+        // actor death after the transition cannot lose the notice;
+        // poll-once flushes leftovers. Opt out with
+        // opts.noNotifyQueue (tests / read-only probes).
+        if (!opts.noNotifyQueue && method === 'POST'
+            && /^\/tasks(\/[^/]+\/transition)?$/.test(path)
+            && data && typeof data === 'object' && data.notify) {
+          try {
+            await handleTransitionNotify(
+              pendingNotifyPath(process.env.GROUP_CHAT_STATE), data,
+              notify => api(config, who, 'POST',
+                `/rooms/${notify.room_id}/messages`,
+                { client_msg_id: notify.client_msg_id,
+                  text: notify.text, mentions: notify.mentions || [] },
+                { attempts: 1, noNotifyQueue: true }));
+          } catch { /* pending row remains; poll-once retries */ }
+        }
+        return data;
+      }
     } catch (e) {
       if (opts.signal?.aborted) throw e;
       if (e.status && e.status < 500) throw e;
