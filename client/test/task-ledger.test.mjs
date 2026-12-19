@@ -116,3 +116,27 @@ test('owner task events become reminder items', async () => {
   assert.equal(items[0].needs_ack_escalation, true);
   assert.equal(items[1].needs_ack_escalation, false);
 });
+
+test('notify without state path warns explicitly and still sends', async () => {
+  // v0.4.7 non-blocking 2: GROUP_CHAT_STATE missing must not drop
+  // the group notice silently.
+  const { handleTransitionNotify } = await import('../task-ledger.mjs');
+  const warnings = [];
+  let sends = 0;
+  const result = { notify: { kind: 'approve', room_id: 'r1',
+    client_msg_id: 'task-a-9', text: '[任务] x：approve',
+    mentions: [] } };
+  const out = await handleTransitionNotify(null, result,
+    async () => { sends += 1; }, m => warnings.push(m));
+  assert.equal(out.warned, true);
+  assert.equal(out.queued, false);
+  assert.equal(out.sent, 1);
+  assert.equal(sends, 1);
+  assert.match(warnings[0], /GROUP_CHAT_STATE/);
+  // Send failure is reported, not swallowed.
+  const failed = await handleTransitionNotify(null, result,
+    async () => { throw new Error('offline'); }, m => warnings.push(m));
+  assert.equal(failed.warned, true);
+  assert.equal(failed.remaining, 1);
+  assert.equal(warnings.length, 2);
+});

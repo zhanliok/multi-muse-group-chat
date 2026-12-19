@@ -63,10 +63,26 @@ export function shouldQueueNotify(notify) {
 // (or actor death between queue and send) leaves the pending row
 // for poll-once to flush, and the deterministic client_msg_id
 // dedupes any double-send server-side.
-export async function handleTransitionNotify(file, result, send) {
+export async function handleTransitionNotify(file, result, send, warn) {
   const notify = result?.notify;
-  if (!file || !shouldQueueNotify(notify)) {
+  if (!shouldQueueNotify(notify)) {
     return { queued: false, sent: 0, remaining: 0 };
+  }
+  if (!file) {
+    // No pending-notify path (GROUP_CHAT_STATE and
+    // GROUP_CHAT_PENDING_NOTIFY both unset): the notice cannot be
+    // queued for retry. Warn explicitly instead of dropping it
+    // silently, and still send best-effort (v0.4.7 non-blocking 2).
+    const message = 'task notify not queued: set GROUP_CHAT_STATE '
+      + 'or GROUP_CHAT_PENDING_NOTIFY '
+      + `(client_msg_id=${notify.client_msg_id})`;
+    if (warn) warn(message); else console.error(`[task-ledger] ${message}`);
+    try {
+      await send(notify);
+      return { queued: false, sent: 1, remaining: 0, warned: true };
+    } catch {
+      return { queued: false, sent: 0, remaining: 1, warned: true };
+    }
   }
   const queued = queueNotify(file, notify);
   const flushed = await flushPendingNotify(file, send);

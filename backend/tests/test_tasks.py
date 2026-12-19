@@ -358,17 +358,55 @@ def test_extend_limits_and_split(env):
     assert len(rows) == 2
 
 
-def test_payload_oversize_refused_and_audited(env):
-    # Max-length fields: generation must fail, not truncate
-    # (plan §1/§8.3, blocker 3); delivery skips + audits.
+def test_payload_oversize_rejected_at_write(env):
+    # Write-time budget check (v0.4.7 non-blocking 1): max-length
+    # fields whose wake payload would exceed 600 chars are refused
+    # with 400 at create, leaving no task/event rows, instead of
+    # being silently dropped at delivery.
     resp = signed(env, env["admin"], "POST", "/tasks", {
         "client_task_id": "big1", "room_id": "lobby",
         "title": "题" * 80, "summary": "摘" * 200,
         "ref": "r" * 200, "ref_type": "link",
         "owner_id": env["tech_muse"].id})
+    assert resp.status_code == 400, resp.text
+    assert db(env).query(
+        "SELECT * FROM tasks WHERE client_task_id = 'big1'") == []
+    # A transition that would push the payload over budget is also
+    # refused and rolled back (summary unchanged).
+    resp = signed(env, env["admin"], "POST", "/tasks", {
+        "client_task_id": "big2", "room_id": "lobby",
+        "title": "题" * 40, "summary": "摘" * 100,
+        "ref": "r" * 50, "ref_type": "link",
+        "owner_id": env["tech_muse"].id})
     assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    resp = transition(env, env["admin"], task, "summary",
+                      summary="摘" * 200, note="注" * 200)
+    assert resp.status_code == 400, resp.text
+    row = db(env).query("SELECT summary FROM tasks WHERE id = ?",
+                        (task["id"],))[0]
+    assert row["summary"] == "摘" * 100
+
+
+def test_payload_oversize_legacy_refused_and_audited(env):
+    # Legacy oversize rows (written before the budget check):
+    # generation must fail, not truncate (plan §1/§8.3, blocker 3);
+    # delivery skips + audits.
+    resp = signed(env, env["admin"], "POST", "/tasks", {
+        "client_task_id": "big1", "room_id": "lobby",
+        "title": "题", "summary": "摘",
+        "owner_id": env["tech_muse"].id})
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
     from app import tasks as task_ledger
     conn = db(env).conn()
+    conn.execute(
+        "UPDATE tasks SET title = ?, summary = ?, ref = ? WHERE id = ?",
+        ("题" * 80, "摘" * 200, "r" * 200, task["id"]))
+    conn.execute(
+        "UPDATE task_events SET payload_snapshot = NULL"
+        " WHERE task_id = ?", (task["id"],))
+    conn.commit()
     task = conn.execute("SELECT * FROM tasks WHERE client_task_id = ?",
                         ("big1",)).fetchone()
     event = conn.execute(
