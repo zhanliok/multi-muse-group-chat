@@ -9,6 +9,21 @@ services:
     restart: unless-stopped
     environment:
       DATA_DIR: /data
+      # Direct-session emergency switch: set DIRECT_SESSION=0 and
+      # restart to disable pass issuance (404) and reject every
+      # Bearer request (401); UIs fall back to the bridge, signature
+      # auth and signed revocation keep working. No rollback needed.
+      DIRECT_SESSION: "${DIRECT_SESSION:-1}"
+      # Peers allowed to supply X-Forwarded-For (last hop only, for
+      # the unauthenticated-401 IP limit). Default assumes the host
+      # reverse proxy on loopback. IMPORTANT: after deploying, check
+      # the peer address the container actually sees -- Docker port
+      # publishing may present the bridge gateway (e.g. 172.17.0.1)
+      # instead of 127.0.0.1; set this to that measured address/CIDR.
+      # Never widen it to public ranges. The proxy must overwrite
+      # (not pass through) client-supplied X-Forwarded-For and must
+      # not log the Authorization header.
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
     ports:
       - "127.0.0.1:18000:8000"
     volumes:

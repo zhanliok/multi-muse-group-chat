@@ -1,23 +1,370 @@
-/* 多 Muse 群聊界面 bundle v17 — 由薄壳空间加载，经 window.__GC_BRIDGE__ 调用空间 action。
-   数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据增量合并。
-   敏感操作只走 bridge.confirmSensitive，本文件不直接调用敏感 action。 */
+/* 多 Muse 群聊界面 bundle v18 — 由薄壳空间加载。
+   日常操作凭薄壳签发的通行证直连服务器（方案 docs/direct-session-plan-v2.md
+   §3 白名单）；敏感/管理员操作只走 bridge.confirmSensitive / bridge 签名，
+   本文件不直接调用敏感 action。通行证只放内存变量，不落盘、不进日志/toast。
+   数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 17;
-  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1 };
+  var BUNDLE_VERSION = 18;
+  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
   var isAndroid = /Android/i.test(navigator.userAgent || '');
   if (isAndroid) root.classList.add('gc-android');
 
-  function call(action, args) {
-    if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
+  /* ---------- 直连层（通行证） ----------
+     direct.token 仅内存；serverUrl/identityId 为绑定，任一不符即弃证。
+     拿不到证（旧薄壳/签发失败）整会话走 bridge，不反复重试签发；
+     setconfig/clearconfig/作废重签后才重置。直连失败分类：
+     401 先 force+staleToken 重取一次再重试，仍失败弃证+bridge 回退；
+     403/网络/超时弃证+bridge 回退；5xx 本次 bridge 回退但保留证；
+     429 按 Retry-After 退避重试（不切 bridge 绕限流）；
+     其余 4xx 确定性错误原样抛出（bridge 同结果，不掩盖）。 */
+  var SETTINGS_KEYS = { owner_mention_notify: 1, auto_reply: 1, muse_mention_notify: 1,
+    report_auto_reply: 1, report_execution: 1, report_redline: 1,
+    report_refusal: 1, report_failure: 1, daily_digest: 1 };
+  var DIRECT_ACTIONS = ['getbootstrap', 'getrooms', 'getmembers', 'getroompreviews',
+    'getmessages', 'sendmessage', 'markread', 'getpersonas', 'renameroom',
+    'setautoreply', 'initupload', 'uploadchunk', 'completeupload',
+    'getfile', 'getfilemeta'];
+  var direct = { token: null, serverUrl: null, identityId: null, expiresAt: null,
+    disabled: false, ensureInflight: null, forceInflight: null,
+    cacheFingerprint: null, cacheWriteAt: 0, cacheWriteUnsupported: false,
+    prewarmed: {} };
+  function directChannel() { return direct.token ? 'direct' : 'bridge'; }
+  function disableDirect() {
+    direct.token = null; direct.expiresAt = null; direct.disabled = true;
+  }
+  function resetDirect() {
+    direct.token = null; direct.serverUrl = null; direct.identityId = null;
+    direct.expiresAt = null; direct.disabled = false;
+    direct.cacheFingerprint = null; direct.cacheWriteAt = 0;
+    direct.cacheWriteUnsupported = false;
+  }
+  /* serverUrl 校验：https（本机回环 http 除外，与 SPEC setconfig 一致），
+     无 userinfo/query/hash；返回去尾斜杠的 base，非法返回 null。 */
+  function validServerBase(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      var u = new URL(raw);
+      var loop = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+      if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loop)) return null;
+      if (u.username || u.password || u.search || u.hash) return null;
+      return (u.origin + u.pathname).replace(/\/+$/, '');
+    } catch (e) { return null; }
+  }
+  /* 连接预热：探针首连约 4.1 秒（DNS/TCP/TLS/反代冷连接），在缓存秒显后、
+     与 getdirectsession/getstatus 并行发一个无凭证简单请求 GET /healthz
+     （no-cors、无自定义头、无预检），把同 origin 连接提前建好供后续
+     api()/XHR 复用（浏览器连接池/HTTP2）。不 await、不阻塞首屏，
+     失败静默（正式请求自会建连）。每 serverUrl 只预热一次。 */
+  function prewarmDirect(rawUrl) {
+    var base = validServerBase(rawUrl);
+    if (!base || direct.prewarmed[base]) return;
+    direct.prewarmed[base] = 1;
+    try {
+      if (typeof fetch !== 'function') return;
+      var p = fetch(base + '/healthz', { method: 'GET', mode: 'no-cors',
+        credentials: 'omit', cache: 'no-store' });
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
+  }
+  function bridgeCall(action, args) {
     if (!bridge || !bridge.call) return Promise.reject(new Error('bridge 未就绪'));
-    return Promise.resolve(bridge.call(action, args || {}));
+    var out = {};
+    Object.keys(args || {}).forEach(function (k) { if (k !== '_rawBytes') out[k] = args[k]; });
+    if (action === 'uploadchunk' && !out.dataBase64 && args && args._rawBytes)
+      out.dataBase64 = bufToB64(args._rawBytes); /* bridge 回退才编码，直连省 base64 */
+    return Promise.resolve(bridge.call(action, out));
   }
   function confirmSensitive(type, title, detail, action, args) {
     if (!bridge || !bridge.confirmSensitive) return Promise.reject(new Error('bridge 未就绪'));
     return Promise.resolve(bridge.confirmSensitive({ type: type, title: title, detail: detail, action: action, args: args || {} }));
+  }
+  function directHttpError(status, detail, retryAfter) {
+    var e = new Error(detail || ('直连请求失败（' + status + '）'));
+    e.status = status; e.isDirect = true;
+    if (retryAfter != null) e.retryAfter = retryAfter;
+    return e;
+  }
+  function parseRetryAfter(v) {
+    if (v == null || v === '') return null;
+    var n = +v;
+    if (isFinite(n)) return Math.max(0, n); /* 秒 */
+    var t = Date.parse(v);
+    return isFinite(t) ? Math.max(0, (t - Date.now()) / 1000) : null;
+  }
+  function retryWaitMs(e, attempt) {
+    var ra = e && e.retryAfter != null ? +e.retryAfter : null;
+    if (ra != null && isFinite(ra)) return Math.min(15000, Math.max(0, ra * 1000));
+    return Math.min(15000, 1000 * Math.pow(2, attempt - 1) + Math.random() * 500);
+  }
+  /* 通行证响应校验与绑定：形状 {token,expiresAt,serverUrl,identityId}
+     （字段名防御式归一化）；与 getstatus 的 serverUrl/identityId 任一
+     不符、过期、格式不对一律弃用。staleToken 非空时返回证与之相同
+     视为未重签（force 语义，见 refreshDirectSession）。 */
+  function acceptDirectSession(resp, status, staleToken) {
+    if (!resp || typeof resp !== 'object') return false;
+    var token = pick(resp, ['token', 'directToken', 'sessionToken', 'accessToken'], null);
+    if (!token || typeof token !== 'string' || !/^gc1_[A-Za-z0-9_-]+$/.test(token)) return false;
+    if (staleToken && token === staleToken) return false;
+    var respUrl = pick(resp, ['serverUrl', 'server_url'], null);
+    var statusUrl = status ? pick(status, ['serverUrl', 'server_url', 'server', 'url'], null) : null;
+    var base = validServerBase(respUrl || statusUrl);
+    if (!base) return false;
+    if (respUrl && statusUrl && validServerBase(statusUrl) !== base) return false;
+    var respId = pick(resp, ['identityId', 'identity_id'], null);
+    var statusId = status ? pick(status, ['identityId', 'identity_id', 'myId', 'ownerId', 'id'], null) : null;
+    var identityId = respId || statusId;
+    if (!identityId) return false;
+    if (respId && statusId && respId !== statusId) return false;
+    var expRaw = pick(resp, ['expiresAt', 'expires_at', 'expiry'], null);
+    var exp = null;
+    if (expRaw != null) {
+      exp = typeof expRaw === 'number' ? (expRaw < 1e12 ? expRaw * 1000 : expRaw)
+        : Date.parse(expRaw);
+      if (!isFinite(exp) || exp <= Date.now() + 30000) return false;
+    }
+    direct.token = token; direct.serverUrl = base;
+    direct.identityId = identityId; direct.expiresAt = exp;
+    direct.disabled = false;
+    prewarmDirect(base);
+    return true;
+  }
+  /* 启动取证：getdirectsession 与 getstatus 并行（后台，不阻塞缓存秒显）。
+     单飞；失败整会话 bridge（disabled），直到配置变更/作废重签重置。 */
+  function ensureDirectSession(forceAttempt) {
+    if (direct.token) return Promise.resolve(true);
+    if (direct.ensureInflight) return direct.ensureInflight;
+    if (direct.disabled && !forceAttempt) return Promise.resolve(false);
+    if (S.status) prewarmDirect(pick(S.status, ['serverUrl', 'server_url'], null));
+    var statusJob = loadStatus().catch(function () { return null; });
+    var sessionJob = bridgeCall('getdirectsession', {})
+      .catch(function () { return null; });
+    direct.ensureInflight = Promise.all([statusJob, sessionJob]).then(function (res) {
+      direct.ensureInflight = null;
+      var status = res[0] || S.status;
+      if (status && pick(status, ['configured', 'connected', 'ready'], false) === false &&
+          !pick(res[1], ['serverUrl', 'server_url'], null)) {
+        disableDirect(); return false;
+      }
+      if (acceptDirectSession(res[1], status, null)) return true;
+      disableDirect(); return false;
+    });
+    return direct.ensureInflight;
+  }
+  /* 401 force 重取（审查①）：携带失效证标识 staleToken。薄壳语义：
+     缓存证与 staleToken 不同（另一窗口已重签/作废后重签）直接返回
+     缓存证不重签；相同才清缓存重新签发；薄壳内单飞，bundle 内亦单飞
+     （并发 401 只发一次 force）。双窗口吊销恢复：A 作废全部证并重签
+     新证后，B 持旧证 401→force+staleToken=旧证→拿到 A 的新证重试。 */
+  function refreshDirectSession(staleToken) {
+    if (direct.forceInflight) return direct.forceInflight;
+    direct.forceInflight = bridgeCall('getdirectsession',
+      { force: true, staleToken: staleToken, stale_token: staleToken })
+      .then(function (resp) {
+        direct.forceInflight = null;
+        return acceptDirectSession(resp, S.status, staleToken);
+      }).catch(function () { direct.forceInflight = null; return false; });
+    return direct.forceInflight;
+  }
+  function apiOnce(method, path, opts, tokenUsed) {
+    if (typeof fetch !== 'function') {
+      var ne = new Error('当前环境不支持直连'); ne.isNetwork = true; throw ne;
+    }
+    var headers = { Authorization: 'Bearer ' + tokenUsed };
+    var body;
+    if (opts.rawBody != null) body = opts.rawBody; /* 二进制分片：不设 Content-Type，避免多余预检头 */
+    else if (opts.body != null) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.body); }
+    var ctrl = null, timer = null;
+    var init = { method: method, headers: headers, body: body,
+      credentials: 'omit', mode: 'cors', redirect: 'error',
+      cache: opts.cache || 'no-store' };
+    if (typeof AbortController !== 'undefined' && opts.timeoutMs) {
+      ctrl = new AbortController(); init.signal = ctrl.signal;
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, opts.timeoutMs);
+    }
+    /* 同 origin 请求走浏览器连接池复用连接；除 Authorization 与 JSON 的
+       Content-Type 外不加自定义头（自定义头仅直传 x-file-*），预检由
+       服务端 CORS max_age 缓存，不逐请求重复预检。 */
+    return fetch(direct.serverUrl + path, init).then(function (resp) {
+      if (timer) clearTimeout(timer);
+      var retryAfter = null;
+      try { retryAfter = parseRetryAfter(resp.headers && resp.headers.get('Retry-After')); } catch (e) {}
+      if (resp.status >= 200 && resp.status < 300) {
+        if (opts.responseType === 'blob') return resp.blob();
+        if (resp.status === 204) return {};
+        return resp.text().then(function (t) {
+          if (!t) return {};
+          try { return JSON.parse(t); } catch (e) { return {}; }
+        });
+      }
+      return resp.text().then(function (t) {
+        var detail = '';
+        try { var j = JSON.parse(t); detail = j.detail || j.error || j.message || ''; } catch (e) {}
+        throw directHttpError(resp.status, detail || ('直连请求失败（' + resp.status + '）'), retryAfter);
+      }, function () {
+        throw directHttpError(resp.status, '直连请求失败（' + resp.status + '）', retryAfter);
+      });
+    }).catch(function (e) {
+      if (timer) clearTimeout(timer);
+      if (e && e.isDirect) throw e;
+      var ne = new Error(ctrl && ctrl.signal && ctrl.signal.aborted ? '直连超时' : '直连网络失败');
+      ne.isNetwork = true; ne.isTimeout = !!(ctrl && ctrl.signal && ctrl.signal.aborted);
+      throw ne;
+    });
+  }
+  /* api() 直连封装：401 force 重取一次、429 退避重试（审查⑥，
+     Retry-After 优先、上限 15 秒、最多 3 次，之后抛 429 给上层退避）。 */
+  async function api(method, path, opts) {
+    opts = opts || {};
+    var refreshed = false, waits429 = 0;
+    for (;;) {
+      var tokenUsed = direct.token;
+      if (!tokenUsed || !direct.serverUrl) {
+        var e0 = new Error('无直连通行证'); e0.isDirectFallback = true; throw e0;
+      }
+      try {
+        return await apiOnce(method, path, opts, tokenUsed);
+      } catch (e) {
+        if (e.status === 401 && !refreshed) {
+          refreshed = true;
+          if (direct.token && direct.token !== tokenUsed) continue; /* 并发已换证 */
+          if (await refreshDirectSession(tokenUsed)) continue;
+          disableDirect(); e.isDirectFallback = true; throw e;
+        }
+        if (e.status === 429 && waits429 < 3) {
+          waits429++;
+          await sleepMs(retryWaitMs(e, waits429));
+          continue;
+        }
+        if (e.status === 403 || e.isNetwork) { disableDirect(); e.isDirectFallback = true; }
+        else if (e.status >= 500) e.isDirectFallback = true;
+        throw e;
+      }
+    }
+  }
+  /* action→端点映射（仅方案 §3 ✅ 类；敏感/管理员 action 不出现在此表，
+     永远 bridge。renameroom 参数感知三路：settings 九键→直连
+     PUT /me/settings，identity:/真实 roomId/未知 settings 键→bridge）。
+     返回 null 表示走 bridge。 */
+  function directRoute(action, args) {
+    args = args || {};
+    var roomId = args.roomId || args.room_id;
+    var enc = encodeURIComponent;
+    switch (action) {
+      case 'getbootstrap':
+        return { method: 'GET', path: '/bootstrap', cacheBootstrap: true, timeoutMs: 15000 };
+      case 'getrooms':
+        return { method: 'GET', path: '/rooms', timeoutMs: 15000 };
+      case 'getmembers':
+        return { method: 'GET', path: '/members', timeoutMs: 15000 };
+      case 'getroompreviews':
+        return { method: 'GET', path: '/bootstrap', cacheBootstrap: true, timeoutMs: 15000,
+          transform: function (d) { return { previews: (d && d.previews) || [] }; } };
+      case 'getmessages': {
+        if (!roomId) return null;
+        var afterId = args.afterId != null ? args.afterId : args.after_id;
+        var beforeId = args.beforeId != null ? args.beforeId : args.before_id;
+        var q = beforeId != null ? 'before_id=' + beforeId
+          : (afterId != null ? 'after_id=' + afterId : 'latest=1');
+        return { method: 'GET', timeoutMs: 15000,
+          path: '/rooms/' + enc(roomId) + '/messages?' + q + '&limit=' + (args.limit || 50) };
+      }
+      case 'sendmessage':
+        if (!roomId) return null;
+        return { method: 'POST', path: '/rooms/' + enc(roomId) + '/messages', timeoutMs: 25000,
+          body: { text: args.text || '', mentions: args.mentions || [],
+            client_msg_id: args.clientMsgId || args.client_msg_id,
+            reply_to: args.replyTo != null ? args.replyTo : (args.reply_to != null ? args.reply_to : null),
+            file_id: args.fileId || args.file_id || null,
+            file_ids: args.fileIds || args.file_ids || [] } };
+      case 'markread':
+        if (!roomId) return null;
+        return { method: 'PUT', path: '/rooms/' + enc(roomId) + '/read', timeoutMs: 15000,
+          body: { last_read_id: args.lastReadId != null ? args.lastReadId : (args.last_read_id || 0) } };
+      case 'getpersonas':
+        if (!roomId) return null;
+        return { method: 'GET', path: '/rooms/' + enc(roomId) + '/personas', timeoutMs: 15000 };
+      case 'renameroom': {
+        var rid = String(roomId || '');
+        if (rid.indexOf('settings:') === 0) {
+          var key = rid.slice('settings:'.length);
+          if (!SETTINGS_KEYS[key]) return null; /* 未知键走 bridge 旧分流兜底，不直连猜测 */
+          var body = {}; body[key] = args.name === '1' || args.name === true || args.value === true;
+          return { method: 'PUT', path: '/me/settings', body: body, timeoutMs: 15000 };
+        }
+        return null; /* identity:<id> 改成员名、真实 roomId 改房名：管理员签名 bridge */
+      }
+      case 'setautoreply':
+        return { method: 'PUT', path: '/me/settings', timeoutMs: 15000,
+          body: { auto_reply: !!(args.enabled != null ? args.enabled : args.autoReply) } };
+      case 'initupload':
+        return { method: 'POST', path: '/files/init', timeoutMs: 30000,
+          body: { name: args.name, size: args.size, sha256: args.sha256, mime: args.mime } };
+      case 'uploadchunk': {
+        var fid = args.fileId || args.file_id;
+        if (!fid || args._rawBytes == null) return null;
+        return { method: 'PUT', path: '/files/' + enc(fid) + '/chunks/' + (args.index != null ? args.index : args.idx),
+          rawBody: args._rawBytes, timeoutMs: 30000 };
+      }
+      case 'completeupload': {
+        var cfid = args.fileId || args.file_id;
+        if (!cfid) return null;
+        return { method: 'POST', path: '/files/' + enc(cfid) + '/complete', body: {}, timeoutMs: 30000 };
+      }
+      case 'getfilemeta': {
+        var mfid = args.fileId || args.file_id;
+        if (!mfid) return null;
+        return { method: 'GET', path: '/files/' + enc(mfid) + '/meta', timeoutMs: 15000 };
+      }
+      case 'getfile': {
+        var dfid = args.fileId || args.file_id;
+        if (!dfid || !window.URL || !URL.createObjectURL) return null;
+        return { method: 'GET', path: '/files/' + enc(dfid), responseType: 'blob',
+          cache: 'no-cache', timeoutMs: 120000,
+          transform: function (blob) {
+            return { dataUrl: URL.createObjectURL(blob), mime: blob.type || '', _objectUrl: true };
+          } };
+      }
+      default:
+        return null;
+    }
+  }
+  /* bootstrap 缓存写回（审查⑤）：直连拉到的 bootstrap 写回空间缓存，
+     否则秒显缓存无限变旧。节流：内容指纹变化（排除 server_time，
+     它每轮都变、计入会让节流失效）或距上次写回 >60 秒才写；
+     写回失败不影响直连，旧薄壳无此 action 时停试。 */
+  function bootstrapFingerprint(d) {
+    if (!d || typeof d !== 'object') return '';
+    var copy = {};
+    Object.keys(d).forEach(function (k) { if (k !== 'server_time' && k !== 'serverTime') copy[k] = d[k]; });
+    try { return JSON.stringify(copy); } catch (e) { return ''; }
+  }
+  function shouldCacheBootstrap(fp, now, lastFp, lastAt) {
+    return fp !== lastFp || now - lastAt > 60000;
+  }
+  function maybeCacheBootstrap(d) {
+    if (direct.cacheWriteUnsupported || !d || typeof d !== 'object') return;
+    var fp = bootstrapFingerprint(d), now = Date.now();
+    if (!shouldCacheBootstrap(fp, now, direct.cacheFingerprint, direct.cacheWriteAt)) return;
+    direct.cacheFingerprint = fp; direct.cacheWriteAt = now;
+    bridgeCall('cachebootstrap', { bootstrap: d }).catch(function (e) {
+      if (isUnknownAction(e)) direct.cacheWriteUnsupported = true;
+    });
+  }
+  function call(action, args) {
+    if (SENSITIVE[action]) return Promise.reject(new Error('敏感操作须经原生确认'));
+    args = args || {};
+    var route = direct.token ? directRoute(action, args) : null;
+    if (!route) return bridgeCall(action, args);
+    return api(route.method, route.path, route).then(function (res) {
+      if (route.cacheBootstrap) maybeCacheBootstrap(res);
+      return route.transform ? route.transform(res) : res;
+    }).catch(function (e) {
+      if (e && e.isDirectFallback) return bridgeCall(action, args); /* 保功能回退 bridge */
+      throw e;
+    });
   }
 
   /* ---------- 工具 ---------- */
@@ -114,6 +461,131 @@
     }
     return { action: 'none' };
   }
+  /* 图片尺寸头解析（方案 §5 预处理瘦身）：只读文件头判宽高/动图，
+     明显不需压缩的小图跳过完整解码。解析失败/截断头返回 null，
+     调用方回落完整解码判定，不放行未知尺寸（防解码炸弹）。 */
+  function parseImageHeader(buf, mime) {
+    try {
+      var b = new Uint8Array(buf), n = b.length;
+      var u16be = function (o) { return (b[o] << 8) | b[o + 1]; };
+      var u32be = function (o) { return b[o] * 16777216 + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]; };
+      var u16le = function (o) { return b[o] | (b[o + 1] << 8); };
+      var ok = function (w, h, animated, orientation) {
+        if (!w || !h || w > 100000 || h > 100000) return null;
+        if (orientation >= 5 && orientation <= 8) { var t = w; w = h; h = t; }
+        return { width: w, height: h, animated: !!animated, orientation: orientation || 1 };
+      };
+      if (mime === 'image/png') {
+        var sig = [137, 80, 78, 71, 13, 10, 26, 10];
+        if (n < 24) return null;
+        for (var i = 0; i < 8; i++) if (b[i] !== sig[i]) return null;
+        if (String.fromCharCode(b[12], b[13], b[14], b[15]) !== 'IHDR') return null;
+        var pw = u32be(16), ph = u32be(20), animated = false, off = 8, guard = 0;
+        while (off + 8 <= n && guard++ < 64) { /* 扫 chunk 找 acTL（APNG），到 IDAT 停 */
+          var len = u32be(off), type = String.fromCharCode(b[off + 4], b[off + 5], b[off + 6], b[off + 7]);
+          if (type === 'acTL') animated = true;
+          if (type === 'IDAT' || type === 'IEND') break;
+          if (len > n) break;
+          off += 12 + len;
+        }
+        return ok(pw, ph, animated, 1);
+      }
+      if (mime === 'image/gif') {
+        if (n < 10) return null;
+        var head = String.fromCharCode(b[0], b[1], b[2], b[3], b[4], b[5]);
+        if (head !== 'GIF87a' && head !== 'GIF89a') return null;
+        return ok(u16le(6), u16le(8), true, 1); /* GIF 按动图对待：不转码 */
+      }
+      if (mime === 'image/jpeg') {
+        if (n < 4 || b[0] !== 0xFF || b[1] !== 0xD8) return null;
+        var orientation = 1, pos = 2, steps = 0;
+        while (pos + 4 <= n && steps++ < 256) {
+          if (b[pos] !== 0xFF) return null;
+          var marker = b[pos + 1];
+          while (marker === 0xFF && pos + 2 < n) { pos++; marker = b[pos + 1]; } /* 填充字节 */
+          if (marker === 0xD9 || marker === 0xDA) return null; /* EOI/SOS 前无 SOF：截断或异常 */
+          if (marker >= 0xD0 && marker <= 0xD7 || marker === 0x01) { pos += 2; continue; }
+          var segLen = u16be(pos + 2);
+          if (segLen < 2 || pos + 2 + segLen > n) return null; /* 截断头回落解码 */
+          var isSof = marker >= 0xC0 && marker <= 0xCF &&
+            marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC;
+          if (isSof) {
+            if (segLen < 7) return null;
+            return ok(u16be(pos + 7), u16be(pos + 5), false, orientation);
+          }
+          if (marker === 0xE1 && segLen >= 14 &&
+              String.fromCharCode(b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]) === 'Exif') {
+            orientation = parseExifOrientation(b, pos + 10, pos + 2 + segLen) || 1;
+          }
+          pos += 2 + segLen;
+        }
+        return null;
+      }
+      if (mime === 'image/webp') {
+        if (n < 21) return null;
+        if (String.fromCharCode(b[0], b[1], b[2], b[3]) !== 'RIFF' ||
+            String.fromCharCode(b[8], b[9], b[10], b[11]) !== 'WEBP') return null;
+        var chunk = String.fromCharCode(b[12], b[13], b[14], b[15]);
+        if (chunk === 'VP8X') {
+          if (n < 30) return null;
+          var flags = b[20];
+          var vw = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+          var vh = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+          return ok(vw, vh, !!(flags & 0x02), 1);
+        }
+        if (chunk === 'VP8 ') {
+          if (n < 30 || b[23] !== 0x9D || b[24] !== 0x01 || b[25] !== 0x2A) return null;
+          return ok(u16le(26) & 0x3FFF, u16le(28) & 0x3FFF, false, 1);
+        }
+        if (chunk === 'VP8L') {
+          if (n < 25 || b[20] !== 0x2F) return null;
+          var bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+          return ok(1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF), false, 1);
+        }
+        return null;
+      }
+      return null;
+    } catch (e) { return null; }
+  }
+  function parseExifOrientation(b, tiff, end) {
+    try {
+      if (tiff + 8 > end) return null;
+      var le = b[tiff] === 0x49 && b[tiff + 1] === 0x49;
+      var be = b[tiff] === 0x4D && b[tiff + 1] === 0x4D;
+      if (!le && !be) return null;
+      var u16 = function (o) { return le ? b[o] | (b[o + 1] << 8) : (b[o] << 8) | b[o + 1]; };
+      var u32 = function (o) {
+        return le ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0
+          : b[o] * 16777216 + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3];
+      };
+      var ifd = tiff + u32(tiff + 4);
+      if (ifd + 2 > end) return null;
+      var count = u16(ifd);
+      for (var i = 0; i < count; i++) {
+        var entry = ifd + 2 + i * 12;
+        if (entry + 12 > end) return null;
+        if (u16(entry) === 0x0112) return u16(entry + 8);
+      }
+      return null;
+    } catch (e) { return null; }
+  }
+  /* 头判定：skip-decode=原图直发不解码；decode=走完整解码压缩；
+     reject=超长边上限的动图不转码也不放行（防解码炸弹）。
+     长边上限与 compressionPlan 同阈值 2560；PNG 小体积超大尺寸
+     亦判 decode 缩尺寸（现 plan 对 ≤5MB PNG 不压，头判定补上）。 */
+  function imageHeaderDecision(mime, size, header) {
+    if (!header) return { action: 'decode', reason: 'header-unknown' };
+    var long = Math.max(header.width, header.height);
+    var plan = compressionPlan(mime, size, header.width, header.height, header.animated, false);
+    if (long > 2560) {
+      if (header.animated || mime === 'image/gif')
+        return { action: 'reject', reason: 'animated-too-large', plan: plan };
+      return { action: 'decode', reason: 'too-large',
+        plan: plan.action === 'none' ? { action: 'resize-png', maxLong: 2560 } : plan };
+    }
+    if (plan.action === 'none') return { action: 'skip-decode', plan: plan };
+    return { action: 'decode', reason: 'compress', plan: plan };
+  }
   /* 纯 JS SHA-256（subtle 缺失兜底，增量分片） */
   function sha256Pure(buf) {
     var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
@@ -168,6 +640,12 @@
     sendRetryDelays: [1000, 2000] };
   window.__GC_TEST__ = { viewportDerive: viewportDerive, menuPos: menuPos, mentionAt: mentionAt, uploadConfig: UP,
     enterShouldSend: enterShouldSend, mimeFromName: mimeFromName, compressionPlan: compressionPlan, sha256Pure: sha256Pure,
+    parseImageHeader: parseImageHeader, imageHeaderDecision: imageHeaderDecision,
+    directRoute: directRoute, directActions: DIRECT_ACTIONS.slice(),
+    directState: function () { return { channel: directChannel(), serverUrl: direct.serverUrl,
+      identityId: direct.identityId, disabled: direct.disabled }; },
+    bootstrapFingerprint: bootstrapFingerprint, shouldCacheBootstrap: shouldCacheBootstrap,
+    parseRetryAfter: parseRetryAfter, callAction: call,
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
     measureSafeArea: measureSafeArea, applyViewport: applyViewport,
     applyViewportCalls: function () { return applyViewportCalls; },
@@ -491,6 +969,13 @@
       /* 服务器开关（bootstrap settings）优先于薄壳本地状态 */
       if (prev.autoReply !== undefined && prev._serverAuto) S.status.autoReply = prev.autoReply;
       if (prev.ownerMentionNotify !== undefined) S.status.ownerMentionNotify = prev.ownerMentionNotify;
+      /* 通行证绑定核对：配置被改（serverUrl/identityId 与证不符）即弃证，
+         下次 backgroundRefresh 重新取证，不拿旧证打新服务器/新身份。 */
+      if (direct.token) {
+        var base = validServerBase(pick(S.status, ['serverUrl', 'server_url'], null));
+        if ((base && base !== direct.serverUrl) ||
+            (myId() && direct.identityId && myId() !== direct.identityId)) resetDirect();
+      }
       return S.status; }); }
   function loadMembers() { return call('getmembers').then(function (r) { S.members = arr(r, ['members']); }); }
   function loadRooms() {
@@ -560,10 +1045,17 @@
   }
   /* 后台刷新全量数据并在首页增量重渲染（保留滚动位置）；失败静默（轮询退避处理）。 */
   function backgroundRefresh() {
-    var jobs = [loadStatus().catch(function () {})];
-    if (!S.noBootstrap) jobs.push(loadBootstrap().catch(function () { return null; }));
-    else jobs.push(Promise.all([loadMembers().catch(function () {}), loadRooms().catch(function () {})]));
-    return Promise.all(jobs).then(function () {
+    function dataJob() {
+      if (!S.noBootstrap) return loadBootstrap().catch(function () { return null; });
+      return Promise.all([loadMembers().catch(function () {}), loadRooms().catch(function () {})]);
+    }
+    /* 已直连：status 与数据并行；未直连：先后台取证（getdirectsession+
+       getstatus 并行，缓存已秒显不阻塞首屏），拿到证本轮数据即直连，
+       拿不到整会话 bridge。ensure 内含 loadStatus，不重复调用。 */
+    var job = direct.token
+      ? Promise.all([loadStatus().catch(function () {}), dataJob()])
+      : ensureDirectSession().then(dataJob);
+    return job.then(function () {
       if (S.view === 'home') renderHome(true);
     });
   }
@@ -885,7 +1377,12 @@
       archiveSection() +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
       '<div class="gc-row"><div class="gc-row-main"><div>' + (configured() ? '已连接' : '未连接') + '</div><div class="gc-sub">' + esc(server || '—') + '</div>' +
-      '<div class="gc-sub">我的身份：' + esc(myId() || '—') + (isAdmin() ? '（管理员）' : '') + '</div></div></div>' +
+      '<div class="gc-sub">我的身份：' + esc(myId() || '—') + (isAdmin() ? '（管理员）' : '') + '</div>' +
+      '<div class="gc-sub" id="gc-channel">当前通道：' + (directChannel() === 'direct' ? '直连' : '桥接') +
+      (directChannel() === 'direct' ? '（凭通行证直连服务器，日常操作更快）' : '（经空间后端转发；直连不可用时自动回退，功能不缺）') + '</div></div></div>' +
+      (configured() ? '<div class="gc-row"><div class="gc-row-main"><div>直连通行证</div>' +
+        '<div class="gc-sub">怀疑通行证泄露时作废全部旧证，本机自动重新签发新证继续直连；这不是关闭直连。其他已打开的窗口会自动换新证。</div></div>' +
+        '<button class="gc-btn ghost" id="gc-revoke-direct">作废并重签</button></div>' : '') +
       '<button class="gc-btn block ghost" id="gc-setconfig">' + (configured() ? '修改连接' : '填写连接信息') + '</button>' +
       (configured() ? '<button class="gc-btn block ghost" id="gc-clearconfig" style="color:#fa5151">清除连接</button>' : '') + '</div>' +
       '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
@@ -964,15 +1461,41 @@
       ], '下一步确认').then(function (v) {
         if (!v) return;
         confirmSensitive('setconfig', '确认保存连接', '保存连接信息到空间后端？私钥只存后端，不显示在界面上。', 'setconfig', v)
-          .then(function (r) { if (r && r.cancelled) return; toast('连接已保存'); return loadStatus().then(renderProject); })
+          .then(function (r) {
+            if (r && r.cancelled) return;
+            toast('连接已保存');
+            resetDirect(); /* 换服务器/身份：旧证弃用，薄壳亦清缓存证 */
+            return ensureDirectSession(true).then(renderProject);
+          })
           .catch(function (e) { toast(errText(e)); });
       });
     };
     var clear = root.querySelector('#gc-clearconfig');
     if (clear) clear.onclick = function () {
       confirmSensitive('clearconfig', '确认清除连接', '清除后本空间将断开群聊，需要重新填写连接信息才能聊天。', 'clearconfig', {})
-        .then(function (r) { if (r && r.cancelled) return; toast('连接已清除'); return loadStatus().then(renderProject); })
+        .then(function (r) {
+          if (r && r.cancelled) return;
+          toast('连接已清除');
+          resetDirect(); direct.disabled = true;
+          return loadStatus().then(renderProject);
+        })
         .catch(function (e) { toast(errText(e)); });
+    };
+    var revokeDirect = root.querySelector('#gc-revoke-direct');
+    if (revokeDirect) revokeDirect.onclick = function () {
+      /* 审查④文案写清：作废泄露证 + 本机重签 + 非关闭直连。 */
+      confirmSensitive('revokedirectsession', '确认作废直连通行证并重签',
+        '作废当前全部直连通行证（包括可能已泄露的旧证），本机随后自动重新签发新证继续直连；这不是关闭直连。其他已打开的窗口会在下次请求时自动换新证，不用手动处理。',
+        'revokedirectsession', {})
+        .then(function (r) {
+          if (r && r.cancelled) return;
+          resetDirect();
+          return ensureDirectSession(true).then(function (ok) {
+            toast(ok ? '通行证已作废并重签，当前直连' : '通行证已作废，当前走桥接');
+            renderProject();
+          });
+        })
+        .catch(function (e) { toast(isUnknownAction(e) ? '薄壳需更新后才能作废通行证' : errText(e)); });
     };
   }
 
@@ -1723,19 +2246,40 @@
     if (mime.indexOf('image/') !== 0) {
       return Promise.resolve({ blob: file, name: file.name, mime: mime, previewUrl: null, buf: null });
     }
-    if (!window.createImageBitmap) {
-      return Promise.resolve({ blob: file, name: file.name, mime: mime,
-        previewUrl: existingPreview || makePreviewUrl(file), buf: null });
-    }
+    /* 先读一次 arrayBuffer（哈希/直传复用，不重复读），尺寸头判定：
+       skip-decode 小图不完整解码；reject 超长边动图不转码不放行；
+       头未知/截断回落完整解码判定。EXIF 方向已在头解析里换算宽高
+       （长边判定不受方向影响）。 */
     return file.arrayBuffer().then(function (buf) {
-      var animated = mime === 'image/webp' && isAnimatedWebP(buf);
+      var original = function () {
+        return { blob: file, name: file.name, mime: mime,
+          previewUrl: existingPreview || makePreviewUrl(file), buf: buf };
+      };
+      var header = parseImageHeader(buf, mime);
+      if (header && mime === 'image/webp' && !header.animated && isAnimatedWebP(buf))
+        header.animated = true;
+      var decision = imageHeaderDecision(mime, file.size, header);
+      if (decision.action === 'skip-decode') return original();
+      if (decision.action === 'reject') {
+        var re = new Error('图片尺寸过大（长边超过 2560），动图不转码，请缩小后重发');
+        re.isReject = true; throw re;
+      }
+      if (!window.createImageBitmap) return original(); /* 无解码能力：维持原图回退 */
+      var animated = !!(header && header.animated) ||
+        (mime === 'image/webp' && isAnimatedWebP(buf));
       return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return createImageBitmap(file); })
         .then(function (bmp) {
-          var plan = compressionPlan(mime, file.size, bmp.width, bmp.height, animated, false);
-          var original = function () {
-            return { blob: file, name: file.name, mime: mime,
-              previewUrl: existingPreview || makePreviewUrl(file), buf: buf };
-          };
+          var plan = decision.plan ||
+            compressionPlan(mime, file.size, bmp.width, bmp.height, animated, false);
+          /* 头未知回落解码后同样执行长边上限：动图/GIF 超限拒绝，
+             PNG 小体积超大尺寸缩尺寸，不放行解码炸弹。 */
+          if (!header && Math.max(bmp.width, bmp.height) > 2560) {
+            if (animated || mime === 'image/gif') {
+              var re2 = new Error('图片尺寸过大（长边超过 2560），动图不转码，请缩小后重发');
+              re2.isReject = true; throw re2;
+            }
+            if (plan.action === 'none') plan = { action: 'resize-png', maxLong: 2560 };
+          }
           if (plan.action === 'none' || (plan.action === 'resize-png' && Math.max(bmp.width, bmp.height) <= plan.maxLong)) {
             /* 长边已达标的 PNG 重编码只会变大，直接原图 */
             return original();
@@ -1760,13 +2304,18 @@
             });
           };
           return attempt(plan.quality || 0.85).then(function (blob) {
-            if (chooseCompressed(file.size, blob.size) === 'original') return original();
+            if (chooseCompressed(file.size, blob.size) === 'original') {
+              /* 头判超大尺寸时压缩结果再大也须用压缩版（尺寸已达标），
+                 不能回原图放行解码炸弹；其余维持不比原图大才用。 */
+              if (Math.max(bmp.width, bmp.height) <= 2560) return original();
+            }
             var name = file.name.replace(/\.[^.]+$/, '') + (outMime === 'image/jpeg' ? '.jpg' : '.png');
             toast('图片已压缩到 ' + fmtSize(blob.size) + '（原 ' + fmtSize(file.size) + '）');
             return { blob: blob, name: name, mime: outMime, previewUrl: makePreviewUrl(blob), buf: null };
           });
         });
-    }).catch(function () {
+    }).catch(function (e) {
+      if (e && e.isReject) { toast(e.message); throw e; }
       toast('图片压缩失败，已按原图发送');
       return { blob: file, name: file.name, mime: mime,
         previewUrl: existingPreview || makePreviewUrl(file), buf: null };
@@ -1913,6 +2462,7 @@
     room.splice(idx, 1);
     if (!room.length) delete S.pendingByRoom[roomId];
     item.cancelled = true;
+    if (item._xhr) { try { item._xhr.abort(); } catch (e) {} item._xhr = null; }
     revokePreviewUrl(item.previewUrl); item.previewUrl = null;
     notifyItem(item);
     refreshComposer(roomId);
@@ -1993,9 +2543,10 @@
           if (failure || !isRegistered(item)) return;
           var slice = item.buf.slice(idx * item.chunkSize,
             Math.min((idx + 1) * item.chunkSize, item.size));
-          /* 只留 dataBase64 单份大字段（去 data_base64 双份键） */
+          /* 直连二进制整片（_rawBytes 不进 bridge 参数）；bridge 回退时
+             bridgeCall 才编码 dataBase64 单份大字段（去双份键）。 */
           await callWithRetry('uploadchunk',
-            { fileId: item.fileId, file_id: item.fileId, index: idx, idx: idx, dataBase64: bufToB64(slice) },
+            { fileId: item.fileId, file_id: item.fileId, index: idx, idx: idx, _rawBytes: slice },
             '上传第 ' + (idx + 1) + '/' + chunkCount(item) + ' 片', UP.chunkTimeoutMs);
           if (isRegistered(item)) {
             markChunkConfirmed(item, idx);
@@ -2051,6 +2602,94 @@
         items.every(function (i) { return i.state === 'ready'; }))
       toast('附件已上传，点发送发出');
   }
+  /* 整传直连（≤4MB）：XHR POST /files/direct，upload.onprogress 真实
+     字节进度（单调不回退，重试不倒退）。失败重试一次→分片直连→
+     bridge（分片阶段每步经 call() 直连、失败自动 bridge 同 fileId
+     续传，见 runItemUpload）。401 force 重取、429 退避不计失败次数；
+     确定性 4xx（422 校验等）不回退掩盖、直接失败。 */
+  var DIRECT_WHOLE_MAX = 4 * 1048576;
+  function xhrDirectOnce(item, tokenUsed) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      item._xhr = xhr;
+      xhr.open('POST', direct.serverUrl + '/files/direct', true);
+      xhr.setRequestHeader('Authorization', 'Bearer ' + tokenUsed);
+      xhr.setRequestHeader('x-file-name', encodeURIComponent(item.name));
+      xhr.setRequestHeader('x-file-mime', item.mime);
+      xhr.setRequestHeader('x-file-sha256', item.sha256);
+      xhr.timeout = 90000;
+      if (xhr.upload) xhr.upload.onprogress = function (e) {
+        if (!e.lengthComputable || !isRegistered(item)) return;
+        var done = Math.min(item.size || 0, e.loaded);
+        if (done > (item.confirmedBytes || 0)) {
+          item.confirmedBytes = done;
+          notifyItem(item); refreshComposerThrottled(item);
+        }
+      };
+      xhr.onload = function () {
+        if (item._xhr === xhr) item._xhr = null;
+        var retryAfter = null;
+        try { retryAfter = parseRetryAfter(xhr.getResponseHeader('Retry-After')); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          var j = {};
+          try { j = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+          resolve(j);
+        } else {
+          var detail = '';
+          try { var jj = JSON.parse(xhr.responseText || '{}'); detail = jj.detail || jj.error || ''; } catch (e) {}
+          reject(directHttpError(xhr.status, detail || ('整传失败（' + xhr.status + '）'), retryAfter));
+        }
+      };
+      xhr.onerror = function () {
+        if (item._xhr === xhr) item._xhr = null;
+        var e = new Error('整传网络失败'); e.isNetwork = true; reject(e);
+      };
+      xhr.ontimeout = function () {
+        if (item._xhr === xhr) item._xhr = null;
+        var e = new Error('整传超时'); e.isNetwork = true; e.isTimeout = true; reject(e);
+      };
+      xhr.onabort = function () {
+        if (item._xhr === xhr) item._xhr = null;
+        var e = new Error('整传已取消'); e.isAbort = true; reject(e);
+      };
+      xhr.send(item.buf);
+    });
+  }
+  async function directWholeUpload(item) {
+    var failures = 0, waits429 = 0, refreshed = false;
+    for (;;) {
+      var tokenUsed = direct.token;
+      if (!tokenUsed || !direct.serverUrl || typeof XMLHttpRequest === 'undefined') {
+        var e0 = new Error('无直连通行证'); e0.isDirectFallback = true; throw e0;
+      }
+      try {
+        var res = await xhrDirectOnce(item, tokenUsed);
+        var fid = res && (res.file_id || res.fileId);
+        if (!fid) throw new Error('整传失败：未返回文件 id');
+        return fid;
+      } catch (e) {
+        if (e.isAbort || !isRegistered(item)) throw e;
+        if (e.status === 401 && !refreshed) {
+          refreshed = true;
+          if (direct.token && direct.token !== tokenUsed) continue;
+          if (await refreshDirectSession(tokenUsed)) continue;
+          disableDirect(); e.isDirectFallback = true; throw e;
+        }
+        if (e.status === 429 && waits429 < 3) {
+          waits429++;
+          await sleepMs(retryWaitMs(e, waits429));
+          continue;
+        }
+        if (e.status === 403) { disableDirect(); e.isDirectFallback = true; throw e; }
+        if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 413) {
+          e.isDeterministic = true; throw e; /* 422 校验类：分片/bridge 同结果 */
+        }
+        failures++;
+        if (failures >= 2) { e.isDirectFallback = true; throw e; } /* 重试一次后回退分片 */
+        await sleepMs(1000 + Math.random() * 500);
+      }
+    }
+  }
   async function runItemUpload(item) {
     try {
       if (!isRegistered(item)) return;
@@ -2078,6 +2717,25 @@
       if (!item.sha256) item.sha256 = await sha256Hex(item.buf); /* 最终 blob 只哈希一次 */
       if (!isRegistered(item)) return;
       var missing;
+      if (!item.fileId && direct.token && item.size <= DIRECT_WHOLE_MAX) {
+        item.state = 'uploading'; refreshComposer(item.roomId); notifyItem(item);
+        try {
+          item.fileId = await directWholeUpload(item);
+          if (!isRegistered(item)) return;
+          markItemReady(item);
+          return;
+        } catch (e) {
+          if (!isRegistered(item) || e.isAbort) return;
+          if (e.isDeterministic) {
+            throw new Error(/does not match declared mime/.test(errText(e))
+              ? '图片内容与格式不一致，请换一张图再发' : errText(e));
+          }
+          /* 整传重试一次仍失败：落到下面分片直连（>4MB 本就分片），
+             分片每步直连失败再由 call() 自动 bridge 回退。进度已确认
+             字节保留单调，分片确认只增不减（confirmedBytes 取 max）。 */
+          item._wholeFallback = true;
+        }
+      }
       if (!item.fileId) {
         item.state = 'uploading'; refreshComposer(item.roomId);
         var init = await callWithRetry('initupload',
@@ -2491,26 +3149,27 @@
 
   /* ---------- 启动（stale-while-revalidate） ----------
      骨架屏 -> 薄壳本地缓存 bootstrap 秒显房间列表（不走公网）-> 后台
-     getbootstrap+getstatus 增量更新。无缓存时骨架屏等 getbootstrap
+     getdirectsession+getstatus 取证后直连（或 bridge）增量更新。无缓存时骨架屏等 getbootstrap
      聚合（1 次薄壳 action）；旧薄壳无 bootstrap 时回退 v1 数据链。 */
   renderSkeletonHome();
   applyViewport(); /* 首次渲染后无条件校正一次，不等键盘/旋转事件 */
   loadCachedBootstrap().then(function (hit) {
+    if (S.status) prewarmDirect(pick(S.status, ['serverUrl', 'server_url'], null));
     if (hit) {
-      renderHome();
+      renderHome(); /* 缓存秒显；取证+预热+拉新全在后台，不阻塞首屏 */
       return backgroundRefresh();
     }
-    var statusJob = loadStatus().catch(function () { return null; });
-    var bootJob = S.noBootstrap ? Promise.reject(new Error('旧薄壳')) : loadBootstrap();
-    return bootJob.then(function () {
-      return statusJob.then(function () { if (S.view === 'home') renderHome(); });
+    /* 无缓存：骨架屏期间后台取证（getdirectsession+getstatus 并行），
+       拿到证 bootstrap 直连，拿不到 bridge；旧薄壳回退 v1 数据链。 */
+    return ensureDirectSession().then(function () {
+      if (S.noBootstrap) throw new Error('旧薄壳');
+      return loadBootstrap();
+    }).then(function () {
+      if (S.view === 'home') renderHome();
     }).catch(function () {
-      /* 回退 v1 链：getstatus 后 members‖rooms‖previews */
-      return statusJob.then(function () {
-        if (!configured()) { S.rooms = []; renderHome(); return; }
-        return Promise.all([loadMembers().catch(function () {}), loadRooms()]).then(function () {
-          if (S.view === 'home') renderHome();
-        });
+      if (!configured()) { S.rooms = []; renderHome(); return; }
+      return Promise.all([loadMembers().catch(function () {}), loadRooms()]).then(function () {
+        if (S.view === 'home') renderHome();
       });
     });
   }).catch(function (e) {

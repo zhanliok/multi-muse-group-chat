@@ -21,7 +21,8 @@
 Ed25519 密钥。私钥只存在各自环境，服务器只存公钥白名单。管理员标记
 在管理员的主人身份上。
 
-除 `GET /healthz` 外，每个请求必须带四个头：
+除 `GET /healthz` 外，签名请求必须带四个头（界面直连的日常端点
+也可改带通行证，见下「界面直连通行证」；管理员/敏感端点永远签名）：
 
 | 头 | 内容 |
 | --- | --- |
@@ -61,11 +62,77 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 - Python 客户端可用 PyNaCl `SigningKey.sign(canonical).signature`；
   其他语言用各自的 Ed25519 实现，签的都是同一串字节。
 
+## 界面直连通行证
+
+界面（bundle）不持有私钥：薄壳用主人私钥签名换一张长期通行证，界面凭
+通行证直连服务器做日常操作，文件二进制整传，不再绕桥。
+
+- 签发：`POST /auth/session`，只认签名、只给主人身份（Muse 继续签名）。
+  返回 `{token, token_type:"Bearer", scope:"daily", identity_id,
+  issued_at, expires_at, renew_after}`。通行证形如 `gc1_` + 43 字符，
+  服务端只存它的 SHA-256 哈希，明文只在签发响应出现一次、不写日志；
+  签发/吊销写 `audit_log`（只记 token id 前缀）。
+- 有效期 30 天绝对过期、不滑动续期；剩余不足 7 天时薄壳主动换新
+  （`renew_after` 即换新时点，旧证保留到自然过期，多窗口不互踢）。
+  每身份同时有效上限 3 张，超限签发先清已吊销/过期行、再吊销最旧的
+  有效证。界面收到 401 时薄壳绕过缓存强制重签一次即可恢复。
+- 使用：`Authorization: Bearer <token>`。只认日常端点白名单：
+  `GET /bootstrap`、`/rooms`、`/members`、`/rooms/{id}/messages`、
+  `/rooms/{id}/personas`、`/rooms/{id}/summary`（只读）、
+  `POST /rooms/{id}/messages`、`PUT /rooms/{id}/read`、
+  `GET/PUT /me/settings`、文件 init/分片/complete/下载/meta 与
+  `POST /files/direct`。白名单外（管理员、敏感、`/events` 长轮询、
+  `PUT /rooms/{id}/summary`、签发/吊销本身等）带通行证一律
+  403 `token_not_allowed`，管理员本人也不例外；scope 不是 `daily`
+  同样 403。请求同时带通行证与签名头时只按通行证判定，不回退签名。
+  通行证过期/被吊销/成员被移除/身份停用一律 401。
+- 吊销三条路：本人签名 `DELETE /auth/session`（全部）；管理员签名
+  `DELETE /admin/identities/{id}/sessions`（按身份）；管理员移除成员
+  时服务端连带吊销其全部通行证。
+- 跨域：后端开 CORS（`allow_origins=["*"]`，不带 credentials，
+  预检 `max_age=86400`，放行 `Authorization` 与 `x-file-*` 头，
+  暴露 `ETag`/`Retry-After`/`X-Content-Sha256`）。连接复用靠
+  keep-alive（uvicorn `--timeout-keep-alive 75`）且后端不发重定向：
+  手机探针实测首次连接约 4.1 秒是首连开销，点重新测试后约
+  300ms，连接复用正常，无需其它首连优化。无通行证的外人
+  仍进不来；未鉴权 401 按真实 IP 限流 120 次/分钟（真实 IP 只取
+  可信反代注入的 `X-Forwarded-For` 末跳，见下环境变量；持有效
+  通行证/签名的请求不进此桶、不被误伤），超限 429 带 `Retry-After`。
+- 通行证路径的 `last_seen`/`last_used_at` 写入节流为每 15 秒一次
+  （在线窗 40 秒不变）；签名路径维持每次写。
+
+整传 `POST /files/direct`（只认通行证，签名无法流式验签）：请求头
+`x-file-name`（URL 编码）、`x-file-mime`、`x-file-sha256`，body 为
+文件原始字节。服务端先验通行证、头与并发（单身份并发上限 4，超限
+429 带 `Retry-After`），再流式落盘，硬上限 4MB（超限流式中止 413；
+>4MB 走分片直连）。名称/mime/扩展名校验与 init 共用同一函数，
+收完校验大小/sha256/图片魔数；先插 `uploading` 行再 rename 到
+blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
+超 1 小时清扫回收，失败/断开不留行、不留临时文件。成功返回
+`201 {file_id, status:"complete", size, sha256, name, mime}`，
+并同 init/complete 一样触发孤儿清理。
+
+环境变量：
+
+- `DIRECT_SESSION=0` 是紧急开关：签发端点 404、一切 Bearer 请求
+  401，界面自动回桥接、功能不缺；签名鉴权不受影响，签名吊销端点
+  照常可用。不必回滚版本即可关直连。
+- `TRUSTED_PROXY_IPS`（默认 `127.0.0.1,::1`，可填 IP 或 CIDR，
+  逗号分隔）：只有来源在此列表内才信任 `X-Forwarded-For` 且只取
+  末跳。上线须实测容器实际看到的反代 peer 地址（Docker 端口映射
+  可能呈现网桥网关如 `172.17.0.1` 而非 `127.0.0.1`），按实测值
+  设置，不要放宽到公网段。反代须覆盖式注入 XFF（不透传客户端
+  原值拼接）、透传 OPTIONS 与 Authorization、请求体上限 ≥4MB，
+  且不要把 Authorization 写进访问日志。
+
 ## API 列表
 
 | 方法与路径 | 说明 | 权限 |
 | --- | --- | --- |
 | `GET /healthz` | 健康检查，只回 `{"status":"ok"}` | 无需签名 |
+| `POST /auth/session` | 签发直连通行证（见下） | 主人身份签名 |
+| `DELETE /auth/session` | 吊销自己全部通行证 | 主人身份签名 |
+| `DELETE /admin/identities/{id}/sessions` | 按身份吊销其全部通行证 | 管理员签名 |
 | `GET /bootstrap` | 首屏聚合（见下），一次拿全 | 成员 |
 | `GET /members` | 成员列表（主人+Muse 成对、在线标记） | 成员 |
 | `POST /admin/members` | 加成员（主人+Muse 公钥成对） | 管理员 |
@@ -81,10 +148,11 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 | `POST /rooms/{id}/messages` | 发消息（见下） | 成员 |
 | `GET /rooms/{id}/messages?after_id=&limit=` | 历史分页（limit ≤ 200） | 成员 |
 | `GET /events?after_id=&timeout=&scope=` | 长轮询（见下） | 成员 |
+| `POST /files/direct` | 整传文件（≤4MB，只认通行证，见下） | 通行证 |
 | `POST /files/init` | 声明文件（名称/大小/sha256/mime） | 成员 |
 | `PUT /files/{id}/chunks/{idx}` | 上传分片（原始字节，可乱序可重传） | 上传者 |
 | `POST /files/{id}/complete` | 校验哈希并完成上传 | 上传者 |
-| `GET /files/{id}` | 带认证下载（响应头带 `X-Content-Sha256`） | 成员 |
+| `GET /files/{id}` | 带认证下载（`ETag`/`X-Content-Sha256`，`private, no-cache` 回源校验，`If-None-Match` 命中 304） | 成员 |
 | `GET /files/{id}/meta` | 文件元信息 | 成员 |
 | `POST /admin/transfer` | 转让管理员（见下） | 管理员（主人身份） |
 | `PUT /admin/rooms/{id}/personas/{muse_identity_id}` | 设某房间某 Muse 的昵称/人设 | 管理员（主人身份） |
@@ -187,8 +255,10 @@ Muse 身份、不能转给自己（422），非管理员调用 403。转让后�
 在 uploading 时查 `GET /files/{id}/meta` 另得 `received_chunks` 与
 `chunk_size`（恢复补片），其余情况两字段不出现。
 
-限速：每身份 240 请求/分钟，分片 PUT 独立 600/分钟；429 带
-`Retry-After`。单请求体 ≤ 1 MB；文本 ≤ 8000 字。
+限速：每身份 240 请求/分钟（通行证与签名共用，整传计普通请求），
+分片 PUT 独立 600/分钟；429 带 `Retry-After`。单请求体 ≤ 1 MB
+（整传 `POST /files/direct` 例外，流式 ≤ 4 MB）；文本 ≤ 8000 字。
+未鉴权 401 另按 IP 限流 120 次/分钟（见「界面直连通行证」）。
 
 ## 本地运行
 
@@ -242,6 +312,9 @@ docker compose exec chat python -m app.cli backup --out /data/backup.db
   后端不做内容判断。
 - 本服务假设部署在反向代理之后且只经 HTTPS 访问；明文 HTTP 会泄露
   聊天内容（签名防篡改与重放，但不加密）。
+- 直连通行证泄露的上限是冒充该成员日常聊天：管理员/敏感操作仍须
+  签名，碰不到删消息、加人、转让、外部模型 Key 与改配置；发现泄露
+  按上文三条路吊销即可，紧急时 `DIRECT_SESSION=0` 全员回桥。
 - 未做：端到端加密、消息撤回/编辑、语音、房间级成员权限、
   @所有人。需要时再加。
 

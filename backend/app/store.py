@@ -116,6 +116,24 @@ CREATE TABLE IF NOT EXISTS nonces (
     expires_at REAL NOT NULL,
     PRIMARY KEY (identity_id, nonce)
 );
+-- Direct-session passes (plan direct-session v2 §2): the browser UI
+-- holds a revocable bearer token for daily endpoints only. Only the
+-- SHA-256 hash is stored; the plaintext is returned once at issuance
+-- and never persisted or logged. scope is written as 'daily' for now
+-- (no CHECK constraint: the auth layer rejects any other scope with
+-- 403, leaving room for future tiers without a migration).
+CREATE TABLE IF NOT EXISTS session_tokens (
+    id TEXT PRIMARY KEY,
+    identity_id TEXT NOT NULL REFERENCES identities(id),
+    token_hash TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL DEFAULT 'daily',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    last_used_at REAL,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_session_tokens_identity
+    ON session_tokens(identity_id, created_at);
 CREATE TABLE IF NOT EXISTS personas (
     room_id TEXT NOT NULL REFERENCES rooms(id),
     muse_identity_id TEXT NOT NULL REFERENCES identities(id),

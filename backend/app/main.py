@@ -1,8 +1,11 @@
 """Multi-Muse group chat backend (minimal version).
 
-Private small-group chat API. Every request except /healthz must carry an
-Ed25519 signature from a whitelisted identity (owner or Muse). See README
-for the signing protocol.
+Private small-group chat API. Every request except /healthz must carry
+either an Ed25519 signature from a whitelisted identity (owner or Muse)
+or -- on the daily-endpoint whitelist only -- a revocable direct-session
+bearer token issued to an owner identity (plan direct-session v2).
+Admin/sensitive endpoints always require a signature. See README for
+the signing protocol and the direct-session rules.
 
 Design notes:
 - One process, one SQLite database (WAL), files on disk under the data dir.
@@ -16,17 +19,20 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import time
 from collections import defaultdict, deque
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 from pydantic import BaseModel, Field, ValidationError
@@ -56,6 +62,29 @@ ONLINE_WINDOW = 40                    # owner: seconds since last_seen => online
 MUSE_ONLINE_WINDOW = 16 * 60
 RATE_LIMIT = 240                      # requests per identity per minute
 CHUNK_RATE_LIMIT = 600                # chunk PUTs per identity per minute
+# ---- direct session (plan direct-session v2 §2/§5/§9) -------------------
+SESSION_TOKEN_PREFIX = "gc1_"         # log-redaction recognisable prefix
+SESSION_SCOPE = "daily"               # only scope issued in phase 1
+SESSION_TTL = 30 * 24 * 3600          # absolute expiry, no sliding renewal
+SESSION_RENEW_WINDOW = 7 * 24 * 3600  # thin shell re-issues below this
+SESSION_MAX_PER_IDENTITY = 3          # simultaneously valid passes
+SESSION_TOUCH_THROTTLE = 15           # last_seen/last_used write throttle (s)
+DIRECT_MAX_BYTES = 4 * 1024 * 1024    # whole-file direct upload hard cap
+DIRECT_CONCURRENCY = 4                # concurrent direct uploads / identity
+DIRECT_TMP_TTL = 3600                 # sweep tmp-direct-* older than this
+UNAUTH_IP_RATE_LIMIT = 120            # 401s per minute per client IP
+# Emergency switch (plan §8): DIRECT_SESSION=0 makes POST /auth/session
+# return 404 and every Bearer request 401, so all UIs fall back to the
+# bridge without a version rollback. Signature auth is unaffected, and
+# signed revocation endpoints keep working so passes can still be
+# cleaned up while direct access is switched off.
+# TRUSTED_PROXY_IPS (plan §9): X-Forwarded-For is honoured (last hop
+# only) solely when the immediate peer is in this list. Default is the
+# host reverse proxy on loopback; entries may be exact IPs or CIDRs.
+# NOTE for deployment: verify the peer address the container actually
+# sees (Docker port publishing may present the bridge gateway, e.g.
+# 172.17.0.1, instead of 127.0.0.1) and set TRUSTED_PROXY_IPS to that
+# measured value -- do not widen it to the public internet.
 ALLOWED_MIME = {
     "image/png", "image/jpeg", "image/gif", "image/webp",
     "application/pdf", "text/plain", "text/markdown", "application/zip",
@@ -89,6 +118,79 @@ class ApiError(Exception):
         self.status = status
         self.detail = detail
         self.headers = headers or {}
+
+
+def direct_session_enabled() -> bool:
+    """Emergency switch, read per request so toggling the environment
+    (container restart with DIRECT_SESSION=0) takes effect without any
+    other change; see the constants block above."""
+    return os.environ.get("DIRECT_SESSION", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _trusted_proxy_networks() -> list:
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    networks = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue  # a malformed entry trusts nobody, never everybody
+    return networks
+
+
+def client_ip(request: Request) -> str:
+    """Real client IP for the unauthenticated-401 bucket (plan §9).
+
+    X-Forwarded-For is trusted only when the immediate peer is a
+    configured reverse proxy (TRUSTED_PROXY_IPS), and then only its
+    LAST hop is used: the proxy appends/overwrites with the address it
+    saw, so any client-supplied earlier hops are ignored and cannot be
+    spoofed. From any other peer the header is ignored entirely."""
+    peer = request.client.host if request.client else ""
+    if peer:
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+        except ValueError:
+            peer_ip = None
+        if peer_ip is not None and any(
+                peer_ip in net for net in _trusted_proxy_networks()):
+            forwarded = request.headers.get("x-forwarded-for", "")
+            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+            if hops:
+                try:
+                    return str(ipaddress.ip_address(hops[-1]))
+                except ValueError:
+                    pass  # unparsable last hop: fall back to the peer
+    return peer or "unknown"
+
+
+def validate_file_declaration(name: str, mime: str,
+                              size: int | None = None,
+                              max_size: int = MAX_FILE_BYTES) -> tuple[str, str]:
+    """Shared init/direct declaration checks (plan §5): the direct
+    upload bypasses /files/init, so both paths must run exactly the
+    same name/mime/size validation. Returns (clean_name, clean_mime).
+    Size is optional because a streamed direct upload may not declare
+    it up front; the streamed byte count is checked separately."""
+    mime = (mime or "").strip().lower()
+    if size is not None and size > max_size:
+        raise ApiError(413, f"file exceeds {max_size} bytes limit")
+    if mime not in ALLOWED_MIME:
+        raise ApiError(422, f"mime type not allowed: {mime}")
+    raw_name = (name or "").strip()
+    if len(raw_name) > 255:
+        raise ApiError(422, "bad file name")
+    clean = os.path.basename(raw_name)
+    if (not clean or clean in (".", "..")
+            or any(ord(c) < 32 or ord(c) == 127 for c in clean)):
+        raise ApiError(422, "bad file name")
+    if os.path.splitext(clean)[1].lower() in BLOCKED_EXT:
+        raise ApiError(422, "executable file types are not allowed")
+    return clean, mime
 
 
 # ---- request bodies ------------------------------------------------------
@@ -252,7 +354,31 @@ async def read_body_limited(request: Request) -> bytes:
 
 def create_app(data_dir: str) -> FastAPI:
     store = Store(data_dir)
-    app = FastAPI(title="multi-muse group chat", docs_url=None, redoc_url=None)
+    # redirect_slashes=False: direct clients should never pay an extra
+    # 307 round trip (first-connect latency already dominates on
+    # phones); canonical paths are the documented ones. HTTP/1.1
+    # keep-alive is left to uvicorn (see Dockerfile timeout) so polling
+    # reuses one TLS connection.
+    app = FastAPI(title="multi-muse group chat", docs_url=None,
+                  redoc_url=None, redirect_slashes=False)
+    # CORS (plan §4.1): the bundle runs on the Muse space origin and
+    # fetches this server cross-origin with a Bearer pass -- no
+    # cookies, so credentials stay off and "*" grants nothing to a
+    # caller without a pass. Preflight (OPTIONS) is answered by the
+    # middleware without auth and carries no data; max_age is a day so
+    # phones do not re-preflight on every poll/upload. The x-file-*
+    # request headers and the ETag/Retry-After/X-Content-Sha256
+    # response headers must all be listed or the browser hides them.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-File-Name",
+                       "X-File-Mime", "X-File-Sha256"],
+        expose_headers=["Retry-After", "X-Content-Sha256", "ETag"],
+        max_age=86400,
+        allow_credentials=False,
+    )
     app.state.store = store
     app.state.external_master_key = ext.load_master_key(data_dir)
     # Test hooks: resolver(host)->[ips], transport(endpoint, ip, headers,
@@ -271,6 +397,39 @@ def create_app(data_dir: str) -> FastAPI:
                 )
     rate: dict[str, deque] = defaultdict(deque)
     chunk_rate: dict[str, deque] = defaultdict(deque)
+    # Unauthenticated-401 bucket per client IP (plan §9). Only failed
+    # authentication lands here; a valid pass/signature never enters
+    # the bucket and is never blocked by it (shared NAT / proxy IPs
+    # must not punish legitimate members during a flood).
+    unauth_failures: dict[str, deque] = defaultdict(deque)
+    # In-flight direct uploads per identity (plan §5, cap 4) and the
+    # temp paths they own, so the stale-temp sweep never unlinks a
+    # live upload. Exposed on app.state for tests/ops introspection.
+    direct_upload_counts: dict[str, int] = defaultdict(int)
+    direct_active_tmps: set[str] = set()
+    app.state.direct_upload_counts = direct_upload_counts
+
+    def sweep_stale_direct_tmps() -> None:
+        """Delete tmp-direct-* leftovers older than DIRECT_TMP_TTL
+        (plan §5): the finally-cleanup in the direct handler covers
+        failures/disconnects, this sweep covers process crashes. Runs
+        at startup and piggybacked on orphan cleanup. Live uploads
+        register their temp path and are never swept."""
+        cutoff = time.time() - DIRECT_TMP_TTL
+        if not os.path.isdir(store.files_dir):
+            return
+        for root, _dirs, names in os.walk(store.files_dir):
+            for name in names:
+                if not name.startswith("tmp-direct-"):
+                    continue
+                path = os.path.join(root, name)
+                if path in direct_active_tmps:
+                    continue
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_req: Request, exc: ApiError):
@@ -278,30 +437,132 @@ def create_app(data_dir: str) -> FastAPI:
                             headers=exc.headers)
 
     # ---- auth -----------------------------------------------------------
-    async def authenticate(request: Request) -> dict:
+    def fail_401(request: Request, detail: str):
+        """Record an authentication failure in the per-IP bucket and
+        raise 401 -- or 429 once that IP exceeds 120 failures/minute.
+        The check runs after authentication has actually failed, so
+        valid credentials from the same IP always pass (plan §9)."""
+        now = time.time()
+        if len(unauth_failures) > 4096:  # bound memory under IP churn
+            for ip in [k for k, w in unauth_failures.items()
+                       if not w or w[-1] < now - 60]:
+                del unauth_failures[ip]
+        window = unauth_failures[client_ip(request)]
+        while window and window[0] < now - 60:
+            window.popleft()
+        window.append(now)
+        if len(window) > UNAUTH_IP_RATE_LIMIT:
+            retry = max(1, int(60 - (now - window[0])) + 1)
+            raise ApiError(429, "too many unauthenticated requests",
+                           headers={"Retry-After": str(retry)})
+        raise ApiError(401, detail)
+
+    def check_rate_limit(request: Request, identity_id: str,
+                         now: float) -> None:
+        # Sliding window, per identity, shared by signature and pass
+        # auth. Chunk PUTs get a separate, higher budget (plan v3
+        # §4.4): a 9x20MB batch is ~360 chunks, payload per chunk is
+        # capped and init-gated. Direct uploads count as ordinary
+        # requests (one file per request, plan §5).
+        is_chunk = (request.method.upper() == "PUT" and re.fullmatch(
+            r"/files/[^/]+/chunks/\d+", request.url.path))
+        window = (chunk_rate if is_chunk else rate)[identity_id]
+        limit = CHUNK_RATE_LIMIT if is_chunk else RATE_LIMIT
+        while window and window[0] < now - 60:
+            window.popleft()
+        if len(window) >= limit:
+            retry = max(1, int(60 - (now - window[0])) + 1)
+            raise ApiError(429, "rate limit exceeded",
+                           headers={"Retry-After": str(retry)})
+        window.append(now)
+
+    def identity_dict(row, auth_method: str) -> dict:
+        return {
+            "id": row["id"], "member_id": row["member_id"],
+            "kind": row["kind"], "display_name": row["display_name"],
+            "is_admin": bool(row["is_admin"]), "auth_method": auth_method,
+        }
+
+    async def authenticate_token(request: Request, allow_token: bool,
+                                 read_body: bool) -> dict:
+        """Bearer direct-session pass (plan §2/§4.2). The pass is
+        verified BEFORE the body is consumed, so an unauthenticated
+        large body is never buffered or written to a temp file."""
+        if not direct_session_enabled():
+            # Emergency switch (plan §8): every Bearer request is 401
+            # and UIs fall back to the bridge; signatures unaffected.
+            fail_401(request, "direct session disabled")
+        header = request.headers.get("authorization", "")
+        scheme, _, token = header.partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            fail_401(request, "bad session token")
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        row = store.query_one(
+            "SELECT st.id AS token_id, st.scope, st.expires_at,"
+            " st.last_used_at, st.revoked_at,"
+            " i.*, m.active AS member_active"
+            " FROM session_tokens st"
+            " JOIN identities i ON i.id = st.identity_id"
+            " JOIN members m ON m.id = i.member_id"
+            " WHERE st.token_hash = ?",
+            (token_hash,),
+        )
+        now = time.time()
+        if (row is None or row["revoked_at"] is not None
+                or row["expires_at"] <= now
+                or not row["active"] or not row["member_active"]
+                or row["kind"] != "owner"):
+            # Unknown / revoked / expired / member removed or identity
+            # deactivated: one indistinguishable 401 (plan §4.2).
+            fail_401(request, "invalid or expired session token")
+        if row["scope"] != SESSION_SCOPE or not allow_token:
+            # Authenticated but not allowed here: passes only open the
+            # §3 daily whitelist, never admin/sensitive endpoints, and
+            # never fall back to signature judgement (plan §2.3/§4.2).
+            raise ApiError(403, "token_not_allowed")
+        check_rate_limit(request, row["id"], now)
+        # last_seen / last_used_at writes throttled to once per 15s on
+        # the pass path only (plan §4.2): 2s polling must not write
+        # amplify, and the 40s online window keeps 25s of slack. The
+        # signature path keeps writing last_seen on every request.
+        if row["last_seen"] is None or row["last_seen"] <= now - SESSION_TOUCH_THROTTLE:
+            store.execute(
+                "UPDATE identities SET last_seen = ? WHERE id = ?",
+                (now, row["id"]))
+        if (row["last_used_at"] is None
+                or row["last_used_at"] <= now - SESSION_TOUCH_THROTTLE):
+            store.execute(
+                "UPDATE session_tokens SET last_used_at = ? WHERE id = ?",
+                (now, row["token_id"]))
+        request.state.body = (
+            await read_body_limited(request) if read_body else b"")
+        return identity_dict(row, "token")
+
+    async def authenticate_signature(request: Request) -> dict:
         body = await read_body_limited(request)
         identity_id = request.headers.get("x-identity-id", "")
         timestamp = request.headers.get("x-timestamp", "")
         nonce = request.headers.get("x-nonce", "")
         signature_b64 = request.headers.get("x-signature", "")
         if not (identity_id and timestamp and nonce and signature_b64):
-            raise ApiError(401, "missing signature headers")
+            fail_401(request, "missing signature headers")
         if len(nonce) > 128:
-            raise ApiError(401, "nonce too long")
+            fail_401(request, "nonce too long")
         try:
             ts = int(timestamp)
         except ValueError:
-            raise ApiError(401, "bad timestamp")
+            fail_401(request, "bad timestamp")
         now = time.time()
         if abs(now - ts) > TIMESTAMP_WINDOW:
-            raise ApiError(401, "timestamp outside allowed window")
+            fail_401(request, "timestamp outside allowed window")
         row = store.query_one(
             "SELECT i.*, m.active AS member_active FROM identities i"
             " JOIN members m ON m.id = i.member_id WHERE i.id = ?",
             (identity_id,),
         )
         if row is None or not row["active"] or not row["member_active"]:
-            raise ApiError(401, "unknown or revoked identity")
+            fail_401(request, "unknown or revoked identity")
         path = request.url.path
         if request.url.query:
             path = f"{path}?{request.url.query}"
@@ -316,7 +577,7 @@ def create_app(data_dir: str) -> FastAPI:
             signature = base64.b64decode(signature_b64, validate=True)
             VerifyKey(bytes(row["public_key"])).verify(canonical, signature)
         except (binascii.Error, ValueError, BadSignatureError):
-            raise ApiError(401, "bad signature")
+            fail_401(request, "bad signature")
         # Replay protection: nonce is single-use per identity.
         try:
             store.execute(
@@ -325,32 +586,65 @@ def create_app(data_dir: str) -> FastAPI:
                 (identity_id, nonce, now + TIMESTAMP_WINDOW * 2),
             )
         except Exception:
-            raise ApiError(401, "nonce replay")
+            fail_401(request, "nonce replay")
         if int(now) % 64 == 0:  # occasional cleanup of expired nonces
             store.execute("DELETE FROM nonces WHERE expires_at < ?", (now,))
-        # Rate limit (sliding window, per identity). Chunk PUTs get a
-        # separate, higher budget (plan v3 §4.4): a 9x20MB batch is
-        # ~360 chunks, payload per chunk is capped and init-gated.
-        is_chunk = (request.method.upper() == "PUT" and re.fullmatch(
-            r"/files/[^/]+/chunks/\d+", request.url.path))
-        window = (chunk_rate if is_chunk else rate)[identity_id]
-        limit = CHUNK_RATE_LIMIT if is_chunk else RATE_LIMIT
-        while window and window[0] < now - 60:
-            window.popleft()
-        if len(window) >= limit:
-            retry = max(1, int(60 - (now - window[0])) + 1)
-            raise ApiError(429, "rate limit exceeded",
-                           headers={"Retry-After": str(retry)})
-        window.append(now)
+        check_rate_limit(request, identity_id, now)
         store.execute(
             "UPDATE identities SET last_seen = ? WHERE id = ?", (now, identity_id)
         )
         request.state.body = body
-        return {
-            "id": row["id"], "member_id": row["member_id"], "kind": row["kind"],
-            "display_name": row["display_name"],
-            "is_admin": bool(row["is_admin"]),
-        }
+        return identity_dict(row, "signature")
+
+    async def authenticate(request: Request, allow_token: bool = False,
+                           token_only: bool = False,
+                           read_body: bool = True) -> dict:
+        """Authenticate one request.
+
+        allow_token marks the §3 daily whitelist: those endpoints
+        accept a Bearer pass as well as a signature. Every other
+        endpoint is signature-only and a (valid) pass there is 403
+        token_not_allowed. Mixed credentials are judged by the pass
+        alone -- signature headers are ignored, never a fallback
+        (plan §4.2). token_only is /files/direct, whose streamed body
+        cannot be signature-verified; read_body=False leaves the
+        stream for the handler."""
+        if "authorization" in request.headers:
+            return await authenticate_token(request, allow_token, read_body)
+        if token_only:
+            # Rejected before the stream is consumed: no temp file is
+            # created for an unauthenticated upload (review item 6).
+            fail_401(request, "direct upload requires a session token")
+        return await authenticate_signature(request)
+
+    def audit(conn, actor_id, target_id, action, detail) -> None:
+        conn.execute(
+            "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+            " action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor_id, target_id, action, detail, time.time()))
+
+    def revoke_sessions_conn(conn, actor_id, identity_ids, reason) -> int:
+        """Revoke every unrevoked pass of the given identities inside
+        the caller's transaction; audit with token-id prefixes only
+        (never plaintext or full hashes, plan §2.2). Returns count."""
+        now = time.time()
+        total = 0
+        for identity_id in identity_ids:
+            rows = conn.execute(
+                "SELECT id FROM session_tokens"
+                " WHERE identity_id = ? AND revoked_at IS NULL"
+                " ORDER BY created_at, rowid", (identity_id,)).fetchall()
+            if rows:
+                conn.execute(
+                    "UPDATE session_tokens SET revoked_at = ?"
+                    " WHERE identity_id = ? AND revoked_at IS NULL",
+                    (now, identity_id))
+                prefixes = ",".join(r["id"][:8] for r in rows)
+                audit(conn, actor_id, identity_id, "session_revoke",
+                      f"reason={reason} count={len(rows)}"
+                      f" token_ids={prefixes}")
+                total += len(rows)
+        return total
 
     def parse_body(request: Request, model: type[BaseModel]):
         try:
@@ -638,6 +932,113 @@ def create_app(data_dir: str) -> FastAPI:
     async def healthz():
         return {"status": "ok"}
 
+    # ---- direct session passes (plan §2) --------------------------------
+    @app.post("/auth/session", status_code=201)
+    async def issue_session(request: Request):
+        """Issue a direct-session pass. Signature-only and owner-only:
+        the thin shell signs with the owner's key and caches the pass;
+        a pass can never mint or renew itself. Each call mints a fresh
+        30-day pass (the shell decides when: first use, <7 days left,
+        or force-refresh after a 401); the previous pass stays valid
+        until expiry unless the per-identity cap evicts it."""
+        if not direct_session_enabled():
+            # Emergency switch (plan §8): issuance disappears (404)
+            # and Bearer is 401 everywhere, so UIs fall back to the
+            # bridge. Signed revocation below keeps working.
+            raise ApiError(404, "not found")
+        identity = await authenticate(request)
+        if identity["kind"] != "owner":
+            raise ApiError(403, "only the owner identity gets a session pass")
+        now = time.time()
+        expires_at = now + SESSION_TTL
+        token = SESSION_TOKEN_PREFIX + base64.urlsafe_b64encode(
+            secrets.token_bytes(32)).decode().rstrip("=")
+        token_id = new_id()
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                "INSERT INTO session_tokens (id, identity_id, token_hash,"
+                " scope, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (token_id, identity["id"],
+                 hashlib.sha256(token.encode()).hexdigest(),
+                 SESSION_SCOPE, now, expires_at))
+            audit(conn, identity["id"], identity["id"], "session_issue",
+                  f"token_id={token_id[:8]} scope={SESSION_SCOPE}")
+            # Cap: at most 3 simultaneously valid passes. Already
+            # revoked/expired rows are cleaned out first; only then is
+            # the oldest still-valid pass (never the one just issued)
+            # revoked to make room (plan §2.2).
+            valid = conn.execute(
+                "SELECT id FROM session_tokens WHERE identity_id = ?"
+                " AND revoked_at IS NULL AND expires_at > ?"
+                " ORDER BY created_at, rowid",
+                (identity["id"], now)).fetchall()
+            excess = len(valid) - SESSION_MAX_PER_IDENTITY
+            if excess > 0:
+                conn.execute(
+                    "DELETE FROM session_tokens WHERE identity_id = ?"
+                    " AND id != ? AND (revoked_at IS NOT NULL"
+                    " OR expires_at <= ?)",
+                    (identity["id"], token_id, now))
+                for victim in [r for r in valid if r["id"] != token_id][:excess]:
+                    conn.execute(
+                        "UPDATE session_tokens SET revoked_at = ?"
+                        " WHERE id = ?", (now, victim["id"]))
+                    audit(conn, identity["id"], identity["id"],
+                          "session_revoke",
+                          f"reason=cap count=1"
+                          f" token_ids={victim['id'][:8]}")
+            conn.commit()
+        return {
+            "token": token,
+            "token_type": "Bearer",
+            "scope": SESSION_SCOPE,
+            "identity_id": identity["id"],
+            "issued_at": iso(now),
+            "expires_at": iso(expires_at),
+            # Thin shell re-issues once remaining life drops below the
+            # 7-day window; exposed so it need not hard-code the rule.
+            "renew_after": iso(expires_at - SESSION_RENEW_WINDOW),
+        }
+
+    @app.delete("/auth/session")
+    async def revoke_own_sessions(request: Request):
+        """Self-service revocation: signature + owner, revokes ALL of
+        the caller's passes (the shell also clears its cache). Works
+        while DIRECT_SESSION=0 so cleanup is always possible."""
+        identity = await authenticate(request)
+        if identity["kind"] != "owner":
+            raise ApiError(403, "only the owner identity holds session passes")
+        with store.lock:
+            conn = store.conn()
+            revoked = revoke_sessions_conn(
+                conn, identity["id"], [identity["id"]], "self")
+            if revoked == 0:
+                audit(conn, identity["id"], identity["id"],
+                      "session_revoke", "reason=self count=0")
+            conn.commit()
+        return {"identity_id": identity["id"], "revoked": revoked}
+
+    @app.delete("/admin/identities/{identity_id}/sessions")
+    async def admin_revoke_sessions(request: Request, identity_id: str):
+        """Admin revocation by identity (leak/incident handling).
+        Signature + require_admin; a pass can never call this."""
+        identity = await authenticate(request)
+        require_admin(identity)
+        target = store.query_one(
+            "SELECT id FROM identities WHERE id = ?", (identity_id,))
+        if target is None:
+            raise ApiError(404, "identity not found")
+        with store.lock:
+            conn = store.conn()
+            revoked = revoke_sessions_conn(
+                conn, identity["id"], [identity_id], "admin")
+            if revoked == 0:
+                audit(conn, identity["id"], identity_id,
+                      "session_revoke", "reason=admin count=0")
+            conn.commit()
+        return {"identity_id": identity_id, "revoked": revoked}
+
     # ---- admin deletion -------------------------------------------------
     def cleanup_files(file_ids) -> None:
         """Delete file rows/dirs no longer referenced by any message."""
@@ -777,7 +1178,7 @@ def create_app(data_dir: str) -> FastAPI:
     # ---- members --------------------------------------------------------
     @app.get("/members")
     async def list_members(request: Request):
-        await authenticate(request)
+        await authenticate(request, allow_token=True)
         return {"members": members_list(time.time())}
 
     # ---- bootstrap ------------------------------------------------------
@@ -788,7 +1189,7 @@ def create_app(data_dir: str) -> FastAPI:
         """One-shot first-screen payload: members + rooms + previews +
         latest messages per room, so clients pay one round trip instead
         of members/rooms/previews/messages in sequence."""
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         now = time.time()
         rooms = rooms_list(identity["id"])
         recent: dict[str, list[dict]] = {r["id"]: [] for r in rooms}
@@ -816,12 +1217,12 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/me/settings")
     async def get_my_settings(request: Request):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         return {"settings": member_settings(identity["member_id"])}
 
     @app.put("/me/settings")
     async def put_my_settings(request: Request):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         body = parse_body(request, SettingsBody)
         return {"settings": update_member_settings(
             identity, body.model_dump(exclude_none=True))}
@@ -1004,6 +1405,15 @@ def create_app(data_dir: str) -> FastAPI:
             conn.execute(
                 "UPDATE identities SET active = 0 WHERE member_id = ?", (member_id,)
             )
+            # Removing a member also revokes all their direct-session
+            # passes in the same transaction (plan §2.2): the active
+            # checks already fail closed, this is the explicit,
+            # audited belt-and-braces revocation.
+            member_identity_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM identities WHERE member_id = ?",
+                (member_id,)).fetchall()]
+            revoke_sessions_conn(conn, identity["id"],
+                                 member_identity_ids, "member_removed")
             conn.commit()
         return {"removed": member_id}
 
@@ -1153,7 +1563,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/rooms/{room_id}/personas")
     async def list_personas(request: Request, room_id: str):
-        await authenticate(request)
+        await authenticate(request, allow_token=True)
         get_room(room_id)
         rows = store.query(
             "SELECT p.*, i.display_name AS default_name FROM personas p"
@@ -1171,7 +1581,7 @@ def create_app(data_dir: str) -> FastAPI:
     # ---- rooms ----------------------------------------------------------
     @app.get("/rooms")
     async def list_rooms(request: Request):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         return {"rooms": rooms_list(identity["id"])}
 
     @app.post("/rooms", status_code=201)
@@ -1247,7 +1657,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/rooms/{room_id}/summary")
     async def get_summary(request: Request, room_id: str):
-        await authenticate(request)
+        await authenticate(request, allow_token=True)
         room = get_room(room_id)
         return {
             "room_id": room_id, "summary": room["summary"],
@@ -1271,7 +1681,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.put("/rooms/{room_id}/read")
     async def put_read_cursor(request: Request, room_id: str):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         get_room(room_id)
         body = parse_body(request, ReadBody)
         store.execute(
@@ -1286,7 +1696,7 @@ def create_app(data_dir: str) -> FastAPI:
     # ---- messages -------------------------------------------------------
     @app.post("/rooms/{room_id}/messages", status_code=201)
     async def send_message(request: Request, room_id: str):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         get_room(room_id)
         body = parse_body(request, SendMessage)
         # Attachment list rules (plan v3 §3 rules 1-2).
@@ -1432,15 +1842,29 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/rooms/{room_id}/messages")
     async def list_messages(request: Request, room_id: str,
-                            after_id: int = 0, limit: int = 50):
-        await authenticate(request)
+                            after_id: int = 0, limit: int = 50,
+                            before_id: int = 0, latest: int = 0):
+        await authenticate(request, allow_token=True)
         get_room(room_id)
         limit = max(1, min(limit, 200))
-        rows = store.query(
-            "SELECT * FROM messages WHERE room_id = ? AND id > ?"
-            " ORDER BY id ASC LIMIT ?",
-            (room_id, after_id, limit),
-        )
+        if before_id:
+            rows = store.query(
+                "SELECT * FROM messages WHERE room_id = ? AND id < ?"
+                " ORDER BY id DESC LIMIT ?",
+                (room_id, before_id, limit),
+            )[::-1]
+        elif latest:
+            rows = store.query(
+                "SELECT * FROM messages WHERE room_id = ?"
+                " ORDER BY id DESC LIMIT ?",
+                (room_id, limit),
+            )[::-1]
+        else:
+            rows = store.query(
+                "SELECT * FROM messages WHERE room_id = ? AND id > ?"
+                " ORDER BY id ASC LIMIT ?",
+                (room_id, after_id, limit),
+            )
         return {"messages": message_dicts(rows)}
 
     # ---- long polling ---------------------------------------------------
@@ -2770,6 +3194,7 @@ def create_app(data_dir: str) -> FastAPI:
         store.execute(
             "DELETE FROM external_model_calls WHERE created_at < ?",
             (time.time() - 90 * 86400,))
+        sweep_stale_direct_tmps()
 
     # ---- files ----------------------------------------------------------
     def file_dir(file_id: str) -> str:
@@ -2783,7 +3208,9 @@ def create_app(data_dir: str) -> FastAPI:
         init/complete like the nonce cleanup in authenticate(); those
         endpoints are rare, so no timer is needed. cleanup_files
         re-checks message references, so sent attachments are safe.
-        exclude_id spares the file a complete call is finishing."""
+        exclude_id spares the file a complete call is finishing.
+        Also sweeps stale tmp-direct-* temps on the same cadence."""
+        sweep_stale_direct_tmps()
         cutoff = time.time() - ORPHAN_FILE_TTL
         rows = store.query(
             "SELECT id FROM files WHERE"
@@ -2800,29 +3227,141 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.post("/files/init", status_code=201)
     async def file_init(request: Request):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         cleanup_orphan_files()
         body = parse_body(request, FileInit)
-        if body.size > MAX_FILE_BYTES:
-            raise ApiError(413, f"file exceeds {MAX_FILE_BYTES} bytes limit")
-        if body.mime not in ALLOWED_MIME:
-            raise ApiError(422, f"mime type not allowed: {body.mime}")
-        name = os.path.basename(body.name.strip())
-        if not name or name in (".", "..") or "\x00" in name:
-            raise ApiError(422, "bad file name")
-        if os.path.splitext(name)[1].lower() in BLOCKED_EXT:
-            raise ApiError(422, "executable file types are not allowed")
+        # Same declaration checks as /files/direct (shared helper).
+        name, mime = validate_file_declaration(
+            body.name, body.mime, size=body.size)
         file_id = new_id()
         store.execute(
             "INSERT INTO files (id, uploader_id, name, size, sha256, mime,"
             " chunk_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (file_id, identity["id"], name, body.size,
-             body.sha256.lower(), body.mime, CHUNK_BYTES, time.time()),
+             body.sha256.lower(), mime, CHUNK_BYTES, time.time()),
         )
         os.makedirs(file_dir(file_id), exist_ok=True)
         chunk_count = (body.size + CHUNK_BYTES - 1) // CHUNK_BYTES
         return {"file_id": file_id, "chunk_size": CHUNK_BYTES,
                 "chunk_count": chunk_count}
+
+    @app.post("/files/direct", status_code=201)
+    async def file_direct(request: Request):
+        """Whole-file direct upload (plan §5), pass-only: a streamed
+        body cannot be signature-verified without buffering it, so
+        there is no signed variant -- old bundles keep chunking.
+        Headers carry the declaration (x-file-name URL-encoded,
+        x-file-mime, x-file-sha256); the body is the raw bytes,
+        streamed to disk with a 4MB hard cap. Order matters (review
+        item 6): pass, headers and the concurrency slot are all
+        checked BEFORE the stream is consumed, so an unauthenticated
+        or invalid large body never creates a temp file."""
+        identity = await authenticate(
+            request, allow_token=True, token_only=True, read_body=False)
+        declared_sha = request.headers.get("x-file-sha256", "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", declared_sha):
+            raise ApiError(422, "x-file-sha256 must be 64 hex chars")
+        declared_len = None
+        raw_len = request.headers.get("content-length", "").strip()
+        if raw_len:
+            if not raw_len.isdigit():
+                raise ApiError(422, "bad content-length")
+            declared_len = int(raw_len)
+            if declared_len > DIRECT_MAX_BYTES:
+                raise ApiError(
+                    413, f"file exceeds {DIRECT_MAX_BYTES} bytes limit")
+            if declared_len == 0:
+                raise ApiError(422, "empty file")
+        # Identical declaration checks to /files/init (shared helper):
+        # mime whitelist, blocked extensions, basename/control chars.
+        name, mime = validate_file_declaration(
+            unquote(request.headers.get("x-file-name", "")),
+            request.headers.get("x-file-mime", ""),
+            size=declared_len, max_size=DIRECT_MAX_BYTES)
+        if direct_upload_counts[identity["id"]] >= DIRECT_CONCURRENCY:
+            raise ApiError(429, "too many concurrent direct uploads",
+                           headers={"Retry-After": "1"})
+        direct_upload_counts[identity["id"]] += 1
+        file_id = new_id()
+        tmp_path = os.path.join(file_dir(file_id), f"tmp-direct-{new_id()}")
+        completed = False
+        try:
+            os.makedirs(file_dir(file_id), exist_ok=True)
+            # Insert the uploading row BEFORE streaming/rename (review
+            # item 2): a crash anywhere after this leaves a row + dir
+            # the orphan cleanup can reclaim, and the blob is never
+            # downloadable while status='uploading'. The final size
+            # is written by the complete transition below.
+            store.execute(
+                "INSERT INTO files (id, uploader_id, name, size, sha256,"
+                " mime, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (file_id, identity["id"], name, declared_len or 0,
+                 declared_sha, mime, time.time()))
+            direct_active_tmps.add(tmp_path)
+            digest = hashlib.sha256()
+            total = 0
+            head = b""
+            with open(tmp_path, "wb") as out:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > DIRECT_MAX_BYTES:
+                        raise ApiError(
+                            413,
+                            f"file exceeds {DIRECT_MAX_BYTES} bytes limit")
+                    if len(head) < 12:
+                        head = (head + chunk)[:12]
+                    digest.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            if total == 0:
+                raise ApiError(422, "empty file")
+            if declared_len is not None and total != declared_len:
+                raise ApiError(422, "size mismatch")
+            if digest.hexdigest() != declared_sha:
+                raise ApiError(422, "sha256 mismatch")
+            if mime.startswith("image/") and not image_magic_matches(
+                    mime, head):
+                raise ApiError(
+                    422, "image content does not match declared mime type")
+            # Rename first, then flip uploading -> complete: a crash
+            # between the two leaves an uploading row with a blob on
+            # disk, reclaimed by orphan cleanup, never served.
+            os.replace(tmp_path, os.path.join(file_dir(file_id), "blob"))
+            with store.lock:
+                conn = store.conn()
+                cur = conn.execute(
+                    "UPDATE files SET status = 'complete', size = ?,"
+                    " completed_at = ?"
+                    " WHERE id = ? AND status = 'uploading'",
+                    (total, time.time(), file_id))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    raise ApiError(409, "upload no longer exists")
+                conn.commit()
+            completed = True
+        finally:
+            direct_active_tmps.discard(tmp_path)
+            direct_upload_counts[identity["id"]] -= 1
+            if direct_upload_counts[identity["id"]] <= 0:
+                del direct_upload_counts[identity["id"]]
+            if not completed:
+                # Validation failure, oversize abort, client
+                # disconnect, cancellation: no row, no temp, no dir.
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                store.execute(
+                    "DELETE FROM file_chunks WHERE file_id = ?", (file_id,))
+                store.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                shutil.rmtree(file_dir(file_id), ignore_errors=True)
+        # Direct is now the main upload path, so it mounts the same
+        # orphan cleanup as init/complete (plan §5), sparing itself.
+        cleanup_orphan_files(exclude_id=file_id)
+        return {"file_id": file_id, "status": "complete",
+                "size": total, "sha256": declared_sha,
+                "name": name, "mime": mime}
 
     def get_upload(file_id: str, identity: dict):
         row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
@@ -2834,7 +3373,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.put("/files/{file_id}/chunks/{idx}")
     async def file_chunk(request: Request, file_id: str, idx: int):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         row = get_upload(file_id, identity)
         if row["status"] == "complete":
             raise ApiError(409, "upload already complete")
@@ -2872,7 +3411,7 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.post("/files/{file_id}/complete")
     async def file_complete(request: Request, file_id: str):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         cleanup_orphan_files(exclude_id=file_id)
         row = get_upload(file_id, identity)
         if row["status"] == "complete":
@@ -2947,22 +3486,40 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.get("/files/{file_id}")
     async def file_download(request: Request, file_id: str):
-        await authenticate(request)
+        await authenticate(request, allow_token=True)
         row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
-        if row is None or row["status"] != "complete":
+        blob_path = os.path.join(file_dir(file_id), "blob")
+        if (row is None or row["status"] != "complete"
+                or not os.path.isfile(blob_path)):
             raise ApiError(404, "file not found")
+        # Revalidate-on-every-open caching (plan §6): private +
+        # no-cache with a strong sha256 ETag, so repeat views are a
+        # 304 with no body, but a deleted file (404), removed member
+        # or revoked pass (401, checked above) takes effect on the
+        # very next open -- no long-lived immutable cache.
+        etag = f'"{row["sha256"]}"'
+        cache_headers = {
+            "ETag": etag,
+            "Cache-Control": "private, no-cache",
+            "X-Content-Sha256": row["sha256"],
+            "X-Content-Type-Options": "nosniff",
+        }
+        if_none_match = request.headers.get("if-none-match", "")
+        candidates = [c.strip() for c in if_none_match.split(",")]
+        if any(c == "*" or c.removeprefix("W/") == etag
+               for c in candidates if c):
+            return Response(status_code=304, headers=cache_headers)
         safe_name = re.sub(r'[^A-Za-z0-9._\- ]', "_", row["name"])
         return FileResponse(
-            os.path.join(file_dir(file_id), "blob"),
+            blob_path,
             media_type=row["mime"],
             filename=safe_name,
-            headers={"X-Content-Sha256": row["sha256"],
-                     "X-Content-Type-Options": "nosniff"},
+            headers=cache_headers,
         )
 
     @app.get("/files/{file_id}/meta")
     async def file_meta(request: Request, file_id: str):
-        identity = await authenticate(request)
+        identity = await authenticate(request, allow_token=True)
         row = store.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
         if row is None:
             raise ApiError(404, "file not found")

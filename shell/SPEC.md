@@ -5,6 +5,8 @@
 所有人同一版；打开时先用空间后端缓存的已验签 bundle 立即渲染，
 后台再查新版（stale-while-revalidate，见第 6 节），不让每次打开
 都串行等公网拉取。薄壳只保留挂载点、bridge 与敏感操作原生确认。
+日常操作由 bundle 凭薄壳签发的直连通行证直连服务器（见第 9 节），
+敏感/管理员操作仍经 bridge 签名；主人私钥永不进 bundle。
 契约细节以 `../ui/BRIDGE.md` 为准，本文件写死重建时不得自行发挥的
 部分。验收照 `ACCEPTANCE.md` 逐项自检。
 
@@ -45,7 +47,7 @@ getstatus getcachedbootstrap getbootstrap getrooms getroompreviews getmembers ge
 sendmessage markread getpersonas putpersona putroomsummary
 createroom renameroom setautoreply
 initupload uploadchunk completeupload getfile getfilemeta
-getexternalmodels saveexternalroom
+getexternalmodels saveexternalroom getdirectsession cachebootstrap
 ```
 
 每个 action 的 args 与期望返回形状见下表（与 `../ui/BRIDGE.md`
@@ -56,7 +58,7 @@ getexternalmodels saveexternalroom
 | --- | --- | --- |
 | `getstatus` | `{}` | `{configured, identityId, isAdmin, autoReply, serverUrl}` |
 | `getcachedbootstrap` | `{}` | 立即返回空间 DB 缓存的 bootstrap（不走公网）：`{cached,cachedAt,members,rooms,previews,recent:{room_id:[最新30条升序]},personas,status,server_time}`，无缓存 `cached:false`+空列表 |
-| `getbootstrap` | `{}` | 单请求拉后端 `GET /bootstrap` 并写缓存，返回同上形状 |
+| `getbootstrap` | `{}` | 单请求拉后端 `GET /bootstrap` 并写缓存，返回同上形状（bundle 有通行证时直连拉取并经 `cachebootstrap` 写回，见第 9 节；本 action 保留作回退） |
 | `getrooms` | `{}` | `{rooms:[{id,name,summary,unread,last_message_id}]}` |
 | `getroompreviews` | `{}` | `{previews:[{room_id,preview,sender_display_name,last_at,unread,mentioned}]}`（mentioned=未读 @我数） |
 | `getmembers` | `{}` | `{members:[{id,display_name,identities:[{id,kind:owner\|muse,display_name,is_admin,online,personas}]}]}` |
@@ -67,7 +69,7 @@ getexternalmodels saveexternalroom
 | `putpersona` | `{roomId,museIdentityId,nickname,personaName,personaText}` | 任意（仅管理员，服务端校验） |
 | `putroomsummary` | `{roomId,summary}` | 任意 |
 | `createroom` | `{name}` | `{id,name}`（仅管理员） |
-| `renameroom` | `{roomId,name}` | 任意（仅管理员） |
+| `renameroom` | `{roomId,name}` | 任意；三路：`settings:<九键>` 写自己开关（bundle 直连 `PUT /me/settings`，本 action 作回退）、`identity:<id>` 改成员名与真实 roomId 改房名仅管理员走签名（永不直连） |
 | `setautoreply` | `{enabled}` | 任意 |
 | `initupload` | `{name,size,sha256,mime}` | `{file_id,chunk_size,chunk_count}` |
 | `uploadchunk` | `{fileId,index,dataBase64}` | 任意（分片按 init 返回 chunk_size，现 512KB，可重传；只发规范键 dataBase64，不发 data_base64 双份） |
@@ -75,7 +77,9 @@ getexternalmodels saveexternalroom
 | `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}` |
 | `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}`；上传者本人且 uploading 时另有 `received_chunks`、`chunk_size`（恢复补片用），其余情况两字段不出现，薄壳须透传 |
 | `getexternalmodels` | `{}` | 外部模型管理员配置列表（仅管理员，Key 不回显，见 BRIDGE） |
-| `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员） |
+| `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员，永不直连） |
+| `getdirectsession` | `{}` 或 `{force:true, staleToken}` | `{token,expiresAt,serverUrl,identityId}`；签发/缓存/force 语义见第 9 节 |
+| `cachebootstrap` | `{bootstrap}` | 任意；校验形状与大小后写 bootstrap 缓存（见 6.4/第 9 节） |
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
 薄壳后端转发时用主人私钥按后端签名协议签名（canonical string 五段，
@@ -96,6 +100,7 @@ bundle 绝不直接 `call` 以下 action（构建脚本强制检查，薄壳再�
 | `clearconfig` | `{}` |
 | `saveexternalmodel` | `{modelId,displayName,baseUrl,modelName,apiKey,enabled,...限额}`；转发 POST/PUT `/admin/external-models[/{id}]`，apiKey 不得记日志 |
 | `deleteexternalmodel` | `{modelId}`；转发 DELETE `/admin/external-models/{id}` |
+| `revokedirectsession` | `{}`；签名转发 DELETE `/auth/session` 吊销本人全部通行证并清本地缓存证（见第 9 节） |
 
 薄壳职责：
 
@@ -190,15 +195,25 @@ bundle → 按 6.2 第 3、4 步验签/验哈希 → 执行 → 写入缓存。
   不用 `eval` 拼接、不把 bundle 写进薄壳源码。
 - 首屏数据 stale-while-revalidate：bundle 打开先调
   `getCachedBootstrap` 用空间 DB 缓存秒显房间列表，后台
-  `getBootstrap` 单请求拉后端 `GET /bootstrap`（签名认证；
-  返回 members/rooms/previews/recent/server_time，形状同现有
-  各接口）增量更新并写缓存（结果+时间戳存空间 DB）；点进房间
-  先用 `recent[room_id]` 秒显，后台增量刷新合并。无缓存时
-  bundle 显示骨架屏。`getBootstrap` 在途合并，轮询与启动刷新
-  不叠加；`setConfig`/`clearConfig` 必须清 bootstrap 缓存。
+  `getDirectSession`+`getStatus` 并行取证（不阻塞首屏），拿到
+  通行证后直连 `GET /bootstrap` 增量更新并经 `cacheBootstrap`
+  写回缓存，拿不到整会话经 `getBootstrap` bridge 单请求拉后端
+  `GET /bootstrap`（签名认证；返回
+  members/rooms/previews/recent/server_time，形状同现有各接口）
+  并写缓存（结果+时间戳存空间 DB）；点进房间先用
+  `recent[room_id]` 秒显，后台增量刷新合并。无缓存时 bundle
+  显示骨架屏。`getBootstrap` 在途合并，轮询与启动刷新不叠加；
+  `setConfig`/`clearConfig` 必须清 bootstrap 缓存与缓存通行证。
   `getStatus` 判管理员优先用 bootstrap 缓存（不走公网），无
   缓存才拉成员列表。旧 bundle 不调新 action、旧薄壳配新
-  bundle 时 bundle 自动回退旧数据链，两个方向都兼容。
+  bundle 时 bundle 自动回退旧数据链（无 `getDirectSession`
+  整会话 bridge），两个方向都兼容。
+- `cacheBootstrap` 写回（直连路径）：bundle 节流调用（内容指纹
+  变化、排除 `server_time`，或距上次写回 >60 秒）；薄壳校验
+  形状（须含 rooms/members/settings 等顶层键）与大小上限
+  （≤1MB，超限丢弃不报错），只存不解析业务，存时打时间戳供
+  `getCachedBootstrap` 秒显。bridge 拉 bootstrap 的原写缓存
+  路径不变。
 
 manifest 格式：
 
@@ -222,9 +237,10 @@ getRoomPreviews / getMembers / getMessages /
 sendMessage / markRead / getPersonas / putPersona / putRoomSummary /
 createRoom / renameRoom / setAutoReply / initUpload / uploadChunk /
 completeUpload / getFile / getFileMeta / getExternalModels /
-saveExternalRoom`（非敏感，与第 3 节一一对应）；
+saveExternalRoom / getDirectSession / cacheBootstrap`
+（非敏感，与第 3 节一一对应）；
 `addMember / removeMember / transferAdmin / setConfig / clearConfig /
-saveExternalModel / deleteExternalModel`
+saveExternalModel / deleteExternalModel / revokeDirectSession`
 （敏感，只能由 confirmSensitive 确认后触发）；
 另加界面下发三件：`fetchUiBundle`（并行拉 manifest/sig 原文 +
 已缓存最高版本号；传 knownVersion/knownSha256 时同版或回滚跳过
@@ -236,6 +252,8 @@ bundle 下载、返回 bundleText=null 与 upToDate 标记，见第 6 节）、
 只存空间后端、不回传；留空表示不改已存私钥（未配置时必填）；
 bootstrap 的 `settings` 与 `external_models` 须原样透传给 bundle；`identityId`/`serverUrl` 可选、未填保留现有值；`serverUrl` 必须
 `https://` 开头（本机回环测试地址除外）。`clearConfig` 清除全部配置。
+`setConfig`/`clearConfig` 必须同时清缓存通行证与 bootstrap 缓存
+（换服务器/换身份后旧证不得复用）。
 `transferAdmin` 若 bundle 传主人 identity id、后端 action 要
 memberId，薄壳负责经成员列表换算。
 
@@ -247,3 +265,41 @@ memberId，薄壳负责经成员列表换算。
 - 不把主人/Muse 私钥、服务器真实地址写进仓库或前端代码；
   私钥只进空间后端配置。
 - 不放宽白名单：新增 action 须先更新 BRIDGE 契约与本规格。
+
+## 9. 直连通行证（v18，写死）
+
+方案依据 `../docs/direct-session-plan-v2.md` §2/§3/§7；bundle 侧
+行为见 `../ui/BRIDGE.md`「直连分类与通行证」。薄壳职责：
+
+- **`getDirectSession`（非敏感）**：用主人私钥签名调
+  `POST /auth/session` 签发通行证，缓存进空间 DB（连同
+  `expiresAt`），返回 `{token,expiresAt,serverUrl,identityId}`。
+  缓存记录**绑定 serverUrl+identityId**，任一与当前配置不符即
+  视为无缓存重新签发（不只靠 setConfig 清缓存兜底）；未过期
+  直接返回缓存，剩余有效期 <7 天时下次调用主动换新（旧证保留
+  到自然过期，避免多开窗口互踢）。通行证明文只存空间 DB
+  缓存（空间后端本就持有主人私钥），**不得写日志**；bundle
+  只放内存不落盘。
+- **force 语义（审查①，写死）**：`getDirectSession({force:true,
+  staleToken})` 时，缓存证与 `staleToken` **不同**（另一窗口已
+  重签/作废后重签）直接返回缓存证、不重签；**相同**才清缓存
+  重新签发；无缓存直接签发。薄壳内 force **单飞**：并发同
+  staleToken 的 force 只签发一次、其余等同一结果。双窗口吊销
+  恢复靠此语义：A 作废全部证并重签后，B 持旧证 401 以
+  staleToken=旧证 force，拿到新证重试，不重复签发互踢。
+- **`revokeDirectSession`（敏感，原生确认）**：签名调
+  `DELETE /auth/session` 吊销本人全部通行证并清本地缓存证。
+  这是作废泄露证的自助入口，**不是关闭直连**：bundle 成功后
+  立即 `getDirectSession` 重新取证保持直连。
+- **`cacheBootstrap`（非敏感）**：见 6.4 写回校验与节流。
+- **直连分类**：bundle 只凭通行证直连日常白名单（bootstrap/
+  rooms/members/messages 增量/send/markread/personas 只读/
+  settings 九键/文件整传与分片/下载与 meta）；管理员与敏感
+  操作（建房、改房名、改成员名、改人设、改摘要、外部模型
+  配置与房间开关、加人/移除/转让、删房/删消息、改连接、
+  作废通行证）永远经 bridge 签名/原生确认，薄壳不得为直连
+  放宽白名单或把私钥/签名能力暴露给 bundle。
+- **兼容与回滚**：旧薄壳无 `getDirectSession` 时新 bundle 整
+  会话 bridge；新薄壳配旧 bundle 时新 action 闲置无害；后端
+  关直连（签发失败/401）时 bundle 自动回退 bridge。任一组合
+  不白屏、不丢数据。
