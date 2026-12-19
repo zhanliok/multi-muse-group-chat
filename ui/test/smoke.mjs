@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v18'), '首页显示界面版本 v18');
+assert(html.includes('界面 v19'), '首页显示界面版本 v19');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -149,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 18, '__GC_BUNDLE_VERSION__ = 18');
+assert(window.__GC_BUNDLE_VERSION__ === 19, '__GC_BUNDLE_VERSION__ = 19');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -2005,6 +2005,88 @@ const until18 = until17;
   T.dropCachedFile('f60');
   assert(T.fileCacheSize() === 59 && revoked.includes('blob:direct-x60'),
     'objectURL：删除缓存时 revoke');
+  h.w.close();
+}
+
+// ---- v19 任务台账只读列表（直连 GET /tasks，一期无 ack 按钮） ----
+async function openTasksPage(h) {
+  h.doc.querySelector('#gc-gear').click();
+  await sleep(50);
+  const link = h.doc.querySelector('#gc-tasks-link');
+  assert(!!link, '项目设置有「任务」入口');
+  link.click();
+}
+// 列表渲染：标题/状态/步骤/摘要/到期齐全，null 到期不显示，无 ack 按钮，不走 bridge 新 action
+{
+  const due = new Date(Date.now() + 86400e3).toISOString();
+  const payload = { tasks: [
+    { id: 't1', title: '直连提速上线', state: 'active', step: '真机验收', owner_id: 'muse-example',
+      summary: '后端已部署，等验收结果', updated_at: now, next_due_at: due, room_id: 'lobby' },
+    { id: 't2', title: '<b>注入</b>标题', state: 'blocked', step: '', owner_id: 'muse-test',
+      summary: '', updated_at: now, next_due_at: null, room_id: null },
+  ] };
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+    const path = rec.url.replace(sh.serverUrl, '');
+    if (path.startsWith('/tasks')) return Promise.resolve(resp18(200, structuredClone(payload)));
+    if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (path === '/rooms') return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  const T = h.w.__GC_TEST__;
+  assert(T.taskStateLabel('active') === '进行中' && T.taskStateLabel('proposed') === '已提出' &&
+    T.taskStateLabel('reviewing') === '审查中' && T.taskStateLabel('weird') === 'weird' && T.taskStateLabel(null) === '',
+    '任务状态标签：已知映射中文、未知原样、空为空');
+  assert(T.taskRowHtml({ title: 'x', state: 'open', next_due_at: new Date(Date.now() - 3600e3).toISOString() })
+    .includes('已到期'), '任务行：过期到期标注已到期');
+  await openTasksPage(h);
+  await until18(() => h.doc.querySelectorAll('.gc-task').length === 2, '任务列表渲染两行');
+  const taskFetches = h.fetches.filter((f) => f.url.includes('/tasks'));
+  assert(taskFetches.length === 1 && taskFetches[0].method === 'GET' &&
+    taskFetches[0].url.endsWith('/tasks?state=open&limit=50') &&
+    /^Bearer gc1_/.test(taskFetches[0].headers.Authorization || ''),
+    '任务列表：凭通行证直连 GET /tasks?state=open&limit=50');
+  assert(!h.bridgeCalls.some(([a]) => /task/i.test(a)), '任务列表：不走 bridge 新 action');
+  const rows = [...h.doc.querySelectorAll('.gc-task')];
+  const r0 = rows[0].textContent, r1 = rows[1].innerHTML;
+  assert(r0.includes('直连提速上线') && r0.includes('进行中') && r0.includes('步骤：真机验收') &&
+    r0.includes('后端已部署，等验收结果') && r0.includes('到期：'),
+    '任务行：标题/状态/步骤/摘要/到期齐全');
+  assert(r1.includes('&lt;b&gt;注入&lt;/b&gt;标题') && r1.includes('已阻塞') && !r1.includes('到期：'),
+    '任务行：标题转义、状态映射、null 到期不显示');
+  assert(rows.every((r) => !r.querySelector('button')), '任务列表：一期只读，无 ack/操作按钮');
+  h.doc.querySelector('#gc-back').click();
+  await sleep(50);
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('项目设置'), '任务页返回项目设置');
+  h.w.close();
+}
+// 空态：接口不存在（旧服务器 404）显示空态不报错、不弃证
+{
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+    const path = rec.url.replace(sh.serverUrl, '');
+    if (path.startsWith('/tasks')) return Promise.resolve(resp18(404, { detail: 'not found' }));
+    if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (path === '/rooms') return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  await openTasksPage(h);
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('暂无进行中的任务'),
+    '任务空态：接口 404 显示空态');
+  assert(!h.doc.querySelector('.gc-toast'), '任务空态：404 不报错不 toast');
+  assert(h.w.__GC_TEST__.directState().channel === 'direct', '任务空态：404 不弃证，聊天直连不受影响');
+  h.w.close();
+}
+// 空态：直连不可用（旧薄壳拿不到证）显示空态，不发 /tasks 请求
+{
+  const h = await makeWin18({ noDirect: true });
+  await openTasksPage(h);
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('暂无进行中的任务'),
+    '任务空态：无直连显示空态');
+  assert(!h.fetches.some((f) => f.url.includes('/tasks')), '任务空态：无通行证不发 /tasks 请求');
+  assert(!h.doc.querySelector('.gc-toast'), '任务空态：无直连不报错不 toast');
   h.w.close();
 }
 

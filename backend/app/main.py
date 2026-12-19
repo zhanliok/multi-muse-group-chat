@@ -38,6 +38,7 @@ from nacl.signing import VerifyKey
 from pydantic import BaseModel, Field, ValidationError
 
 from . import external as ext
+from . import tasks as task_ledger
 from .store import (
     Store, create_member, get_rules_version, new_id, set_rules_version,
 )
@@ -1228,6 +1229,115 @@ def create_app(data_dir: str) -> FastAPI:
             "server_time": iso(now),
         }
 
+    # ---- task ledger (plan task-reliability v3) ---------------------
+    # Writes are signature-only; GET list/events are read-only and may
+    # use a direct-session pass (plan §3). TASK_LEDGER defaults off:
+    # writes 404 and scan/delivery stop, reads stay (plan §7/§9).
+    def _task_body(request: Request) -> dict:
+        try:
+            body = json.loads(request.state.body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(422, "invalid json body")
+        if not isinstance(body, dict):
+            raise ApiError(422, "body must be an object")
+        return body
+
+    def _ledger_write_gate():
+        if not task_ledger.ledger_enabled():
+            raise ApiError(404, "task ledger disabled")
+
+    @app.post("/tasks", status_code=201)
+    async def create_task_route(request: Request):
+        identity = await authenticate(request)
+        _ledger_write_gate()
+        body = _task_body(request)
+        try:
+            with store.lock:
+                conn = store.conn()
+                result, _created = task_ledger.create_task(
+                    conn, identity, body)
+                conn.commit()
+        except task_ledger.TaskError as exc:
+            raise ApiError(exc.status, exc.detail)
+        notify_new_message()
+        return result
+
+    @app.post("/tasks/{task_id}/transition")
+    async def transition_task_route(request: Request, task_id: str):
+        identity = await authenticate(request)
+        _ledger_write_gate()
+        body = _task_body(request)
+        try:
+            with store.lock:
+                conn = store.conn()
+                result, _changed = task_ledger.transition(
+                    conn, identity, task_id, body)
+                conn.commit()
+        except task_ledger.TaskError as exc:
+            raise ApiError(exc.status, exc.detail)
+        notify_new_message()
+        return result
+
+    @app.get("/tasks")
+    async def list_tasks_route(request: Request, owner: str = "",
+                               state: str = "", limit: int = 50,
+                               cursor: str = ""):
+        identity = await authenticate(request, allow_token=True)
+        if identity["kind"] == "external_model":
+            raise ApiError(403, "external identities cannot use tasks")
+        limit = max(1, min(limit, 50))
+        clauses, params = [], []
+        if owner == "me":
+            clauses.append("owner_id = ?")
+            params.append(identity["id"])
+        elif owner:
+            clauses.append("owner_id = ?")
+            params.append(owner)
+        if state == "open":
+            clauses.append("state IN ('proposed','active','reviewing',"
+                           "'blocked')")
+        elif state:
+            clauses.append("state = ?")
+            params.append(state)
+        if cursor:
+            clauses.append("id > ?")
+            params.append(cursor)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = store.query(
+            f"SELECT * FROM tasks{where} ORDER BY id LIMIT ?",
+            (*params, limit))
+        return {"tasks": [task_ledger.task_dict(r) for r in rows],
+                "ledger_enabled": task_ledger.ledger_enabled()}
+
+    @app.get("/tasks/{task_id}/events")
+    async def task_events_route(request: Request, task_id: str,
+                                after_seq: int = 0, limit: int = 50):
+        identity = await authenticate(request, allow_token=True)
+        if identity["kind"] == "external_model":
+            raise ApiError(403, "external identities cannot use tasks")
+        limit = max(1, min(limit, 50))
+        rows = store.query(
+            "SELECT * FROM task_events WHERE task_id = ? AND seq > ?"
+            " ORDER BY seq LIMIT ?", (task_id, after_seq, limit))
+        return {"events": [{
+            "event_id": r["event_id"], "seq": r["seq"], "kind": r["kind"],
+            "from_state": r["from_state"], "to_state": r["to_state"],
+            "step": r["step"], "actor_id": r["actor_id"],
+            "note": r["note"], "at": iso(r["at"]),
+        } for r in rows]}
+
+    def run_task_scan(now=None):
+        """Deterministic scan; also exposed for tests/ops."""
+        with store.lock:
+            conn = store.conn()
+            events = task_ledger.scan_due(conn, now=now)
+            conn.commit()
+        if events:
+            notify_new_message()
+        return events
+
+    app.state.task_scan = run_task_scan
+
     @app.get("/me/settings")
     async def get_my_settings(request: Request):
         identity = await authenticate(request, allow_token=True)
@@ -1883,7 +1993,8 @@ def create_app(data_dir: str) -> FastAPI:
     # ---- long polling ---------------------------------------------------
     @app.get("/events")
     async def events(request: Request, after_id: int = 0,
-                     timeout: float = 20.0, scope: str = "mentions"):
+                     timeout: float = 20.0, scope: str = "mentions",
+                     task_after_id: int = 0):
         identity = await authenticate(request)
         if scope not in ("mentions", "all"):
             raise ApiError(422, "scope must be mentions or all")
@@ -1912,6 +2023,15 @@ def create_app(data_dir: str) -> FastAPI:
             next_after = rows[-1]["id"] if len(rows) == 100 else max(after_id, max_id)
             return rows, next_after
 
+        def fetch_task_events():
+            # Task-ledger delivery (plan §5.3): only relevant events,
+            # global event_id cursor. Scan first so due redeliveries /
+            # escalations land even if the minute loop has not run.
+            run_task_scan()
+            with store.lock:
+                return task_ledger.delivery_events(
+                    store.conn(), identity["id"], task_after_id)
+
         while True:
             # Register before fetching so a message landing mid-fetch
             # still wakes us instead of being missed until timeout.
@@ -1919,7 +2039,8 @@ def create_app(data_dir: str) -> FastAPI:
             waiters.add(fut)
             try:
                 rows, next_after = fetch()
-                if rows:
+                task_events, next_task_after = fetch_task_events()
+                if rows or task_events:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1928,6 +2049,7 @@ def create_app(data_dir: str) -> FastAPI:
                     await asyncio.wait_for(fut, timeout=remaining)
                 except asyncio.TimeoutError:
                     rows, next_after = fetch()
+                    task_events, next_task_after = fetch_task_events()
                     break
             finally:
                 waiters.discard(fut)
@@ -1938,6 +2060,8 @@ def create_app(data_dir: str) -> FastAPI:
         return {
             "messages": message_dicts(rows),
             "next_after_id": next_after,
+            "task_events": task_events,
+            "next_task_after_id": next_task_after,
             "settings": member_settings(identity["member_id"]),
             **rules_state(identity["member_id"]),
         }
@@ -3208,6 +3332,16 @@ def create_app(data_dir: str) -> FastAPI:
             "DELETE FROM external_model_calls WHERE created_at < ?",
             (time.time() - 90 * 86400,))
         sweep_stale_direct_tmps()
+        # Task-ledger minute scan (plan §5.1); no-op while
+        # TASK_LEDGER is off, so enabling needs no restart of logic.
+        async def _task_scan_loop():
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    run_task_scan()
+                except Exception:
+                    pass
+        asyncio.get_running_loop().create_task(_task_scan_loop())
 
     # ---- files ----------------------------------------------------------
     def file_dir(file_id: str) -> str:

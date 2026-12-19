@@ -1,11 +1,12 @@
-/* 多 Muse 群聊界面 bundle v18 — 由薄壳空间加载。
+/* 多 Muse 群聊界面 bundle v19 — 由薄壳空间加载。
    日常操作凭薄壳签发的通行证直连服务器（方案 docs/direct-session-plan-v2.md
    §3 白名单）；敏感/管理员操作只走 bridge.confirmSensitive / bridge 签名，
    本文件不直接调用敏感 action。通行证只放内存变量，不落盘、不进日志/toast。
-   数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。 */
+   数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。
+   v19：任务台账只读列表（项目设置入口，直连 GET /tasks，一期无 ack 按钮）。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 18;
+  var BUNDLE_VERSION = 19;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -651,6 +652,7 @@
     directState: function () { return { channel: directChannel(), serverUrl: direct.serverUrl,
       identityId: direct.identityId, disabled: direct.disabled }; },
     bootstrapFingerprint: bootstrapFingerprint, shouldCacheBootstrap: shouldCacheBootstrap,
+    taskStateLabel: taskStateLabel, taskRowHtml: taskRowHtml,
     parseRetryAfter: parseRetryAfter, callAction: call,
     cacheFile: cacheFile, dropCachedFile: dropCachedFile,
     fileCacheSize: function () { return fileCacheOrder.length; },
@@ -859,6 +861,10 @@
     '.gc-member-actions{display:flex;justify-content:flex-end;gap:10px}',
     '.gc-member-actions .gc-btn{flex:none;white-space:nowrap;min-height:44px}',
     '.gc-tag.admin{background:#fff3e0;color:#e08a00}.gc-tag.auto{background:#eef2fa;color:#576b95}',
+    /* 任务台账只读列表 */
+    '.gc-task-title{font-size:16px;font-weight:500;word-break:break-word}',
+    '.gc-task-sum{color:#666;font-size:14px;margin-top:3px;line-height:1.5;white-space:pre-wrap;word-break:break-word}',
+    '.gc-task-due.overdue{color:#fa5151}',
     '.gc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ccc;margin-right:5px}.gc-dot.on{background:#07c160}',
     '.gc-switch{flex:none;width:50px;height:30px;border-radius:15px;background:#ddd;border:0;position:relative;cursor:pointer}',
     '.gc-switch:after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left .15s}',
@@ -1272,6 +1278,71 @@
     });
   }
 
+  /* ---------- 任务台账（只读，一期无 ack 按钮） ----------
+     凭通行证直连 GET /tasks?state=open&limit=50，不走 bridge 新 action
+     （不改薄壳契约）。直连不可用/接口不存在（旧服务器 404/403）/任何
+     失败一律空态，不报错、不 toast；且不经 api() 的弃证回退——可选
+     只读功能失败不拖累聊天直连（401 仍 force 重取一次再试）。 */
+  var TASK_STATE_LABELS = { proposed: '已提出', active: '进行中', reviewing: '审查中',
+    blocked: '已阻塞', done: '已完成', cancelled: '已取消', canceled: '已取消',
+    open: '进行中', pending: '待处理', running: '执行中', waiting: '等待中', failed: '失败' };
+  function taskStateLabel(state) {
+    return TASK_STATE_LABELS[state] || String(state || '');
+  }
+  function taskRowHtml(t) {
+    t = t || {};
+    var due = t.next_due_at || null; /* ISO 字符串或 null */
+    var dueMs = due ? new Date(due).getTime() : NaN;
+    var overdue = isFinite(dueMs) && dueMs < Date.now();
+    var state = taskStateLabel(t.state);
+    return '<div class="gc-row gc-task"><div class="gc-row-main">' +
+      '<div class="gc-task-title">' + esc(t.title || '未命名任务') +
+      (state ? '<span class="gc-tag">' + esc(state) + '</span>' : '') + '</div>' +
+      (t.step ? '<div class="gc-sub">步骤：' + esc(t.step) + '</div>' : '') +
+      (t.summary ? '<div class="gc-task-sum">' + esc(t.summary) + '</div>' : '') +
+      (due ? '<div class="gc-sub gc-task-due' + (overdue ? ' overdue' : '') + '">到期：' +
+        esc(fmtTime(due)) + (overdue ? '（已到期）' : '') + '</div>' : '') +
+      '</div></div>';
+  }
+  function loadTasks() {
+    var path = '/tasks?state=open&limit=50';
+    return ensureDirectSession().then(function (ok) {
+      if (!ok || !direct.token) return [];
+      var tokenUsed = direct.token;
+      return apiOnce('GET', path, { timeoutMs: 15000 }, tokenUsed)
+        .catch(function (e) {
+          if (!e || e.status !== 401) throw e;
+          if (direct.token && direct.token !== tokenUsed)
+            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
+          return refreshDirectSession(tokenUsed).then(function (refreshed) {
+            if (!refreshed || !direct.token) return { tasks: [] };
+            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
+          });
+        })
+        .then(function (res) { return arr(res, ['tasks']); });
+    }).catch(function () { return []; });
+  }
+  var tasksSeq = 0;
+  function renderTasks() {
+    S.view = 'tasks'; stopPoll();
+    var seq = ++tasksSeq;
+    function shell(body) {
+      return '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>任务</h1><span style="width:36px"></span></div>' +
+        '<div class="gc-scroll">' + body +
+        '<div class="gc-ver">界面 v' + BUNDLE_VERSION + '</div></div>';
+    }
+    function bindBack() { root.querySelector('#gc-back').onclick = renderProject; }
+    root.innerHTML = shell('<div class="gc-empty">加载中…</div>');
+    bindBack();
+    loadTasks().then(function (tasks) {
+      if (S.view !== 'tasks' || seq !== tasksSeq) return; /* 已离开/重进，旧结果不覆盖 */
+      root.innerHTML = shell(tasks.length
+        ? '<div class="gc-sec">' + tasks.map(taskRowHtml).join('') + '</div>'
+        : '<div class="gc-empty">暂无进行中的任务</div>');
+      bindBack();
+    });
+  }
+
   /* ---------- 外部模型（管理员配置） ---------- */
   function loadExtAdmin() {
     if (!isAdmin()) return Promise.resolve([]);
@@ -1381,7 +1452,8 @@
       (isAdmin() ? '<button class="gc-btn block" id="gc-addmember">＋ 加成员</button>' : '') + '</div>' +
       '<div class="gc-sec"><div class="gc-row"><div class="gc-row-main"><div>我的 Muse 自动回复</div><div class="gc-sub">被 @ 时自动回讨论；执行类仍须我确认</div></div>' +
       '<button class="gc-switch' + (auto ? ' on' : '') + '" id="gc-auto" aria-label="自动回复开关"></button></div>' +
-      '<div class="gc-row" id="gc-notify-link" style="cursor:pointer"><div class="gc-row-main"><div>提醒设置</div><div class="gc-sub">@提醒、自动回复汇报、每日摘要等开关</div></div><span style="color:#999;font-size:18px">›</span></div></div>' +
+      '<div class="gc-row" id="gc-notify-link" style="cursor:pointer"><div class="gc-row-main"><div>提醒设置</div><div class="gc-sub">@提醒、自动回复汇报、每日摘要等开关</div></div><span style="color:#999;font-size:18px">›</span></div>' +
+      '<div class="gc-row" id="gc-tasks-link" style="cursor:pointer"><div class="gc-row-main"><div>任务</div><div class="gc-sub">进行中的任务台账（只读）</div></div><span style="color:#999;font-size:18px">›</span></div></div>' +
       extAdminSection() +
       archiveSection() +
       '<div class="gc-sec"><div class="gc-sec-t">连接信息</div>' +
@@ -1413,6 +1485,7 @@
       }, '自动回复');
     };
     root.querySelector('#gc-notify-link').onclick = renderNotify;
+    root.querySelector('#gc-tasks-link').onclick = renderTasks;
     bindExtAdmin();
     var add = root.querySelector('#gc-addmember');
     if (add) add.onclick = function () {

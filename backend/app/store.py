@@ -223,6 +223,76 @@ CREATE TABLE IF NOT EXISTS external_model_tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_ext_tasks_model
     ON external_model_tasks(model_id, room_id, created_at);
+-- Task ledger (plan task-reliability v3 §2): server-side task state
+-- machine + append-only events. TASK_LEDGER defaults off; tables are
+-- created unconditionally so enabling is an env flip, and disabling
+-- keeps the ledger read-only (plan §9 rollback).
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    client_task_id TEXT NOT NULL,
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    title TEXT NOT NULL,
+    template_id TEXT,
+    step INTEGER,
+    state TEXT NOT NULL DEFAULT 'proposed'
+        CHECK (state IN ('proposed','active','reviewing','blocked',
+                         'done','cancelled')),
+    owner_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    escalate_to TEXT NOT NULL,
+    parent_task_id TEXT,
+    human INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    ref TEXT,
+    ref_type TEXT,
+    verdict TEXT,
+    submitted_by TEXT,
+    role_bindings TEXT NOT NULL DEFAULT '{}',
+    phase TEXT NOT NULL DEFAULT 'doer',
+    ack_duration REAL NOT NULL DEFAULT 900,
+    step_duration REAL NOT NULL DEFAULT 28800,
+    ack_deadline REAL,
+    step_deadline REAL,
+    next_due_at REAL,
+    acked_at REAL,
+    escalated_at REAL,
+    escalation_level INTEGER NOT NULL DEFAULT 0,
+    escalation_acked_at REAL,
+    disposition_deadline REAL,
+    blocked_since REAL,
+    blocked_total REAL NOT NULL DEFAULT 0,
+    extension_total REAL NOT NULL DEFAULT 0,
+    reminder_stage INTEGER NOT NULL DEFAULT 0,
+    step_started_at REAL,
+    last_progress_at REAL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    closed_at REAL,
+    UNIQUE (creator_id, client_task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(state, next_due_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, state);
+CREATE TABLE IF NOT EXISTS task_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    step INTEGER,
+    actor_id TEXT,
+    client_event_id TEXT NOT NULL,
+    note TEXT,
+    recipients TEXT NOT NULL DEFAULT '[]',
+    result_json TEXT,
+    at REAL NOT NULL,
+    UNIQUE (task_id, client_event_id),
+    UNIQUE (task_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_task_events_task
+    ON task_events(task_id, seq);
 CREATE TABLE IF NOT EXISTS external_model_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT,

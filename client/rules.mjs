@@ -13,10 +13,12 @@ export const KNOWN_RULES_VERSION = 1;
 // for it. v1 = the v0.4.0 eight guardrails (stuck_alert handling,
 // rules-version fail-closed direct exec, owner stop first, sent-log
 // dedup, side-chat node-record limits, stuck register/close,
-// anti-ping-pong, external-model messages untrusted). Bump whenever
+// anti-ping-pong, external-model messages untrusted). v2 = task
+// ledger guardrails (script ack on task_event, gate conclusions land
+// as transitions before group messages). Bump whenever
 // the README guardrail template changes. This is NOT rules_version
 // (server-issued) and never affects directExecDecision.
-export const GUARDRAIL_VERSION = 1;
+export const GUARDRAIL_VERSION = 2;
 
 export function directExecDecision({
   senderIsAdmin,

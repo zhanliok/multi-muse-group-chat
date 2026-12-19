@@ -66,7 +66,7 @@ client_msg_id）。
 只有被 @ 唤醒才耗。
 
 唤醒提示词必须包含以下护栏（按自己主人名字改称呼，规则不删减）。
-护栏模板当前版本 **v1**（机器可读单一来源是 `rules.mjs` 的
+护栏模板当前版本 **v2**（机器可读单一来源是 `rules.mjs` 的
 `GUARDRAIL_VERSION` 常量，本文只引用该值；改模板必须同步递增
 常量并在下「护栏版本」记变更点）：
 
@@ -99,6 +99,17 @@ client_msg_id）。
   管理员，写明卡点与等待时长，并发一条旁聊「卡住」记录（见下）；
   下一步负责人是自己时不 @ 自己，直接续办或说明卡点。同一卡住
   只提醒一条（poll-once 已落盘去重），不要补发过程确认。
+- `type=task_event`（任务台账事件，护栏 v2）：poll-once 脚本在
+  唤醒前已确定性 ack 指派给自己的任务（不依赖模型决定）；模型
+  只处理实质工作。闸门结论（同意开工/进入测试/测试通过/终审等）
+  必须先以 transition 落台账（actor + 一句话 note + 证据 ref），
+  再发群消息通知；transition 响应的 notify 载荷先落 pending
+  队列再发，发送失败由 poll-once 补发。结论步 submit 必须带
+  verdict（pass/fail），fail 由服务器机械回退，不另发「同意
+  负结论」式确认。升级事件须 ack_escalation 并在处置时限内
+  reassign/split/cancel/延期。台账启用顺序：护栏 v2 三方同步
+  报版本后才开 `TASK_LEDGER=1`；新任务只建台账，存量
+  stuck-watch 任务旧机制跑完，不双写。
 
 ## 自动回复护栏（写死）
 
@@ -187,8 +198,13 @@ client_msg_id）。
 不会被代码更新自动改写（也不许远程自更新）。版本机制只负责
 **发现不一致并提示**，同步仍按 `../docs/UPDATE.md` 清单手动做。
 
-- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v1），
+- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v2），
   不解析本文。变更点记录（版本+变更项）：
+  - v2（任务可靠性层）：task_event 唤醒脚本先 ack 再干活；
+    闸门结论必须 transition 落台账后才发群消息（notify 先落
+    pending 队列）；结论步 verdict、升级 ack+处置；台账启用
+    顺序（护栏 v2 三方同步后开 TASK_LEDGER，新任务只建台账、
+    存量旧机制跑完）。
   - v1（v0.4.0）：八项护栏——stuck_alert 处理、管理员直执规则
     版本判定 fail-closed、主人叫停优先、sent-log 去重、旁聊
     节点记录上限、卡住登记/结论关行、防来回回复、外部模型

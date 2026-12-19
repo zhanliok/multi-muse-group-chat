@@ -17,6 +17,10 @@ import { attachGuardrail } from './guardrail.mjs';
 import {
   checkStuck, loadRegistry, saveRegistry, stuckThresholdMs, stuckWatchPath,
 } from './stuck-watch.mjs';
+import {
+  ackTransition, ackableEvents, flushPendingNotify, pendingNotifyPath,
+  suppressStuckAlerts, taskWakeItems,
+} from './task-ledger.mjs';
 
 // Local archive: spawn archive.mjs detached (throttled to ~1/min by the
 // archive state mtime) so mirroring all rooms + attachments to the local
@@ -89,11 +93,14 @@ function saveTasks(store) {
   atomicWrite(tasksPath, JSON.stringify(store));
 }
 function taskKey(items) {
-  return items.map(i => i.type + ':' + i.messages.map(m => m.id).sort((a, b) => a - b).join(',')).join('|');
+  return items.map(i => i.type === 'task_event'
+    ? `task_event:${i.event_id}`
+    : i.type + ':' + i.messages.map(m => m.id).sort((a, b) => a - b).join(',')).join('|');
 }
 
 function poll(who, after, signal) {
-  const path = `/events?after_id=${after}&timeout=${dry ? 0 : 20}&scope=mentions`;
+  const taskAfter = who === 'muse' ? (state.taskAfter || 0) : 0;
+  const path = `/events?after_id=${after}&timeout=${dry ? 0 : 20}&scope=mentions&task_after_id=${taskAfter}`;
   return api(config, who, 'GET', path, undefined, { timeoutMs: 35000, attempts: 1, signal })
     .then(ev => ({ who, ev }));
 }
@@ -123,6 +130,14 @@ try {
     }
     if (changed) saveTasks(store);
   }
+  // Pending group notifications (task-reliability plan §5.4): retry
+  // every cycle; deterministic client_msg_id dedupes server-side.
+  if (!dry) {
+    await flushPendingNotify(pendingNotifyPath(statePath), notify =>
+      api(config, 'muse', 'POST', `/rooms/${notify.room_id}/messages`,
+        { client_msg_id: notify.client_msg_id, text: notify.text,
+          mentions: notify.mentions || [] }, { attempts: 1 }));
+  }
   // Stuck check (plan v3 §6): scan the local open-task registry
   // every cycle so a silent stall alerts even with no @ mentions.
   // Only rows whose trigger_owner is this Muse fire here (single
@@ -132,10 +147,24 @@ try {
     const watchPath = stuckWatchPath();
     if (watchPath) {
       const registry = loadRegistry(watchPath);
-      const alerts = checkStuck(registry, {
+      let alerts = checkStuck(registry, {
         thresholdMs: stuckThresholdMs(),
         selfIdentityId: config.identities.muse.id,
       });
+      if (alerts.length) {
+        // Ledger suppression (plan §7): tasks already in the server
+        // ledger and advanced are owned by the server scanner.
+        // Query failure fail-opens: local alert still fires.
+        try {
+          const ledger = await api(config, 'muse', 'GET',
+            '/tasks?owner=me&state=open&limit=50', undefined,
+            { attempts: 1, timeoutMs: 5000 });
+          alerts = suppressStuckAlerts(alerts, ledger.tasks || []);
+        } catch (e) {
+          console.error('task ledger query failed, fail-open:',
+            String(e.message || e).slice(0, 120));
+        }
+      }
       if (alerts.length) {
         saveRegistry(watchPath, registry);
         const payload = attachGuardrail(
@@ -233,12 +262,30 @@ try {
   // see wake-items.mjs. @owner reminder is opt-in (default off).
   const items = buildWakeItems({ museMsgs, ownerMsgs, autoReply,
                                  museNotify, ownerNotify });
+  // Task-ledger events (plan §5.3): script-ack tasks assigned to
+  // this Muse BEFORE waking the model (guardrail v2), advance the
+  // event cursor, and wake once with compact task_event items.
+  const taskEvents = museEv?.task_events || [];
+  if (taskEvents.length && !dry) {
+    for (const event of ackableEvents(
+        taskEvents, config.identities.muse.id)) {
+      try {
+        await api(config, 'muse', 'POST',
+          `/tasks/${event.task_id}/transition`,
+          ackTransition(event), { attempts: 1 });
+      } catch { /* idempotent; scanner redelivers if still unacked */ }
+    }
+    state.taskAfter = museEv.next_task_after_id ?? state.taskAfter;
+    items.push(...taskWakeItems(taskEvents));
+  } else if (museEv?.next_task_after_id !== undefined && !dry) {
+    state.taskAfter = museEv.next_task_after_id;
+  }
   if (!items.length) {
     advanceCursors();
     console.log(JSON.stringify({ decision: 'silent', reason: 'no mentions' }));
   } else {
     // enrich with personas + summary per room (parallel, trimmed context)
-    for (const item of items) {
+    for (const item of items.filter(i => i.messages?.length)) {
       const rooms = [...new Set(item.messages.map(m => m.room_id))];
       item.context = {};
       for (const room of rooms) {

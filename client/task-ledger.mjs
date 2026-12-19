@@ -1,0 +1,117 @@
+// Task-ledger client helpers (plan task-reliability v3 §5.3/§5.4/§7).
+// Deterministic script behaviour only -- no model tokens: dedupe task
+// events by global event_id, script-ack tasks assigned to this Muse,
+// retry pending group notifications, suppress local stuck alerts for
+// tasks already tracked (and advanced) in the server ledger.
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function pendingNotifyPath(statePath) {
+  return process.env.GROUP_CHAT_PENDING_NOTIFY
+    || (statePath ? statePath + '.pending-notify.json' : null);
+}
+
+function atomicWrite(file, text) {
+  const tmp = file + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+export function loadPendingNotify(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(data.pending) ? data.pending : [];
+  } catch { return []; }
+}
+
+export function savePendingNotify(file, pending) {
+  atomicWrite(file, JSON.stringify({ pending }));
+}
+
+// Queue a transition's notify payload BEFORE sending (plan §5.4):
+// if the actor dies before the group message lands, the next
+// poll-once cycle retries; the deterministic client_msg_id makes the
+// server dedupe any double-send.
+export function queueNotify(file, notify) {
+  if (!file || !notify?.client_msg_id) return false;
+  const pending = loadPendingNotify(file);
+  if (pending.some(p => p.client_msg_id === notify.client_msg_id)) {
+    return false;
+  }
+  pending.push(notify);
+  savePendingNotify(file, pending);
+  return true;
+}
+
+export async function flushPendingNotify(file, send) {
+  if (!file) return { sent: 0, remaining: 0 };
+  const pending = loadPendingNotify(file);
+  const remaining = [];
+  let sent = 0;
+  for (const notify of pending) {
+    try {
+      await send(notify);
+      sent += 1;
+    } catch {
+      remaining.push(notify);
+    }
+  }
+  savePendingNotify(file, remaining);
+  return { sent, remaining: remaining.length };
+}
+
+// Events this Muse should script-ack on wake: task assigned to me,
+// awaiting ack (proposed, or reviewing gate ack), not yet acked.
+// Deterministic client_event_id makes retries idempotent server-side.
+export function ackableEvents(events, selfIdentityId) {
+  return (events || []).filter(e =>
+    e.owner_id === selfIdentityId
+    && e.acked === false
+    && (e.state === 'proposed' || e.state === 'reviewing'));
+}
+
+export function ackTransition(event) {
+  return {
+    action: 'ack',
+    client_event_id: `ack-${event.event_id}`,
+    expected_version: event.version,
+  };
+}
+
+// Local stuck-watch suppression (plan §7): a stuck row whose task is
+// in the server ledger (matched by ref = stuck message id) and has
+// advanced past proposed is suppressed -- the ledger scanner owns it.
+// Caller fail-opens (sends the local alert) when the ledger query
+// fails; this helper only decides given a successful query.
+export function suppressStuckAlerts(alerts, openTasks) {
+  const byRef = new Map();
+  for (const t of openTasks || []) {
+    if (t.ref) byRef.set(String(t.ref), t);
+  }
+  return (alerts || []).filter(alert => {
+    const task = byRef.get(String(alert.message_id ?? alert.msg_id ?? ''));
+    return !(task && task.state !== 'proposed');
+  });
+}
+
+// Compact wake items: one per task event, already <=600 chars from
+// the server; merge same-task events keeping the latest.
+export function taskWakeItems(events) {
+  const byTask = new Map();
+  for (const e of events || []) byTask.set(e.task_id, e);
+  return [...byTask.values()].map(e => ({
+    type: 'task_event',
+    task_id: e.task_id,
+    event_id: e.event_id,
+    kind: e.kind,
+    state: e.state,
+    step: e.step,
+    owner_id: e.owner_id,
+    title: e.title,
+    summary: e.summary || '',
+    note: e.note || '',
+    ref: e.ref || '',
+    room_id: e.room_id,
+  }));
+}

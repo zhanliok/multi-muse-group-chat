@@ -127,6 +127,25 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
   原值拼接）、透传 OPTIONS 与 Authorization、请求体上限 ≥4MB，
   且不要把 Authorization 写进访问日志。
 
+## 任务台账（TASK_LEDGER，默认关）
+
+服务器任务状态机 + 只追加事件（方案 task-reliability v3）：显式
+ack、未 ack 重投（退避/离线短路）、升级链（升级须 ack、处置时限、
+二级升级管理员、24 小时重复提醒封顶）、幂等 transition、项目研发
+十步模板（结论步 verdict、fail 机械回退）。判定全部确定性脚本，
+唤醒 payload ≤600 字符，只投相关人（owner/escalate_to/creator）。
+
+- `TASK_LEDGER` 默认关。启用顺序写死：先发护栏 v2 → 三方群里报
+  软件+护栏版本确认同步 → 再开 `TASK_LEDGER=1`。新任务只建台账，
+  存量 stuck-watch 任务旧机制跑完，不双写。
+- 关（`TASK_LEDGER=0`）：写接口 404、扫描与投递停，台账只读保留，
+  群消息流程照常（回滚口径）。
+- 写操作全签名不走通行证；`GET /tasks` 只读可走通行证（界面
+  只读列表，一期无 ack 按钮）。外部模型身份全接口 403。
+- transition 响应带 notify 载荷（确定性
+  `client_msg_id=task-<id>-<event_id>`），本地先落 pending 队列
+  再发群消息，poll-once 每轮补发。
+
 ## API 列表
 
 | 方法与路径 | 说明 | 权限 |
