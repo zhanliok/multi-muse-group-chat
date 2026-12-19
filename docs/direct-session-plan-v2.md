@@ -334,7 +334,9 @@ healthz 与带 Authorization/x-file-name 的预检请求，记录成功/状态/
 - 回滚：bundle 回 v17（bridge 路径原样保留）；后端可关直连
   开关（环境变量 `DIRECT_SESSION=0` 时签发端点 404、Bearer
   一律 401）而不回滚版本；紧急时吊销全部通行证
-  （`UPDATE session_tokens SET revoked_at=...`）即全员回桥。
+  （`UPDATE session_tokens SET revoked_at=...`）只作废旧证——
+  各薄壳下次请求 401 后 force 自动重签恢复直连（§2.2），
+  **不等于全员回桥**；要全员回桥用 `DIRECT_SESSION=0`。
 - 数据：新表一张，无存量迁移；files/messages 结构不变，
   直传文件与分片文件同表同 blob 布局，归档/删除/孤儿清理
   消费点零改动。

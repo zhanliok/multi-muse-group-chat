@@ -101,6 +101,7 @@ bundle 绝不直接 `call` 以下 action（构建脚本强制检查，薄壳再�
 | `saveexternalmodel` | `{modelId,displayName,baseUrl,modelName,apiKey,enabled,...限额}`；转发 POST/PUT `/admin/external-models[/{id}]`，apiKey 不得记日志 |
 | `deleteexternalmodel` | `{modelId}`；转发 DELETE `/admin/external-models/{id}` |
 | `revokedirectsession` | `{}`；签名转发 DELETE `/auth/session` 吊销本人全部通行证并清本地缓存证（见第 9 节） |
+| `revokeidentitysessions` | `{identityId}`；仅管理员，签名转发 DELETE `/admin/identities/{identityId}/sessions` 吊销该成员全部通行证（见第 9 节） |
 
 薄壳职责：
 
@@ -240,7 +241,8 @@ completeUpload / getFile / getFileMeta / getExternalModels /
 saveExternalRoom / getDirectSession / cacheBootstrap`
 （非敏感，与第 3 节一一对应）；
 `addMember / removeMember / transferAdmin / setConfig / clearConfig /
-saveExternalModel / deleteExternalModel / revokeDirectSession`
+saveExternalModel / deleteExternalModel / revokeDirectSession /
+revokeIdentitySessions`
 （敏感，只能由 confirmSensitive 确认后触发）；
 另加界面下发三件：`fetchUiBundle`（并行拉 manifest/sig 原文 +
 已缓存最高版本号；传 knownVersion/knownSha256 时同版或回滚跳过
@@ -291,6 +293,12 @@ memberId，薄壳负责经成员列表换算。
   `DELETE /auth/session` 吊销本人全部通行证并清本地缓存证。
   这是作废泄露证的自助入口，**不是关闭直连**：bundle 成功后
   立即 `getDirectSession` 重新取证保持直连。
+- **`revokeIdentitySessions`（敏感，原生确认，仅管理员）**：签名调
+  `DELETE /admin/identities/{identityId}/sessions` 吊销该成员全部
+  通行证（怀疑泄露时处置旧证）。入口在项目设置成员管理（管理员对
+  其他成员的「作废通行证」）；旧证立即失效，对方薄壳下次请求会
+  自动重签新证继续直连——不是移除成员、也不能封禁对方，彻底断开
+  仍靠移除成员。薄壳不为此清本地缓存证（吊销的是对方的证）。
 - **`cacheBootstrap`（非敏感）**：见 6.4 写回校验与节流。
 - **直连分类**：bundle 只凭通行证直连日常白名单（bootstrap/
   rooms/members/messages 增量/send/markread/personas 只读/

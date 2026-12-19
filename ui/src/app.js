@@ -6,7 +6,7 @@
 (function () {
   'use strict';
   var BUNDLE_VERSION = 18;
-  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1 };
+  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
   var isAndroid = /Android/i.test(navigator.userAgent || '');
@@ -119,12 +119,10 @@
     if (!identityId) return false;
     if (respId && statusId && respId !== statusId) return false;
     var expRaw = pick(resp, ['expiresAt', 'expires_at', 'expiry'], null);
-    var exp = null;
-    if (expRaw != null) {
-      exp = typeof expRaw === 'number' ? (expRaw < 1e12 ? expRaw * 1000 : expRaw)
-        : Date.parse(expRaw);
-      if (!isFinite(exp) || exp <= Date.now() + 30000) return false;
-    }
+    if (expRaw == null) return false; /* 契约要求 expiresAt，缺失即弃证不接受无过期证 */
+    var exp = typeof expRaw === 'number' ? (expRaw < 1e12 ? expRaw * 1000 : expRaw)
+      : Date.parse(expRaw);
+    if (!isFinite(exp) || exp <= Date.now() + 30000) return false;
     direct.token = token; direct.serverUrl = base;
     direct.identityId = identityId; direct.expiresAt = exp;
     direct.disabled = false;
@@ -196,7 +194,12 @@
         if (resp.status === 204) return {};
         return resp.text().then(function (t) {
           if (!t) return {};
-          try { return JSON.parse(t); } catch (e) { return {}; }
+          try { return JSON.parse(t); } catch (e) {
+            /* 2xx 非 JSON 多半是代理/网关异常页：抛错触发 bridge 回退，
+               不返回 {} 掩盖（api() 按网络类弃证回退）。 */
+            var je = new Error('直连响应异常（非 JSON）');
+            je.isDirect = true; je.isNetwork = true; throw je;
+          }
         });
       }
       return resp.text().then(function (t) {
@@ -238,6 +241,9 @@
           await sleepMs(retryWaitMs(e, waits429));
           continue;
         }
+        /* 二次 401（force 重取后仍 401，如薄壳缓存证已被吊销）：
+           弃证整会话回 bridge，并以 bridge 回退本次请求（方案 §2.2）。 */
+        if (e.status === 401 && refreshed) { disableDirect(); e.isDirectFallback = true; throw e; }
         if (e.status === 403 || e.isNetwork) { disableDirect(); e.isDirectFallback = true; }
         else if (e.status >= 500) e.isDirectFallback = true;
         throw e;
@@ -646,6 +652,8 @@
       identityId: direct.identityId, disabled: direct.disabled }; },
     bootstrapFingerprint: bootstrapFingerprint, shouldCacheBootstrap: shouldCacheBootstrap,
     parseRetryAfter: parseRetryAfter, callAction: call,
+    cacheFile: cacheFile, dropCachedFile: dropCachedFile,
+    fileCacheSize: function () { return fileCacheOrder.length; },
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
     measureSafeArea: measureSafeArea, applyViewport: applyViewport,
     applyViewportCalls: function () { return applyViewportCalls; },
@@ -1154,6 +1162,7 @@
         '</div></div>';
       if (showActions && isAdmin() && owner && owner.id !== myId()) {
         html += '<div class="gc-member-actions">' +
+          '<button class="gc-btn ghost" data-revoke-sessions="' + esc(owner.id) + '" data-name="' + esc(name) + '">作废通行证</button>' +
           '<button class="gc-btn ghost" data-transfer="' + esc(owner.id) + '" data-name="' + esc(name) + '">转让管理员</button>' +
           '<button class="gc-btn ghost" data-remove="' + esc(mem.id) + '" data-name="' + esc(name) + '" style="color:#fa5151">移除</button></div>';
       }
@@ -1427,6 +1436,23 @@
         confirmSensitive('removemember', '确认移除成员', '移除「' + name + '」后，其主人与 Muse 的签名立即失效，不能再发消息。历史消息保留。', 'removemember', { memberId: b.getAttribute('data-remove'), member_id: b.getAttribute('data-remove') })
           .then(function (r) { if (r && r.cancelled) return; toast('已移除'); return loadMembers().then(renderProject); })
           .catch(function (e) { toast(errText(e)); });
+      };
+    });
+    root.querySelectorAll('[data-revoke-sessions]').forEach(function (b) {
+      b.onclick = function () {
+        var name = b.getAttribute('data-name');
+        /* 管理员按身份吊销（方案 §2.2②）：只作废该成员现有直连通行证
+           （怀疑泄露时处置旧证），对方薄壳下次请求会自动重签新证继续
+           直连——不是移除成员、也不是封禁；彻底断开请移除成员。 */
+        confirmSensitive('revokeidentitysessions', '确认作废成员通行证',
+          '作废「' + name + '」的全部直连通行证？旧证立即失效（怀疑泄露时用）；对方下次打开/请求时会自动重新签发新证继续直连，这不是移除成员，也不能封禁对方。要彻底断开请移除成员。',
+          'revokeidentitysessions',
+          { identityId: b.getAttribute('data-revoke-sessions'), identity_id: b.getAttribute('data-revoke-sessions') })
+          .then(function (r) {
+            if (r && r.cancelled) return;
+            toast('已作废「' + name + '」的通行证，旧证失效');
+          })
+          .catch(function (e) { toast(isUnknownAction(e) ? '薄壳需更新后才能作废成员通行证' : errText(e)); });
       };
     });
     root.querySelectorAll('[data-transfer]').forEach(function (b) {
@@ -2115,7 +2141,23 @@
   /* 文件：多附件按 position 保序混排；attachments 元素自带 name/mime/size，
      渲染免逐附件 meta 调用（只剩 getfile）。旧单附件消息合成单元素走同一
      路径，仅在元素缺 meta 时才补一次 getfilemeta。 */
-  var fileCache = {};
+  var fileCache = {}, fileCacheOrder = [];
+  /* 直连下载的 objectURL 随缓存持有：缓存设上限（60 项 LRU 淘汰），
+     淘汰/重试删除时 revokeObjectURL，避免长会话内存只涨不落。
+     正在显示的图片若被淘汰，重新进入视口会重新拉取（loadFileBox）。 */
+  function cacheFile(fileId, entry) {
+    if (fileCache[fileId]) dropCachedFile(fileId);
+    fileCache[fileId] = entry; fileCacheOrder.push(fileId);
+    while (fileCacheOrder.length > 60) dropCachedFile(fileCacheOrder[0]);
+  }
+  function dropCachedFile(fileId) {
+    var entry = fileCache[fileId];
+    delete fileCache[fileId];
+    fileCacheOrder = fileCacheOrder.filter(function (x) { return x !== fileId; });
+    if (entry && entry.objectUrl && window.URL && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(entry.dataUrl); } catch (e) {}
+    }
+  }
   function attachmentsOf(m) {
     if (m && Array.isArray(m.attachments) && m.attachments.length) {
       return m.attachments.map(function (a, i) {
@@ -2186,7 +2228,7 @@
         if (dataUrl && mime.indexOf('image/') === 0) showPreview(dataUrl);
         else if (dataUrl) { var w = window.open(dataUrl, '_blank'); if (!w) toast('无法打开附件'); }
         else { /* 单项失败只重拉该项，不影响同消息其他附件 */
-          delete fileCache[fileId];
+          dropCachedFile(fileId);
           el.innerHTML = fileBoxPlaceholder(att);
           loadFileBox(el, att);
         }
@@ -2203,7 +2245,7 @@
       var meta = res[0] || {}, f = res[1] || {};
       var dataUrl = f.dataUrl || f.data_url || (f.base64 ? 'data:' + (meta.mime || f.mime || 'application/octet-stream') + ';base64,' + f.base64 : null) || f.url || null;
       if (!meta.name && f.name) meta = f;
-      if (dataUrl) fileCache[fileId] = { meta: meta, dataUrl: dataUrl }; /* 失败不缓存，可重试 */
+      if (dataUrl) cacheFile(fileId, { meta: meta, dataUrl: dataUrl, objectUrl: !!f._objectUrl }); /* 失败不缓存，可重试 */
       if (document.body.contains(el)) show(meta, dataUrl);
     });
   }
@@ -2524,7 +2566,12 @@
   function markChunkConfirmed(item, idx) {
     if (!item._everConfirmed[idx]) {
       item._everConfirmed[idx] = 1;
-      item.confirmedBytes = Math.min(item.size || 0, (item.confirmedBytes || 0) + chunkLen(item, idx));
+      /* 分片确认字节单独记账：整传 XHR 进度与分片确认不叠加双计数，
+         显示值取两者较大者（整传阶段 confirmedBytes 为 XHR 进度，
+         回退分片时在 runItemUpload 按分片确认重算）。 */
+      item._chunkConfirmedBytes = Math.min(item.size || 0,
+        (item._chunkConfirmedBytes || 0) + chunkLen(item, idx));
+      item.confirmedBytes = Math.max(item.confirmedBytes || 0, item._chunkConfirmedBytes);
     }
   }
   function refreshComposerThrottled(item) {
@@ -2580,7 +2627,7 @@
       var cs = meta.chunk_size || meta.chunkSize;
       if (cs && cs !== item.chunkSize) {
         item.chunkSize = cs;
-        item._everConfirmed = {}; item.confirmedBytes = 0;
+        item._everConfirmed = {}; item.confirmedBytes = 0; item._chunkConfirmedBytes = 0;
       }
       var received = {};
       meta.received_chunks.forEach(function (idx) {
@@ -2680,6 +2727,9 @@
           await sleepMs(retryWaitMs(e, waits429));
           continue;
         }
+        /* 二次 401（force 重取后仍 401）：弃证回退分片/bridge，
+           不进确定性 4xx 分支直接失败（方案 §2.2）。 */
+        if (e.status === 401 && refreshed) { disableDirect(); e.isDirectFallback = true; throw e; }
         if (e.status === 403) { disableDirect(); e.isDirectFallback = true; throw e; }
         if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 413) {
           e.isDeterministic = true; throw e; /* 422 校验类：分片/bridge 同结果 */
@@ -2731,9 +2781,12 @@
               ? '图片内容与格式不一致，请换一张图再发' : errText(e));
           }
           /* 整传重试一次仍失败：落到下面分片直连（>4MB 本就分片），
-             分片每步直连失败再由 call() 自动 bridge 回退。进度已确认
-             字节保留单调，分片确认只增不减（confirmedBytes 取 max）。 */
+             分片每步直连失败再由 call() 自动 bridge 回退。进度按分片
+             已确认字节重算（丢弃 XHR 已发进度，不与分片确认叠加双
+             计数提前到 100%），此后分片确认单调递增。 */
           item._wholeFallback = true;
+          item.confirmedBytes = item._chunkConfirmedBytes || 0;
+          notifyItem(item); refreshComposer(item.roomId);
         }
       }
       if (!item.fileId) {

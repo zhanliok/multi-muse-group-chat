@@ -82,10 +82,12 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
   `POST /rooms/{id}/messages`、`PUT /rooms/{id}/read`、
   `GET/PUT /me/settings`、文件 init/分片/complete/下载/meta 与
   `POST /files/direct`。白名单外（管理员、敏感、`/events` 长轮询、
-  `PUT /rooms/{id}/summary`、签发/吊销本身等）带通行证一律
+  `PUT /rooms/{id}/summary`、签发/吊销本身等）带**有效**通行证返回
   403 `token_not_allowed`，管理员本人也不例外；scope 不是 `daily`
-  同样 403。请求同时带通行证与签名头时只按通行证判定，不回退签名。
-  通行证过期/被吊销/成员被移除/身份停用一律 401。
+  同样 403。通行证无效/过期/被吊销/成员被移除/身份停用一律 401
+  （白名单内外相同）。请求同时带 Bearer 通行证与签名头时只按通行证
+  判定，不回退签名；非 Bearer 的 `Authorization` 头不算通行证，
+  按签名判定。
 - 吊销三条路：本人签名 `DELETE /auth/session`（全部）；管理员签名
   `DELETE /admin/identities/{id}/sessions`（按身份）；管理员移除成员
   时服务端连带吊销其全部通行证。

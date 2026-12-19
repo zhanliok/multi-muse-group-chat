@@ -264,6 +264,20 @@ def test_mixed_credentials_judged_by_pass_only(env):
     assert env["client"].get("/bootstrap", headers=headers).status_code == 200
 
 
+def test_non_bearer_authorization_falls_through_to_signature(env):
+    # Only the Bearer scheme is judged as a pass; any other scheme is
+    # ignored and the signature decides (plan §4.2).
+    headers = env["member"].headers("GET", "/bootstrap", b"")
+    headers["Authorization"] = "Basic dXNlcjpwYXNz"
+    assert env["client"].get("/bootstrap", headers=headers).status_code == 200
+    # Non-Bearer without signature headers: signature-path 401, not a
+    # pass judgement.
+    resp = env["client"].get(
+        "/bootstrap", headers={"Authorization": "Basic dXNlcjpwYXNz"})
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "missing signature headers"
+
+
 def test_expired_revoked_scope_and_inactive_fail(env):
     token = issue(env)["token"]
     db(env).execute("UPDATE session_tokens SET scope = 'admin'")
@@ -681,6 +695,22 @@ def test_unauth_ip_bucket_120_then_429_valid_unaffected(env):
     # Valid pass / signature from the same IP are never blocked.
     assert bearer(env, token, "GET", "/bootstrap").status_code == 200
     assert signed(env, env["member"], "GET", "/bootstrap").status_code == 200
+
+
+def test_unauth_ip_bucket_hard_cap_evicts_oldest(env):
+    # All-fresh IP flood: nothing expired to sweep, so the bucket dict
+    # must still stay bounded via oldest-first eviction.
+    from collections import deque
+    buckets = env["app"].state.unauth_failures
+    now = time.time()
+    for i in range(5000):
+        buckets[f"10.0.{i // 250}.{i % 250}"] = deque([now - 30 + i * 0.001])
+    resp = bearer(env, "gc1_bad", "GET", "/bootstrap")
+    assert resp.status_code == 401
+    assert len(buckets) <= 4096
+    # The most recent buckets survive; the oldest were evicted.
+    assert "10.0.19.249" in buckets
+    assert "10.0.0.0" not in buckets
 
 
 def test_xff_last_hop_only_from_trusted_proxy(env, monkeypatch):

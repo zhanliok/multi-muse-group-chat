@@ -102,7 +102,9 @@ bridge；点进房间先用 `recent[room_id]` 缓存秒显消息，后台
   一次），bundle 内亦单飞（并发 401 只发一次 force）。双窗口
   吊销恢复：A 作废全部证并重签新证后，B 持旧证下次请求 401 →
   force+staleToken=旧证 → 拿到新证重试，不互踢。
-- **失败分类**：403/网络错误/超时弃证并 bridge 回退本次请求；
+- **失败分类**：401 先 force 重取一次重试，仍 401 则弃证整会话
+  回 bridge 并以 bridge 回退本次请求（整传二次 401 同样回退
+  分片/bridge，不作确定性失败）；403/网络错误/超时弃证并 bridge 回退本次请求；
   5xx 本次 bridge 回退但保留证；429 按 `Retry-After` 退避重试
   （上限 15 秒、最多 3 次，之后抛给上层退避，不切 bridge 绕
   限流）；其余 4xx 确定性错误原样抛出。发送/分片/complete 回退
@@ -159,6 +161,7 @@ bridge；点进房间先用 `recent[room_id]` 缓存秒显消息，后台
 - `saveexternalmodel`：args `{modelId(空=新建),displayName,baseUrl,modelName,apiKey(空=不改),enabled,temperature,maxInputTokens,reservedOutputTokens,maxTokensParam,timeoutSeconds,globalConcurrency,hourlyLimit,dailyLimit,dailyTokenBudget}`；薄壳转发 `POST /admin/external-models`（新建）或 `PUT /admin/external-models/{modelId}`（编辑），apiKey 只经此通道、不得记录日志
 - `deleteexternalmodel`：args `{modelId}`；薄壳转发 `DELETE /admin/external-models/{modelId}`（软删，Key 销毁）
 - `revokedirectsession`：args `{}`；薄壳签名转发 `DELETE /auth/session` 吊销本人全部直连通行证并清本地缓存证。确认文案由 bundle 给出（作废泄露证、本机自动重签、非关闭直连）；成功后 bundle 立即 `getdirectsession` 重新取证保持直连，其他窗口靠 401 force 自动换证
+- `revokeidentitysessions`：args `{identityId}`；仅管理员（项目设置成员管理里对其他成员的「作废通行证」入口），薄壳签名转发 `DELETE /admin/identities/{identityId}/sessions` 吊销该成员全部直连通行证。确认文案由 bundle 给出（旧证立即失效、对方自动重签、非移除/非封禁）；对方旧证下次请求 401 后 force 自动换新证恢复直连。旧薄壳无此 action 时 bundle 提示薄壳需更新
 
 薄壳职责：用**原生界面**（不经 bundle 渲染）向主人展示 `title`/`detail` 并取得
 明确确认；确认后才以 `args` 执行空间 action `action`，把结果 resolve 回 bundle；

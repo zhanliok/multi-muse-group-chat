@@ -1480,7 +1480,7 @@ const until18 = until17;
   const h = await makeWin18();
   const T = h.w.__GC_TEST__;
   const forbidden = ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig',
-    'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession',
+    'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions',
     'createroom', 'putpersona', 'putroomsummary', 'getexternalmodels', 'saveexternalroom',
     'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap'];
   assert(forbidden.every((a) => !T.directActions.includes(a) && T.directRoute(a, {}) === null),
@@ -1857,6 +1857,154 @@ const until18 = until17;
   await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
     '小图：头判定后整传 ready');
   assert(decodeCalls === 0, '小图：跳过完整解码（createImageBitmap 未调用）');
+  h.w.close();
+}
+
+// 二次 401：force 重取后仍 401 → 弃证整会话 bridge，本次请求 bridge 回退成功
+{
+  let rooms401 = false;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (rec.url.endsWith('/rooms') && rooms401) return Promise.resolve(resp18(401, { detail: 'revoked' }));
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  assert(h.w.__GC_TEST__.directState().channel === 'direct', '二次401前置：直连');
+  rooms401 = true; // 薄壳缓存证已被吊销：force 拿到的证重试仍 401
+  const bridgeBefore = h.byBridge('getrooms').length;
+  const r = await h.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '二次401：本次请求 bridge 回退成功');
+  assert(h.shell.forceCalls.length === 1, '二次401：只 force 重取一次');
+  assert(h.byBridge('getrooms').length === bridgeBefore + 1, '二次401：回退走 bridge getrooms');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '二次401：弃证整会话 channel=bridge');
+  h.w.close();
+}
+// 整传二次 401：force 后仍 401 → 回退分片/bridge，不作确定性失败
+{
+  const h = await makeWin18({
+    xhrHandler() { return { status: 401, body: { detail: 'revoked' } }; },
+    bridgeHandler(action) {
+      if (action === 'initupload') return { file_id: 'bridge401', chunk_size: 524288, chunk_count: 1 };
+      if (action === 'uploadchunk' || action === 'completeupload') return {};
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '整传二次401：回退 bridge 分片 ready', 12000);
+  assert(h.xhrs.length === 2 && h.shell.forceCalls.length === 1,
+    '整传二次401：整传尝试两次（401→force→重试）、force 一次');
+  assert(h.byBridge('initupload').length === 1, '整传二次401：回退 bridge 分片');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '整传二次401：弃证 channel=bridge');
+  h.w.close();
+}
+// 管理员按身份吊销：成员管理入口走敏感确认；对方旧证 401、force 后恢复直连
+{
+  const memberShell = makeShell18();
+  const member = await makeWin18({ shell: memberShell });
+  const memberOldToken = memberShell.cachedToken;
+  assert(member.w.__GC_TEST__.directState().channel === 'direct', '管理员吊销前置：成员直连');
+  const admin = await makeWin18({ sensHandler(req) {
+    if (req.action === 'revokeidentitysessions') {
+      memberShell.validTokens.delete(memberOldToken); // 服务端吊销该成员全部证
+      return { identity_id: req.args.identityId, revoked: 1 };
+    }
+    return { cancelled: true };
+  } });
+  admin.doc.querySelector('#gc-gear').click(); await sleep(300);
+  const btn = admin.doc.querySelector('[data-revoke-sessions="owner-test"]');
+  assert(!!btn, '管理员吊销：成员管理有「作废通行证」入口');
+  assert(!admin.doc.querySelector('[data-revoke-sessions="owner-james"]'),
+    '管理员吊销：不对自己显示（本人走作废并重签）');
+  btn.click(); await sleep(300);
+  assert(admin.sensCalls.length === 1 && admin.sensCalls[0].action === 'revokeidentitysessions' &&
+    admin.sensCalls[0].args.identityId === 'owner-test' &&
+    admin.sensCalls[0].detail.includes('旧证立即失效') &&
+    admin.sensCalls[0].detail.includes('不是移除成员'),
+    '管理员吊销：走原生敏感确认且 args/文案正确');
+  // 对方旧证已失效：下次请求 401 → force 重签 → 恢复直连
+  const r = await member.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '管理员吊销后：成员 force 换新证恢复');
+  assert(memberShell.forceCalls.length === 1 &&
+    memberShell.forceCalls[0].staleToken === memberOldToken &&
+    memberShell.cachedToken !== memberOldToken,
+    '管理员吊销后：旧证 401 触发 force 且拿到新证');
+  assert(member.w.__GC_TEST__.directState().channel === 'direct',
+    '管理员吊销后：成员恢复 channel=direct');
+  admin.w.close(); member.w.close();
+}
+// 2xx 非 JSON（代理异常页）：抛错触发 bridge 回退，不返回 {} 掩盖
+{
+  let roomsHtml = false;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms') && roomsHtml) return Promise.resolve(resp18(200, '<html>proxy error</html>'));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  roomsHtml = true;
+  const r = await h.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '2xx非JSON：bridge 回退成功');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '2xx非JSON：弃证 channel=bridge');
+  h.w.close();
+}
+// 通行证响应无 expiresAt：弃证整会话 bridge
+{
+  const h = await makeWin18({ bridgeHandler(action) {
+    if (action === 'getdirectsession') return {
+      token: 'gc1_' + 'a'.repeat(40),
+      serverUrl: 'https://muse.jaml.top:16903', identityId: 'owner-james' };
+    return undefined;
+  } });
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '无expiresAt：弃证 channel=bridge');
+  assert(h.byBridge('getbootstrap').length >= 1, '无expiresAt：回退 bridge 拉 bootstrap');
+  h.w.close();
+}
+// 整传回退分片进度重算：XHR 已发 100% 后失败，分片阶段按已确认字节显示不提前 100%
+{
+  const h = await makeWin18({
+    xhrHandler(rec) { return { error: true, progress: [rec.body.byteLength] }; },
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (rec.url.endsWith('/files/init')) return Promise.resolve(resp18(201, { file_id: 'prog1', chunk_size: 524288, chunk_count: 1 }));
+      if (rec.url.includes('/chunks/')) return new Promise((res) =>
+        setTimeout(() => res(resp18(200, { file_id: 'prog1', idx: 0, received: 5 })), 1800));
+      if (rec.url.endsWith('/complete')) return Promise.resolve(resp18(200, { file_id: 'prog1', status: 'complete' }));
+      return Promise.resolve(resp18(200, {}));
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('上传中 0%'),
+    '进度重算：整传回退后按分片确认显示 0%（不保留 XHR 100%）', 12000);
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '进度重算：分片确认后 ready', 12000);
+  h.w.close();
+}
+// getfile objectURL 回收：缓存上限淘汰与删除时 revoke
+{
+  const h = await makeWin18();
+  const T = h.w.__GC_TEST__;
+  const revoked = [];
+  h.w.URL.revokeObjectURL = (u) => revoked.push(u);
+  for (let i = 0; i < 61; i++)
+    T.cacheFile('f' + i, { meta: {}, dataUrl: 'blob:direct-x' + i, objectUrl: true });
+  assert(T.fileCacheSize() === 60 && revoked.length === 1 && revoked[0] === 'blob:direct-x0',
+    'objectURL：缓存超上限淘汰最旧并 revoke');
+  T.dropCachedFile('f60');
+  assert(T.fileCacheSize() === 59 && revoked.includes('blob:direct-x60'),
+    'objectURL：删除缓存时 revoke');
   h.w.close();
 }
 

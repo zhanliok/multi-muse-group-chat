@@ -408,6 +408,7 @@ def create_app(data_dir: str) -> FastAPI:
     direct_upload_counts: dict[str, int] = defaultdict(int)
     direct_active_tmps: set[str] = set()
     app.state.direct_upload_counts = direct_upload_counts
+    app.state.unauth_failures = unauth_failures
 
     def sweep_stale_direct_tmps() -> None:
         """Delete tmp-direct-* leftovers older than DIRECT_TMP_TTL
@@ -447,6 +448,15 @@ def create_app(data_dir: str) -> FastAPI:
             for ip in [k for k, w in unauth_failures.items()
                        if not w or w[-1] < now - 60]:
                 del unauth_failures[ip]
+            # Hard cap: a flood of all-fresh IPs leaves nothing expired
+            # to sweep, so evict the least-recently-failed buckets in
+            # a batch (down to 3584) to keep the dict bounded.
+            if len(unauth_failures) > 4096:
+                by_recency = sorted(
+                    unauth_failures.items(),
+                    key=lambda kv: kv[1][-1] if kv[1] else 0)
+                for ip, _w in by_recency[:len(unauth_failures) - 3584]:
+                    del unauth_failures[ip]
         window = unauth_failures[client_ip(request)]
         while window and window[0] < now - 60:
             window.popleft()
@@ -606,10 +616,13 @@ def create_app(data_dir: str) -> FastAPI:
         endpoint is signature-only and a (valid) pass there is 403
         token_not_allowed. Mixed credentials are judged by the pass
         alone -- signature headers are ignored, never a fallback
-        (plan §4.2). token_only is /files/direct, whose streamed body
+        (plan §4.2). Only the Bearer scheme counts as a pass: any
+        other Authorization scheme falls through to signature
+        judgement. token_only is /files/direct, whose streamed body
         cannot be signature-verified; read_body=False leaves the
         stream for the handler."""
-        if "authorization" in request.headers:
+        scheme = request.headers.get("authorization", "").partition(" ")[0]
+        if scheme.lower() == "bearer":
             return await authenticate_token(request, allow_token, read_body)
         if token_only:
             # Rejected before the stream is consumed: no temp file is

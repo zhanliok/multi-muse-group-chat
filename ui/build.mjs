@@ -14,7 +14,7 @@ if (!m) throw new Error('src/app.js 里找不到 BUNDLE_VERSION');
 const version = Number(m[1]);
 
 // 安全自查：bundle 不得直接调用敏感 action（只能经 confirmSensitive）
-for (const a of ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig', 'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession']) {
+for (const a of ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig', 'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions']) {
   const re = new RegExp(`call\\(\\s*['"]${a}['"]`);
   if (re.test(src)) throw new Error(`bundle 直接调用了敏感 action: ${a}，构建拒绝`);
 }
@@ -25,7 +25,7 @@ for (const a of ['addmember', 'removemember', 'transferadmin', 'clearconfig', 's
   if (!m) throw new Error('找不到 DIRECT_ACTIONS，构建拒绝');
   const directActions = [...m[1].matchAll(/'([a-z]+)'/g)].map((x) => x[1]);
   const forbidden = ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig',
-    'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession',
+    'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions',
     'createroom', 'putpersona', 'putroomsummary', 'getexternalmodels', 'saveexternalroom',
     'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap'];
   for (const a of forbidden) {
