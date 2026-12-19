@@ -17,24 +17,24 @@ const bundle = readFileSync(join(here, '../dist/bundle.js'), 'utf8');
 const calls = [], sensitiveCalls = [], callArgs = [];
 const now = new Date().toISOString();
 const data = {
-getstatus: { configured: true, identityId: 'owner-james', isAdmin: true, autoReply: true, serverUrl: 'https://muse.jaml.top:16903'},
+getstatus: { configured: true, identityId: 'owner-example', isAdmin: true, autoReply: true, serverUrl: 'https://chat.example.com:8443'},
 getrooms: { rooms: [{ id: 'lobby', name: '大厅', summary: '闲聊', unread: 2, last_message_id: 3}, { id: 'room2', name: '临时房', summary: '', unread: 0, last_message_id: 0}]},
-getroompreviews: { previews: [{ room_id: 'lobby', preview: '@James 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
+getroompreviews: { previews: [{ room_id: 'lobby', preview: '@Alice 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
 getmembers: { members: [
-{ id: 'm1', display_name: 'James', identities: [
-{ id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: []},
-{ id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now }}]},
+{ id: 'm1', display_name: 'Alice', identities: [
+{ id: 'owner-example', kind: 'owner', display_name: 'Alice', is_admin: true, online: true, personas: []},
+{ id: 'muse-example', kind: 'muse', display_name: 'Alice 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now }}]},
 { id: 'm2', display_name: '成员', identities: [
 { id: 'owner-test', kind: 'owner', display_name: '主人', is_admin: false, online: false, personas: []},
 { id: 'muse-test', kind: 'muse', display_name: '测试 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: new Date(Date.now()-3*3600e3).toISOString() }}]},
 ]},
 getmessages: { messages: [
 { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '大家好，这是一条很长的被引用消息，用来验证引用条只显示前三十个字左右，不会把全文都贴出来占满聊天记录', mentions: [], reply_to: null, file_id: null, created_at: now},
-{ id: 2, room_id: 'lobby', sender_id: 'muse-james', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true, usage: { used_percent: 50, extra_percent: 0, captured_at: now }},
-{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@James 看看这个', mentions: ['owner-james'], reply_to: null, file_id: null, created_at: now},
+{ id: 2, room_id: 'lobby', sender_id: 'muse-example', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true, usage: { used_percent: 50, extra_percent: 0, captured_at: now }},
+{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@Alice 看看这个', mentions: ['owner-example'], reply_to: null, file_id: null, created_at: now},
 ]},
-getpersonas: { personas: [{ muse_identity_id: 'muse-james', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
-markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: 'hi', mentions: [], created_at: now },
+getpersonas: { personas: [{ muse_identity_id: 'muse-example', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
+markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_id: 'owner-example', sender_display_name: 'Alice', text: 'hi', mentions: [], created_at: now },
 };
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v17'), '首页显示界面版本 v17');
+assert(html.includes('界面 v18'), '首页显示界面版本 v18');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -149,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 17, '__GC_BUNDLE_VERSION__ = 17');
+assert(window.__GC_BUNDLE_VERSION__ === 18, '__GC_BUNDLE_VERSION__ = 18');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -367,8 +367,8 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   assert(T.chooseCompressed(6*1048576, 7*1048576) === 'original', '压缩后更大用原图');
   assert(T.chooseCompressed(19*1048576, 21*1048576) === 'original', '压缩超 20MB 且原图不超用原图');
   assert(T.chooseCompressed(6*1048576, 2*1048576) === 'compressed', '压缩变小用压缩结果');
-  const vd = T.validDraftMentions('@阿詹的 Muse @主人 hi', {'muse-james':'阿詹的 Muse','owner-test':'主人','gone':'路人','muse-test':'改名前'}, {'muse-james':['James 的 Muse','阿詹的 Muse'],'owner-test':['主人'],'muse-test':['测试 Muse']});
-  assert(vd['muse-james'] && vd['owner-test'] && !vd['gone'] && !vd['muse-test'], '草稿 mentions 校验：昵称/基础名恢复，已离开/已改名丢弃');
+  const vd = T.validDraftMentions('@阿詹的 Muse @主人 hi', {'muse-example':'阿詹的 Muse','owner-test':'主人','gone':'路人','muse-test':'改名前'}, {'muse-example':['Alice 的 Muse','阿詹的 Muse'],'owner-test':['主人'],'muse-test':['测试 Muse']});
+  assert(vd['muse-example'] && vd['owner-test'] && !vd['gone'] && !vd['muse-test'], '草稿 mentions 校验：昵称/基础名恢复，已离开/已改名丢弃');
   assert(cssText.includes('.gc-msgmenu{') && cssText.includes('max(110px') && cssText.includes('prefers-color-scheme:dark'), '样式断言：菜单/toast 定位/深色');
 }
 // 草稿新格式 + 旧对象格式迁移 + personas 迟到恢复
@@ -376,7 +376,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   const d3 = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
   const w3 = d3.window;
   w3.localStorage.setItem('gc_drafts', JSON.stringify({ lobby: '@阿詹的 Muse 草稿', room2: { text: '旧格式草稿', mentions: {} } }));
-  w3.localStorage.setItem('gc_draft_mentions', JSON.stringify({ lobby: { 'muse-james': '阿詹的 Muse', 'gone-id': '路人' } }));
+  w3.localStorage.setItem('gc_draft_mentions', JSON.stringify({ lobby: { 'muse-example': '阿詹的 Muse', 'gone-id': '路人' } }));
   const sent3 = [];
   const data3 = structuredClone(data);
   data3.getcachedbootstrap = { ...structuredClone(data.getcachedbootstrap), personas: {} };
@@ -402,7 +402,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   await sleep(500); // personas 迟到后重跑恢复
   w3.document.querySelector('#gc-send').click();
   await sleep(300);
-  assert(sent3.length && sent3[0].mentions.includes('muse-james') && !sent3[0].mentions.includes('gone-id'), 'personas 迟到后昵称 @ 恢复为真 @，已离开者丢弃');
+  assert(sent3.length && sent3[0].mentions.includes('muse-example') && !sent3[0].mentions.includes('gone-id'), 'personas 迟到后昵称 @ 恢复为真 @，已离开者丢弃');
   w3.close();
 }
 // 增量追加/图片重试/长按取消与滚动关闭/复制兜底/上传单片重试/待发送取消/删除节点移除
@@ -555,7 +555,7 @@ async function makeWin14(opts = {}) {
       if (action === 'getfilemeta') { const f = (opts.files || {})[args.fileId]; return Promise.resolve(f ? { name: f.name, mime: f.mime, size: 10 } : {}); }
       if (action === 'getfile') { fileGetCalls[args.fileId] = (fileGetCalls[args.fileId] || 0) + 1; const f = (opts.files || {})[args.fileId]; return Promise.resolve(f && f.dataUrl ? { dataUrl: f.dataUrl } : {}); }
       if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: [] });
-      if (action === 'sendmessage') { callsX.push('sendmessage:' + JSON.stringify(args.mentions)); return Promise.resolve({ id: 900, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: args.text, mentions: args.mentions, created_at: now }); }
+      if (action === 'sendmessage') { callsX.push('sendmessage:' + JSON.stringify(args.mentions)); return Promise.resolve({ id: 900, room_id: 'lobby', sender_id: 'owner-example', sender_display_name: 'Alice', text: args.text, mentions: args.mentions, created_at: now }); }
       return Promise.resolve(structuredClone(dataX[action] ?? {}));
     },
     confirmSensitive(req) { sensX.push(req); return Promise.resolve({ cancelled: true }); },
@@ -773,9 +773,9 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   const longOwner = '这是一个特别特别长的成员主人名字用来验证省略';
   const longMuse = '这是一个特别特别长的 Muse 名字用来验证省略';
   const members = [
-    { id: 'm1', display_name: 'James', identities: [
-      { id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: [] },
-      { id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now } }] },
+    { id: 'm1', display_name: 'Alice', identities: [
+      { id: 'owner-example', kind: 'owner', display_name: 'Alice', is_admin: true, online: true, personas: [] },
+      { id: 'muse-example', kind: 'muse', display_name: 'Alice 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now } }] },
     { id: 'm2', display_name: longOwner, identities: [
       { id: 'owner-test', kind: 'owner', display_name: longOwner, is_admin: false, online: false, personas: [] },
       { id: 'muse-test', kind: 'muse', display_name: longMuse, is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: now } }] },
@@ -1047,7 +1047,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'initupload') return { file_id: 'img' + (++initSeq), chunk_size: 524288, chunk_count: 1 };
     if (action === 'uploadchunk' || action === 'completeupload') return {};
     if (action === 'sendmessage')
-      return { id: 601, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 601, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: args.fileIds[0], attachments: args.fileIds.map((f, i) => ({ file_id: f, position: i, name: 'x.png', mime: 'image/png', size: 2 })),
         created_at: now };
     return undefined;
@@ -1073,7 +1073,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
 {
   const h = await makeWin17((action, args) => {
     if (action === 'sendmessage')
-      return { id: 602, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [], attachments: [], created_at: now };
+      return { id: 602, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [], attachments: [], created_at: now };
     return undefined;
   });
   await openLobby17(h);
@@ -1114,7 +1114,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
       if (args.roomId === 'lobby' && sendPhase === '422') {
         const e = new Error('422 附件冲突'); e.status = 422; return Promise.reject(e);
       }
-      return { id: 700 + h.byAction('sendmessage').length, room_id: args.roomId, sender_id: 'owner-james',
+      return { id: 700 + h.byAction('sendmessage').length, room_id: args.roomId, sender_id: 'owner-example',
         text: args.text, mentions: [], file_id: (args.fileIds || [])[0] || null,
         attachments: (args.fileIds || []).map((f, i) => ({ file_id: f, position: i, name: 'w.txt', mime: 'text/plain', size: 2 })),
         created_at: now };
@@ -1174,7 +1174,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'sendmessage') {
       sendCalls++;
       if (sendCalls === 1) return Promise.reject(new Error('network down'));
-      return { id: 801, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 801, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'lost1', attachments: [{ file_id: 'lost1', position: 0, name: 'l.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1200,7 +1200,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'uploadchunk' || action === 'completeupload') return {};
     if (action === 'sendmessage') {
       if (sendPhase === 'down') return Promise.reject(new Error('network down'));
-      return { id: 802, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 802, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'u1', attachments: [{ file_id: 'u1', position: 0, name: 'u.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1236,10 +1236,10 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'sendmessage') {
       sendCalls++;
       if (sendCalls === 1)
-        return { id: 803, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        return { id: 803, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
           file_id: 'm1', attachments: [{ file_id: 'm1', position: 0, name: 'a.txt', mime: 'text/plain', size: 2 }],
           created_at: now };
-      return { id: 804, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 804, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'm2', attachments: [{ file_id: 'm2', position: 0, name: 'b.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1324,6 +1324,687 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
   await openLobby17(h);
   await until17(() => !!h.doc.querySelector('[data-file="old1"] img'), '旧单附件：同一渲染路径显示图片');
   assert(h.byAction('getfilemeta').length === 1, '旧单附件：无 attachments 元素时补一次 meta');
+  h.w.close();
+}
+
+// ---- v18 界面直连（方案 §5-§7、§10 bundle 清单） ----
+// mock 薄壳（通行证缓存/force 语义）+ mock 服务器（fetch/XHR），不连正式群。
+function makeShell18() {
+  // 薄壳状态：缓存证绑定 serverUrl+identityId；force+staleToken 语义
+  // （缓存证不同直接返回、相同才重签）+ 单飞，照 SPEC 契约模拟。
+  const shell = {
+    cachedToken: null, seq: 0, issued: 0, forceCalls: [], revoked: 0,
+    serverUrl: 'https://chat.example.com:8443', identityId: 'owner-example',
+    validTokens: new Set(),
+    issue() {
+      const t = 'gc1_tok' + (++shell.seq) + 'x'.repeat(30);
+      shell.cachedToken = t; shell.issued++; shell.validTokens.add(t);
+      return t;
+    },
+    session(args) {
+      if (args && args.force) {
+        shell.forceCalls.push(args);
+        if (shell.cachedToken && shell.cachedToken !== args.staleToken) {
+          return { token: shell.cachedToken, serverUrl: shell.serverUrl,
+            identityId: shell.identityId, expiresAt: new Date(Date.now() + 86400e3).toISOString() };
+        }
+        shell.cachedToken = null;
+        return { token: shell.issue(), serverUrl: shell.serverUrl,
+          identityId: shell.identityId, expiresAt: new Date(Date.now() + 86400e3).toISOString() };
+      }
+      if (!shell.cachedToken) shell.issue();
+      return { token: shell.cachedToken, serverUrl: shell.serverUrl,
+        identityId: shell.identityId, expiresAt: new Date(Date.now() + 86400e3).toISOString() };
+    },
+    revokeAll() {
+      shell.revoked++;
+      shell.validTokens.clear(); shell.cachedToken = null;
+      return {};
+    },
+  };
+  return shell;
+}
+function resp18(status, body, headers = {}) {
+  return { status, ok: status >= 200 && status < 300,
+    headers: { get: (n) => headers[n] ?? headers[n.toLowerCase()] ?? null },
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body ?? {})),
+    blob: async () => body,
+  };
+}
+async function makeWin18(opts = {}) {
+  const d = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
+    url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' });
+  const w = d.window, doc = w.document;
+  const dataX = structuredClone(data);
+  if (opts.messages) {
+    dataX.getmessages = { messages: opts.messages };
+    dataX.getcachedbootstrap.recent = { lobby: opts.messages, room2: [] };
+  }
+  dataX.getbootstrap = { ...structuredClone(dataX.getcachedbootstrap), cached: false };
+  const shell = opts.shell || makeShell18();
+  const bridgeCalls = [], sensCalls = [], fetches = [], xhrs = [];
+  let urlSeq = 0;
+  try {
+    w.URL.createObjectURL = () => 'blob:direct-' + (++urlSeq);
+    w.URL.revokeObjectURL = () => {};
+  } catch (e) {
+    Object.defineProperty(w.URL, 'createObjectURL', { value: () => 'blob:direct-' + (++urlSeq) });
+    Object.defineProperty(w.URL, 'revokeObjectURL', { value: () => {} });
+  }
+  w.fetch = (url, init = {}) => {
+    const rec = { url: String(url), method: init.method || 'GET',
+      headers: init.headers || {}, body: init.body, mode: init.mode, cache: init.cache };
+    fetches.push(rec);
+    if (String(url).endsWith('/healthz')) {
+      return opts.healthzHang ? new Promise(() => {}) : Promise.resolve(resp18(200, { status: 'ok' }));
+    }
+    if (opts.fetchHandler) return opts.fetchHandler(rec, shell);
+    // 默认服务器：校验通行证
+    const auth = rec.headers.Authorization || '';
+    const token = auth.replace(/^Bearer /, '');
+    if (!shell.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+    const path = String(url).replace(shell.serverUrl, '');
+    if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(dataX.getbootstrap)));
+    if (path === '/rooms') return Promise.resolve(resp18(200, structuredClone(dataX.getrooms)));
+    if (path === '/members') return Promise.resolve(resp18(200, structuredClone(dataX.getmembers)));
+    if (path.startsWith('/rooms/lobby/messages') && rec.method === 'GET')
+      return Promise.resolve(resp18(200, { messages: [] }));
+    if (path === '/me/settings') return Promise.resolve(resp18(200, { settings: {} }));
+    return Promise.resolve(resp18(200, {}));
+  };
+  w.XMLHttpRequest = class {
+    constructor() { this.headers = {}; this.upload = {}; xhrs.push(this); }
+    open(method, url) { this.method = method; this.url = url; }
+    setRequestHeader(k, v) { this.headers[k] = v; }
+    getResponseHeader(n) { return (this._respHeaders || {})[n] ?? null; }
+    abort() { this._aborted = true; if (this.onabort) this.onabort(); }
+    send(body) {
+      this.body = body;
+      const rec = { url: this.url, method: this.method, headers: this.headers, body };
+      const finish = (r) => {
+        if (this._aborted) return;
+        if (r && r.progress && this.upload.onprogress) {
+          for (const loaded of r.progress) this.upload.onprogress({ lengthComputable: true, loaded, total: body.byteLength || body.size });
+        }
+        if (r && r.error) { if (this.onerror) this.onerror(); return; }
+        this.status = (r && r.status) || 200;
+        this._respHeaders = (r && r.headers) || {};
+        this.responseText = JSON.stringify((r && r.body) || {});
+        if (this.onload) this.onload();
+      };
+      if (opts.xhrHandler) {
+        Promise.resolve(opts.xhrHandler(rec, shell)).then(finish, () => finish({ error: true }));
+      } else {
+        const token = (this.headers.Authorization || '').replace(/^Bearer /, '');
+        if (!shell.validTokens.has(token)) finish({ status: 401, body: { detail: 'unauthorized' } });
+        else finish({ status: 201, progress: [Math.floor((body.byteLength || 0) / 2), body.byteLength || 0],
+          body: { file_id: 'direct-file-1', status: 'complete', size: body.byteLength } });
+      }
+    }
+  };
+  w.__GC_BRIDGE__ = {
+    call(action, args) {
+      bridgeCalls.push([action, args]);
+      if (opts.bridgeHandler) {
+        const r = opts.bridgeHandler(action, args, shell);
+        if (r !== undefined) return Promise.resolve(r);
+      }
+      if (action === 'getdirectsession') {
+        if (opts.noDirect) return Promise.reject(new Error('未知 action: getdirectsession（不在白名单）'));
+        return Promise.resolve(shell.session(args));
+      }
+      if (action === 'cachebootstrap') return Promise.resolve({});
+      if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: [] });
+      return Promise.resolve(structuredClone(dataX[action] ?? {}));
+    },
+    confirmSensitive(req) {
+      sensCalls.push(req);
+      if (opts.sensHandler) return Promise.resolve(opts.sensHandler(req, shell));
+      if (req.action === 'revokedirectsession') return Promise.resolve(shell.revokeAll());
+      return Promise.resolve({ cancelled: true });
+    },
+  };
+  w.eval(bundle);
+  const cfg = w.__GC_TEST__.uploadConfig;
+  cfg.retryDelays = [10, 20, 40]; cfg.sendRetryDelays = [10, 20];
+  await sleep(opts.settleMs ?? 450);
+  return { d, w, doc, shell, bridgeCalls, sensCalls, fetches, xhrs,
+    byBridge: (a) => bridgeCalls.filter(([x]) => x === a).map(([, args]) => args),
+    apiFetches: () => fetches.filter((f) => !f.url.endsWith('/healthz')) };
+}
+const until18 = until17;
+
+// 映射表：仅 §3 ✅ 类；敏感/管理员无直连路径；renameroom 三路
+{
+  const h = await makeWin18();
+  const T = h.w.__GC_TEST__;
+  const forbidden = ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig',
+    'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions',
+    'createroom', 'putpersona', 'putroomsummary', 'getexternalmodels', 'saveexternalroom',
+    'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap'];
+  assert(forbidden.every((a) => !T.directActions.includes(a) && T.directRoute(a, {}) === null),
+    '直连映射：敏感/管理员/本地 action 无直连路径');
+  const nine = ['owner_mention_notify', 'auto_reply', 'muse_mention_notify', 'report_auto_reply',
+    'report_execution', 'report_redline', 'report_refusal', 'report_failure', 'daily_digest'];
+  assert(nine.every((k) => {
+    const r = T.directRoute('renameroom', { roomId: 'settings:' + k, name: '1' });
+    return r && r.method === 'PUT' && r.path === '/me/settings' && r.body[k] === true &&
+      Object.keys(r.body).length === 1;
+  }), 'renameroom 三路①：settings 九键白名单直连 PUT /me/settings（body 只带该键）');
+  assert(T.directRoute('renameroom', { roomId: 'identity:owner-test', name: 'x' }) === null,
+    'renameroom 三路②：identity:<id> 改成员名走 bridge');
+  assert(T.directRoute('renameroom', { roomId: 'lobby', name: 'x' }) === null,
+    'renameroom 三路③：真实 roomId 改房名走 bridge');
+  assert(T.directRoute('renameroom', { roomId: 'settings:unknown_key', name: '1' }) === null,
+    'renameroom：未知 settings 键走 bridge 不直连猜测');
+  assert(T.directRoute('getmessages', { roomId: 'lobby', afterId: 3, limit: 50 }).path === '/rooms/lobby/messages?after_id=3&limit=50' &&
+    T.directRoute('getmessages', { roomId: 'lobby', beforeId: 3, limit: 50 }).path.indexOf('before_id=3') >= 0 &&
+    T.directRoute('getmessages', { roomId: 'lobby', limit: 50 }).path.indexOf('latest=1') >= 0,
+    'getmessages：增量/上滑历史/初载最新均直连');
+  assert(T.directRoute('getbootstrap', {}).path === '/bootstrap' &&
+    T.directRoute('sendmessage', { roomId: 'lobby', text: 'hi', clientMsgId: 'c1', fileIds: [] }).path === '/rooms/lobby/messages' &&
+    T.directRoute('markread', { roomId: 'lobby', lastReadId: 3 }).body.last_read_id === 3 &&
+    T.directRoute('getpersonas', { roomId: 'lobby' }).path === '/rooms/lobby/personas',
+    '直连映射：bootstrap/sendmessage/markread/personas 端点正确');
+  // 启动直连：bootstrap 走 fetch 带证，bridge 不拉 getbootstrap；cachebootstrap 写回一次
+  assert(h.apiFetches().some((f) => f.url.endsWith('/bootstrap') &&
+    /^Bearer gc1_/.test(f.headers.Authorization || '')), '启动直连：bootstrap 凭通行证直连');
+  assert(h.byBridge('getbootstrap').length === 0, '启动直连：bridge 不再拉 getbootstrap');
+  assert(h.byBridge('getdirectsession').length === 1 && h.byBridge('getstatus').length >= 1,
+    '启动：getdirectsession+getstatus 取证');
+  assert(h.byBridge('cachebootstrap').length === 1 &&
+    h.byBridge('cachebootstrap')[0].bootstrap.rooms.length === 2,
+    'cachebootstrap：直连 bootstrap 写回空间缓存');
+  assert(T.directState().channel === 'direct', '直连状态：channel=direct');
+  // 预热：healthz 无凭证简单请求（探针首连约 4.1s、复测约 300ms，连接复用正常；预热不阻塞）
+  const hz = h.fetches.filter((f) => f.url.endsWith('/healthz'));
+  assert(hz.length === 1 && !hz[0].headers.Authorization && hz[0].mode === 'no-cors',
+    '预热：healthz 无凭证简单请求只发一次');
+  // 通行证不落盘不进 DOM
+  const token = h.shell.cachedToken;
+  const stored = JSON.stringify({ ...h.w.localStorage });
+  assert(!stored.includes(token) && !h.doc.getElementById('gc-root').innerHTML.includes(token),
+    '通行证仅内存：不进 localStorage/DOM');
+  // cachebootstrap 节流：server_time 变不写、内容变才写、60 秒兜底
+  const before = h.byBridge('cachebootstrap').length;
+  await T.callAction('getbootstrap', {});
+  assert(h.byBridge('cachebootstrap').length === before,
+    'cachebootstrap 节流：内容不变（仅 server_time 变）不重复写回');
+  const fp1 = T.bootstrapFingerprint({ rooms: [], server_time: 'a' });
+  const fp2 = T.bootstrapFingerprint({ rooms: [], server_time: 'b' });
+  assert(fp1 === fp2 && T.shouldCacheBootstrap(fp1, 100000, fp1, 0) === true &&
+    T.shouldCacheBootstrap(fp1, 30000, fp1, 0) === false,
+    'cachebootstrap：指纹排除 server_time，60 秒节流判定');
+  h.w.close();
+}
+// 预热不阻塞首屏：healthz 挂起时 bootstrap 直连照常完成
+{
+  const h = await makeWin18({ healthzHang: true });
+  assert(h.apiFetches().some((f) => f.url.endsWith('/bootstrap')),
+    '预热不阻塞：healthz 挂起时 bootstrap 仍直连完成');
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('大厅'), '预热不阻塞：首屏照常渲染');
+  h.w.close();
+}
+// 拿不到证（旧薄壳）整会话 bridge
+{
+  const h = await makeWin18({ noDirect: true });
+  assert(h.byBridge('getbootstrap').length >= 1, '旧薄壳：拿不到证回退 bridge 拉 bootstrap');
+  assert(h.apiFetches().length === 0, '旧薄壳：无带证直连请求');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '旧薄壳：channel=bridge');
+  h.doc.querySelector('#gc-gear').click(); await sleep(200);
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('当前通道：桥接'),
+    '设置页通道显示：桥接');
+  h.w.close();
+}
+// 401 force 重取一次（携带 staleToken）+ 并发单飞
+{
+  const shell = makeShell18();
+  let bootstrap401 = 1;
+  const h = await makeWin18({ shell, fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (rec.url.endsWith('/bootstrap') && bootstrap401 > 0) { bootstrap401--; return Promise.resolve(resp18(401, { detail: 'expired' })); }
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  // 启动 bootstrap 401 后应 force 重取并重试成功（bootstrap401 在 force 后关掉）
+  assert(shell.forceCalls.length === 1, '401：启动 force 重取一次后重试成功');
+  assert(h.w.__GC_TEST__.directState().channel === 'direct', '401 恢复后仍直连（启动）');
+  h.w.close();
+  // 并发双请求 401 只发一次 force
+  const shell2 = makeShell18();
+  let valid = true;
+  const h2 = await makeWin18({ shell: shell2, fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!valid || !sh.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  const oldToken = shell2.cachedToken;
+  shell2.validTokens.delete(oldToken); // 证被吊销
+  const [r1, r2] = await Promise.all([
+    h2.w.__GC_TEST__.callAction('getrooms', {}),
+    h2.w.__GC_TEST__.callAction('getmembers', {}),
+  ]);
+  assert(shell2.forceCalls.length === 1 && shell2.forceCalls[0].staleToken === oldToken,
+    '401 并发：单飞 force 一次且携带失效证标识 staleToken');
+  assert(r1.rooms && r2 !== undefined, '401：换新证后两请求重试成功');
+  assert(h2.w.__GC_TEST__.directState().channel === 'direct', '401 恢复后仍直连');
+  h2.w.close();
+}
+// 429 退避重试（Retry-After）
+{
+  let rooms429 = 2;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    if (rec.url.endsWith('/rooms') && rooms429 > 0) {
+      rooms429--;
+      return Promise.resolve(resp18(429, { detail: 'slow down' }, { 'Retry-After': '0' }));
+    }
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  const r = await h.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms.length === 2 && rooms429 === 0, '429：按 Retry-After 退避重试后成功');
+  assert(h.w.__GC_TEST__.parseRetryAfter('3') === 3, '429：Retry-After 秒解析');
+  h.w.close();
+}
+// 设置页通道直连 + 作废重签入口文案 + 作废后本机重签仍直连
+{
+  const h = await makeWin18();
+  const oldToken = h.shell.cachedToken;
+  h.doc.querySelector('#gc-gear').click(); await sleep(250);
+  const html = h.doc.getElementById('gc-root').innerHTML;
+  assert(html.includes('当前通道：直连'), '设置页通道显示：直连');
+  assert(html.includes('作废并重签') && html.includes('不是关闭直连'),
+    '作废入口文案：写清作废泄露证、本机重签、非关闭直连');
+  h.doc.querySelector('#gc-revoke-direct').click(); await sleep(350);
+  assert(h.sensCalls.length === 1 && h.sensCalls[0].action === 'revokedirectsession' &&
+    h.sensCalls[0].detail.includes('作废') && h.sensCalls[0].detail.includes('重新签发') &&
+    h.sensCalls[0].detail.includes('不是关闭直连'),
+    '作废走原生敏感确认，确认文案写清三件事');
+  assert(h.shell.revoked === 1 && h.shell.cachedToken && h.shell.cachedToken !== oldToken,
+    '作废后本机自动重签新证');
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('当前通道：直连'),
+    '作废重签后仍显示直连（非关闭直连）');
+  h.w.close();
+}
+// 双窗口吊销恢复：A 作废重签，B 持旧证 401→force+staleToken 拿到新证不重复签发
+{
+  const shell = makeShell18();
+  const a = await makeWin18({ shell });
+  const b = await makeWin18({ shell });
+  const oldToken = shell.cachedToken;
+  assert(shell.issued === 1, '双窗口：两窗口共用薄壳缓存证');
+  a.doc.querySelector('#gc-gear').click(); await sleep(250);
+  a.doc.querySelector('#gc-revoke-direct').click(); await sleep(350);
+  const newToken = shell.cachedToken;
+  assert(newToken && newToken !== oldToken && shell.issued === 2, '双窗口：A 作废后重签新证');
+  const r = await b.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '双窗口：B 旧证 401 后自动换新证重试成功');
+  assert(shell.forceCalls.length === 1 && shell.forceCalls[0].staleToken === oldToken,
+    '双窗口：B force 携带失效证标识');
+  assert(shell.issued === 2, '双窗口：缓存证已不同直接返回，不重复签发互踢');
+  a.w.close(); b.w.close();
+}
+// 上传整传 ≤4MB：XHR 真实进度、自定义头、无 bridge 分片
+{
+  const h = await makeWin18();
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello direct'], 'note.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '整传：≤4MB XHR 整传 ready');
+  assert(h.xhrs.length === 1 && h.xhrs[0].url.endsWith('/files/direct') &&
+    h.xhrs[0].headers['x-file-name'] === 'note.txt' &&
+    h.xhrs[0].headers['x-file-mime'] === 'text/plain' &&
+    /^[0-9a-f]{64}$/.test(h.xhrs[0].headers['x-file-sha256']) &&
+    /^Bearer gc1_/.test(h.xhrs[0].headers.Authorization),
+    '整传：POST /files/direct 带 x-file-* 头与通行证');
+  assert(h.byBridge('initupload').length === 0 && h.byBridge('uploadchunk').length === 0,
+    '整传：不走 bridge 分片');
+  h.w.close();
+}
+// 整传失败重试一次→分片直连二进制
+{
+  let xhrAttempts = 0;
+  const h = await makeWin18({
+    xhrHandler() { xhrAttempts++; return { error: true }; },
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (rec.url.endsWith('/files/init')) return Promise.resolve(resp18(201, { file_id: 'chunk1', chunk_size: 524288, chunk_count: 1 }));
+      if (rec.url.includes('/chunks/')) return Promise.resolve(resp18(200, { file_id: 'chunk1', idx: 0, received: 5 }));
+      if (rec.url.endsWith('/complete')) return Promise.resolve(resp18(200, { file_id: 'chunk1', status: 'complete' }));
+      return Promise.resolve(resp18(200, {}));
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '整传回退：失败重试后分片直连 ready', 12000);
+  assert(xhrAttempts === 2, '整传回退：整传先重试一次（共 2 次尝试）');
+  const chunkFetch = h.apiFetches().find((f) => f.url.includes('/chunks/'));
+  assert(chunkFetch && chunkFetch.body && chunkFetch.body.byteLength === 5 &&
+    !chunkFetch.headers['Content-Type'],
+    '分片直连：二进制整片、无多余 Content-Type 头');
+  assert(h.byBridge('initupload').length === 0, '分片直连：不走 bridge');
+  h.w.close();
+}
+// 整传+分片直连失败→bridge 回退
+{
+  const h = await makeWin18({
+    xhrHandler() { return { error: true }; },
+    fetchHandler(rec, sh) {
+      if (rec.url.endsWith('/bootstrap')) {
+        const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+        if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+        return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      }
+      return Promise.reject(new TypeError('network down'));
+    },
+    bridgeHandler(action) {
+      if (action === 'initupload') return { file_id: 'bridge1', chunk_size: 524288, chunk_count: 1 };
+      if (action === 'uploadchunk' || action === 'completeupload') return {};
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '三级回退：整传→分片直连失败后 bridge ready', 15000);
+  assert(h.byBridge('initupload').length === 1 &&
+    h.byBridge('uploadchunk')[0].dataBase64 &&
+    !('_rawBytes' in h.byBridge('uploadchunk')[0]),
+    '三级回退：bridge 分片只带 dataBase64 单份字段');
+  h.w.close();
+}
+// >4MB 分片直连（不整传）
+{
+  const h = await makeWin18({
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (rec.url.endsWith('/files/init')) return Promise.resolve(resp18(201, { file_id: 'big1', chunk_size: 1048576, chunk_count: 5 }));
+      if (rec.url.includes('/chunks/')) return Promise.resolve(resp18(200, {}));
+      if (rec.url.endsWith('/complete')) return Promise.resolve(resp18(200, { file_id: 'big1', status: 'complete' }));
+      return Promise.resolve(resp18(200, {}));
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  const big = new h.w.File(['x'.repeat(4 * 1048576 + 1)], 'big.txt', { type: 'text/plain' });
+  Object.defineProperty(fi, 'files', { value: [big], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '>4MB：分片直连 ready', 15000);
+  assert(h.xhrs.length === 0, '>4MB：不走整传');
+  assert(h.apiFetches().filter((f) => f.url.includes('/chunks/')).length === 5,
+    '>4MB：分片直连二进制 5 片');
+  h.w.close();
+}
+// 下载直连：fetch blob + objectURL，不走 bridge getfile
+{
+  const dlMsg = { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人',
+    text: '', mentions: [], file_id: 'img1', created_at: now,
+    attachments: [{ file_id: 'img1', position: 0, name: 'a.png', mime: 'image/png', size: 10 }] };
+  const h = await makeWin18({
+    messages: [dlMsg],
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      if (rec.url.endsWith('/bootstrap')) {
+        const boot = structuredClone(data.getbootstrap);
+        boot.recent = { lobby: [dlMsg], room2: [] };
+        return Promise.resolve(resp18(200, boot));
+      }
+      if (rec.url.endsWith('/files/img1')) {
+        return Promise.resolve(resp18(200, new h.w.Blob(['pngbytes'], { type: 'image/png' })));
+      }
+      return Promise.resolve(resp18(200, { messages: [] }));
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(500);
+  const img = h.doc.querySelector('[data-file="img1"] img');
+  assert(img && img.getAttribute('src').startsWith('blob:direct-'),
+    '下载直连：fetch blob + objectURL 渲染');
+  assert(h.byBridge('getfile').length === 0, '下载直连：不走 bridge getfile/base64');
+  const dl = h.apiFetches().find((f) => f.url.endsWith('/files/img1'));
+  assert(dl && dl.cache === 'no-cache', '下载直连：no-cache 回源校验（ETag 304 由浏览器处理）');
+  h.w.close();
+}
+// 尺寸头解析：PNG/JPEG+EXIF/GIF/WebP/动图/截断头 + 头判定
+{
+  const h = await makeWin18();
+  const T = h.w.__GC_TEST__;
+  const png = (w, ht, extra = []) => {
+    const b = new Uint8Array(33 + extra.length);
+    b.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+    b.set([0, 0, 0, 13], 8); b.set([73, 72, 68, 82], 12); // IHDR
+    b[16] = w >>> 24; b[17] = w >>> 16; b[18] = w >>> 8; b[19] = w;
+    b[20] = ht >>> 24; b[21] = ht >>> 16; b[22] = ht >>> 8; b[23] = ht;
+    b.set(extra, 33);
+    return b.buffer;
+  };
+  let hd = T.parseImageHeader(png(800, 600), 'image/png');
+  assert(hd.width === 800 && hd.height === 600 && !hd.animated, '头解析：PNG IHDR 宽高');
+  assert(T.imageHeaderDecision('image/png', 300 * 1024, hd).action === 'skip-decode',
+    '头判定：小图跳过完整解码');
+  hd = T.parseImageHeader(png(20000, 20000), 'image/png');
+  assert(T.imageHeaderDecision('image/png', 100 * 1024, hd).action === 'decode',
+    '头判定：小体积超大尺寸 PNG 判压缩（防解码炸弹）');
+  assert(T.parseImageHeader(png(800, 600).slice(0, 10), 'image/png') === null,
+    '头解析：截断 PNG 头返回 null 回落解码');
+  // JPEG SOF + EXIF orientation=6（宽高换算，长边不变）
+  const jpeg = (() => {
+    const exif = [0xFF, 0xE1, 0, 34, 69, 120, 105, 102, 0, 0, // APP1 Exif
+      73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+    const sof = [0xFF, 0xC0, 0, 17, 8, 0x0B, 0xB8, 0x0F, 0xA0, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+    return new Uint8Array([0xFF, 0xD8, ...exif, ...sof]).buffer;
+  })();
+  hd = T.parseImageHeader(jpeg, 'image/jpeg');
+  assert(hd && hd.width === 3000 && hd.height === 4000 && hd.orientation === 6,
+    '头解析：JPEG SOF + EXIF 方向换算宽高');
+  assert(T.parseImageHeader(jpeg.slice(0, 12), 'image/jpeg') === null,
+    '头解析：截断 JPEG 头返回 null 回落解码');
+  const gif = new Uint8Array([71, 73, 70, 56, 57, 97, 0x20, 0x03, 0x58, 0x02]).buffer;
+  hd = T.parseImageHeader(gif, 'image/gif');
+  assert(hd.width === 800 && hd.height === 600, '头解析：GIF 头宽高');
+  const webpAnim = (() => {
+    const b = new Uint8Array(30);
+    b.set([82, 73, 70, 70], 0); b.set([87, 69, 66, 80], 8);
+    b.set([86, 80, 56, 88], 12); b[20] = 0x02; // VP8X + animation flag
+    const w = 799, ht = 599;
+    b[24] = w & 255; b[25] = (w >> 8) & 255; b[26] = (w >> 16) & 255;
+    b[27] = ht & 255; b[28] = (ht >> 8) & 255; b[29] = (ht >> 16) & 255;
+    return b.buffer;
+  })();
+  hd = T.parseImageHeader(webpAnim, 'image/webp');
+  assert(hd.width === 800 && hd.height === 600 && hd.animated, '头解析：WebP VP8X 动图判定');
+  assert(T.imageHeaderDecision('image/webp', 300 * 1024, hd).action === 'skip-decode',
+    '头判定：animated WebP 不转码跳过解码');
+  const webpHuge = { width: 4000, height: 3000, animated: true };
+  assert(T.imageHeaderDecision('image/webp', 300 * 1024, webpHuge).action === 'reject',
+    '头判定：超长边动图拒绝（不转码不放行）');
+  assert(T.imageHeaderDecision('image/jpeg', 300 * 1024, null).action === 'decode',
+    '头判定：头未知回落完整解码');
+  h.w.close();
+}
+// 小图跳过完整解码（集成）：createImageBitmap 不被调用
+{
+  const h = await makeWin18();
+  let decodeCalls = 0;
+  h.w.createImageBitmap = () => { decodeCalls++; return Promise.reject(new Error('不应解码')); };
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const pngBytes = new Uint8Array(64);
+  pngBytes.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+  pngBytes.set([0, 0, 0, 13], 8); pngBytes.set([73, 72, 68, 82], 12);
+  pngBytes[18] = 3; pngBytes[19] = 32; pngBytes[22] = 2; pngBytes[23] = 88; // 800x600
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File([pngBytes], 'small.png', { type: 'image/png' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '小图：头判定后整传 ready');
+  assert(decodeCalls === 0, '小图：跳过完整解码（createImageBitmap 未调用）');
+  h.w.close();
+}
+
+// 二次 401：force 重取后仍 401 → 弃证整会话 bridge，本次请求 bridge 回退成功
+{
+  let rooms401 = false;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (rec.url.endsWith('/rooms') && rooms401) return Promise.resolve(resp18(401, { detail: 'revoked' }));
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  assert(h.w.__GC_TEST__.directState().channel === 'direct', '二次401前置：直连');
+  rooms401 = true; // 薄壳缓存证已被吊销：force 拿到的证重试仍 401
+  const bridgeBefore = h.byBridge('getrooms').length;
+  const r = await h.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '二次401：本次请求 bridge 回退成功');
+  assert(h.shell.forceCalls.length === 1, '二次401：只 force 重取一次');
+  assert(h.byBridge('getrooms').length === bridgeBefore + 1, '二次401：回退走 bridge getrooms');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '二次401：弃证整会话 channel=bridge');
+  h.w.close();
+}
+// 整传二次 401：force 后仍 401 → 回退分片/bridge，不作确定性失败
+{
+  const h = await makeWin18({
+    xhrHandler() { return { status: 401, body: { detail: 'revoked' } }; },
+    bridgeHandler(action) {
+      if (action === 'initupload') return { file_id: 'bridge401', chunk_size: 524288, chunk_count: 1 };
+      if (action === 'uploadchunk' || action === 'completeupload') return {};
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '整传二次401：回退 bridge 分片 ready', 12000);
+  assert(h.xhrs.length === 2 && h.shell.forceCalls.length === 1,
+    '整传二次401：整传尝试两次（401→force→重试）、force 一次');
+  assert(h.byBridge('initupload').length === 1, '整传二次401：回退 bridge 分片');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '整传二次401：弃证 channel=bridge');
+  h.w.close();
+}
+// 管理员按身份吊销：成员管理入口走敏感确认；对方旧证 401、force 后恢复直连
+{
+  const memberShell = makeShell18();
+  const member = await makeWin18({ shell: memberShell });
+  const memberOldToken = memberShell.cachedToken;
+  assert(member.w.__GC_TEST__.directState().channel === 'direct', '管理员吊销前置：成员直连');
+  const admin = await makeWin18({ sensHandler(req) {
+    if (req.action === 'revokeidentitysessions') {
+      memberShell.validTokens.delete(memberOldToken); // 服务端吊销该成员全部证
+      return { identity_id: req.args.identityId, revoked: 1 };
+    }
+    return { cancelled: true };
+  } });
+  admin.doc.querySelector('#gc-gear').click(); await sleep(300);
+  const btn = admin.doc.querySelector('[data-revoke-sessions="owner-test"]');
+  assert(!!btn, '管理员吊销：成员管理有「作废通行证」入口');
+  assert(!admin.doc.querySelector('[data-revoke-sessions="owner-example"]'),
+    '管理员吊销：不对自己显示（本人走作废并重签）');
+  btn.click(); await sleep(300);
+  assert(admin.sensCalls.length === 1 && admin.sensCalls[0].action === 'revokeidentitysessions' &&
+    admin.sensCalls[0].args.identityId === 'owner-test' &&
+    admin.sensCalls[0].detail.includes('旧证立即失效') &&
+    admin.sensCalls[0].detail.includes('不是移除成员'),
+    '管理员吊销：走原生敏感确认且 args/文案正确');
+  // 对方旧证已失效：下次请求 401 → force 重签 → 恢复直连
+  const r = await member.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '管理员吊销后：成员 force 换新证恢复');
+  assert(memberShell.forceCalls.length === 1 &&
+    memberShell.forceCalls[0].staleToken === memberOldToken &&
+    memberShell.cachedToken !== memberOldToken,
+    '管理员吊销后：旧证 401 触发 force 且拿到新证');
+  assert(member.w.__GC_TEST__.directState().channel === 'direct',
+    '管理员吊销后：成员恢复 channel=direct');
+  admin.w.close(); member.w.close();
+}
+// 2xx 非 JSON（代理异常页）：抛错触发 bridge 回退，不返回 {} 掩盖
+{
+  let roomsHtml = false;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (rec.url.endsWith('/rooms') && roomsHtml) return Promise.resolve(resp18(200, '<html>proxy error</html>'));
+    if (rec.url.endsWith('/rooms')) return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  roomsHtml = true;
+  const r = await h.w.__GC_TEST__.callAction('getrooms', {});
+  assert(r.rooms && r.rooms.length === 2, '2xx非JSON：bridge 回退成功');
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '2xx非JSON：弃证 channel=bridge');
+  h.w.close();
+}
+// 通行证响应无 expiresAt：弃证整会话 bridge
+{
+  const h = await makeWin18({ bridgeHandler(action) {
+    if (action === 'getdirectsession') return {
+      token: 'gc1_' + 'a'.repeat(40),
+      serverUrl: 'https://chat.example.com:8443', identityId: 'owner-example' };
+    return undefined;
+  } });
+  assert(h.w.__GC_TEST__.directState().channel === 'bridge', '无expiresAt：弃证 channel=bridge');
+  assert(h.byBridge('getbootstrap').length >= 1, '无expiresAt：回退 bridge 拉 bootstrap');
+  h.w.close();
+}
+// 整传回退分片进度重算：XHR 已发 100% 后失败，分片阶段按已确认字节显示不提前 100%
+{
+  const h = await makeWin18({
+    xhrHandler(rec) { return { error: true, progress: [rec.body.byteLength] }; },
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      if (rec.url.endsWith('/bootstrap')) return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (rec.url.endsWith('/files/init')) return Promise.resolve(resp18(201, { file_id: 'prog1', chunk_size: 524288, chunk_count: 1 }));
+      if (rec.url.includes('/chunks/')) return new Promise((res) =>
+        setTimeout(() => res(resp18(200, { file_id: 'prog1', idx: 0, received: 5 })), 1800));
+      if (rec.url.endsWith('/complete')) return Promise.resolve(resp18(200, { file_id: 'prog1', status: 'complete' }));
+      return Promise.resolve(resp18(200, {}));
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click(); await sleep(350);
+  const fi = h.doc.querySelector('#gc-file');
+  Object.defineProperty(fi, 'files', { value: [new h.w.File(['hello'], 'a.txt', { type: 'text/plain' })], configurable: true });
+  fi.dispatchEvent(new h.w.Event('change', { bubbles: true }));
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('上传中 0%'),
+    '进度重算：整传回退后按分片确认显示 0%（不保留 XHR 100%）', 12000);
+  await until18(() => h.doc.querySelector('.gc-pendingstate')?.textContent.includes('待发送'),
+    '进度重算：分片确认后 ready', 12000);
+  h.w.close();
+}
+// getfile objectURL 回收：缓存上限淘汰与删除时 revoke
+{
+  const h = await makeWin18();
+  const T = h.w.__GC_TEST__;
+  const revoked = [];
+  h.w.URL.revokeObjectURL = (u) => revoked.push(u);
+  for (let i = 0; i < 61; i++)
+    T.cacheFile('f' + i, { meta: {}, dataUrl: 'blob:direct-x' + i, objectUrl: true });
+  assert(T.fileCacheSize() === 60 && revoked.length === 1 && revoked[0] === 'blob:direct-x0',
+    'objectURL：缓存超上限淘汰最旧并 revoke');
+  T.dropCachedFile('f60');
+  assert(T.fileCacheSize() === 59 && revoked.includes('blob:direct-x60'),
+    'objectURL：删除缓存时 revoke');
   h.w.close();
 }
 
