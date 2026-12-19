@@ -17,24 +17,24 @@ const bundle = readFileSync(join(here, '../dist/bundle.js'), 'utf8');
 const calls = [], sensitiveCalls = [], callArgs = [];
 const now = new Date().toISOString();
 const data = {
-getstatus: { configured: true, identityId: 'owner-james', isAdmin: true, autoReply: true, serverUrl: 'https://muse.jaml.top:16903'},
+getstatus: { configured: true, identityId: 'owner-example', isAdmin: true, autoReply: true, serverUrl: 'https://chat.example.com:8443'},
 getrooms: { rooms: [{ id: 'lobby', name: '大厅', summary: '闲聊', unread: 2, last_message_id: 3}, { id: 'room2', name: '临时房', summary: '', unread: 0, last_message_id: 0}]},
-getroompreviews: { previews: [{ room_id: 'lobby', preview: '@James 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
+getroompreviews: { previews: [{ room_id: 'lobby', preview: '@Alice 看看这个', sender_display_name: '测试 Muse', last_at: now, unread: 2, mentioned: 1}]},
 getmembers: { members: [
-{ id: 'm1', display_name: 'James', identities: [
-{ id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: []},
-{ id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now }}]},
+{ id: 'm1', display_name: 'Alice', identities: [
+{ id: 'owner-example', kind: 'owner', display_name: 'Alice', is_admin: true, online: true, personas: []},
+{ id: 'muse-example', kind: 'muse', display_name: 'Alice 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now }}]},
 { id: 'm2', display_name: '成员', identities: [
 { id: 'owner-test', kind: 'owner', display_name: '主人', is_admin: false, online: false, personas: []},
 { id: 'muse-test', kind: 'muse', display_name: '测试 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: new Date(Date.now()-3*3600e3).toISOString() }}]},
 ]},
 getmessages: { messages: [
 { id: 1, room_id: 'lobby', sender_id: 'owner-test', sender_display_name: '主人', text: '大家好，这是一条很长的被引用消息，用来验证引用条只显示前三十个字左右，不会把全文都贴出来占满聊天记录', mentions: [], reply_to: null, file_id: null, created_at: now},
-{ id: 2, room_id: 'lobby', sender_id: 'muse-james', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true, usage: { used_percent: 50, extra_percent: 0, captured_at: now }},
-{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@James 看看这个', mentions: ['owner-james'], reply_to: null, file_id: null, created_at: now},
+{ id: 2, room_id: 'lobby', sender_id: 'muse-example', sender_display_name: '阿詹的 Muse', text: '你好，我是自动回复', mentions: [], reply_to: 1, file_id: null, created_at: now, auto_reply: true, usage: { used_percent: 50, extra_percent: 0, captured_at: now }},
+{ id: 3, room_id: 'lobby', sender_id: 'muse-test', sender_display_name: '测试 Muse', text: '@Alice 看看这个', mentions: ['owner-example'], reply_to: null, file_id: null, created_at: now},
 ]},
-getpersonas: { personas: [{ muse_identity_id: 'muse-james', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
-markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: 'hi', mentions: [], created_at: now },
+getpersonas: { personas: [{ muse_identity_id: 'muse-example', nickname: '阿詹的 Muse', persona_name: '闲聊伙伴', persona_text: '轻松聊天'}]},
+markread: {}, setautoreply: {}, sendmessage: { id: 99, room_id: 'lobby', sender_id: 'owner-example', sender_display_name: 'Alice', text: 'hi', mentions: [], created_at: now },
 };
 data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   members: data.getmembers.members, rooms: data.getrooms.rooms,
@@ -367,8 +367,8 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   assert(T.chooseCompressed(6*1048576, 7*1048576) === 'original', '压缩后更大用原图');
   assert(T.chooseCompressed(19*1048576, 21*1048576) === 'original', '压缩超 20MB 且原图不超用原图');
   assert(T.chooseCompressed(6*1048576, 2*1048576) === 'compressed', '压缩变小用压缩结果');
-  const vd = T.validDraftMentions('@阿詹的 Muse @主人 hi', {'muse-james':'阿詹的 Muse','owner-test':'主人','gone':'路人','muse-test':'改名前'}, {'muse-james':['James 的 Muse','阿詹的 Muse'],'owner-test':['主人'],'muse-test':['测试 Muse']});
-  assert(vd['muse-james'] && vd['owner-test'] && !vd['gone'] && !vd['muse-test'], '草稿 mentions 校验：昵称/基础名恢复，已离开/已改名丢弃');
+  const vd = T.validDraftMentions('@阿詹的 Muse @主人 hi', {'muse-example':'阿詹的 Muse','owner-test':'主人','gone':'路人','muse-test':'改名前'}, {'muse-example':['Alice 的 Muse','阿詹的 Muse'],'owner-test':['主人'],'muse-test':['测试 Muse']});
+  assert(vd['muse-example'] && vd['owner-test'] && !vd['gone'] && !vd['muse-test'], '草稿 mentions 校验：昵称/基础名恢复，已离开/已改名丢弃');
   assert(cssText.includes('.gc-msgmenu{') && cssText.includes('max(110px') && cssText.includes('prefers-color-scheme:dark'), '样式断言：菜单/toast 定位/深色');
 }
 // 草稿新格式 + 旧对象格式迁移 + personas 迟到恢复
@@ -376,7 +376,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   const d3 = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', { url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true });
   const w3 = d3.window;
   w3.localStorage.setItem('gc_drafts', JSON.stringify({ lobby: '@阿詹的 Muse 草稿', room2: { text: '旧格式草稿', mentions: {} } }));
-  w3.localStorage.setItem('gc_draft_mentions', JSON.stringify({ lobby: { 'muse-james': '阿詹的 Muse', 'gone-id': '路人' } }));
+  w3.localStorage.setItem('gc_draft_mentions', JSON.stringify({ lobby: { 'muse-example': '阿詹的 Muse', 'gone-id': '路人' } }));
   const sent3 = [];
   const data3 = structuredClone(data);
   data3.getcachedbootstrap = { ...structuredClone(data.getcachedbootstrap), personas: {} };
@@ -402,7 +402,7 @@ assert(calls.includes('renameroom'), '改名复用 renameroom 通道');
   await sleep(500); // personas 迟到后重跑恢复
   w3.document.querySelector('#gc-send').click();
   await sleep(300);
-  assert(sent3.length && sent3[0].mentions.includes('muse-james') && !sent3[0].mentions.includes('gone-id'), 'personas 迟到后昵称 @ 恢复为真 @，已离开者丢弃');
+  assert(sent3.length && sent3[0].mentions.includes('muse-example') && !sent3[0].mentions.includes('gone-id'), 'personas 迟到后昵称 @ 恢复为真 @，已离开者丢弃');
   w3.close();
 }
 // 增量追加/图片重试/长按取消与滚动关闭/复制兜底/上传单片重试/待发送取消/删除节点移除
@@ -555,7 +555,7 @@ async function makeWin14(opts = {}) {
       if (action === 'getfilemeta') { const f = (opts.files || {})[args.fileId]; return Promise.resolve(f ? { name: f.name, mime: f.mime, size: 10 } : {}); }
       if (action === 'getfile') { fileGetCalls[args.fileId] = (fileGetCalls[args.fileId] || 0) + 1; const f = (opts.files || {})[args.fileId]; return Promise.resolve(f && f.dataUrl ? { dataUrl: f.dataUrl } : {}); }
       if (action === 'getmessages' && args.afterId) return Promise.resolve({ messages: [] });
-      if (action === 'sendmessage') { callsX.push('sendmessage:' + JSON.stringify(args.mentions)); return Promise.resolve({ id: 900, room_id: 'lobby', sender_id: 'owner-james', sender_display_name: 'James', text: args.text, mentions: args.mentions, created_at: now }); }
+      if (action === 'sendmessage') { callsX.push('sendmessage:' + JSON.stringify(args.mentions)); return Promise.resolve({ id: 900, room_id: 'lobby', sender_id: 'owner-example', sender_display_name: 'Alice', text: args.text, mentions: args.mentions, created_at: now }); }
       return Promise.resolve(structuredClone(dataX[action] ?? {}));
     },
     confirmSensitive(req) { sensX.push(req); return Promise.resolve({ cancelled: true }); },
@@ -773,9 +773,9 @@ const menus14 = (doc) => [doc.querySelectorAll('.gc-msgmenu').length, doc.queryS
   const longOwner = '这是一个特别特别长的成员主人名字用来验证省略';
   const longMuse = '这是一个特别特别长的 Muse 名字用来验证省略';
   const members = [
-    { id: 'm1', display_name: 'James', identities: [
-      { id: 'owner-james', kind: 'owner', display_name: 'James', is_admin: true, online: true, personas: [] },
-      { id: 'muse-james', kind: 'muse', display_name: 'James 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now } }] },
+    { id: 'm1', display_name: 'Alice', identities: [
+      { id: 'owner-example', kind: 'owner', display_name: 'Alice', is_admin: true, online: true, personas: [] },
+      { id: 'muse-example', kind: 'muse', display_name: 'Alice 的 Muse', is_admin: false, online: true, personas: [], usage: { used_percent: 60, extra_percent: 0, reported_at: now } }] },
     { id: 'm2', display_name: longOwner, identities: [
       { id: 'owner-test', kind: 'owner', display_name: longOwner, is_admin: false, online: false, personas: [] },
       { id: 'muse-test', kind: 'muse', display_name: longMuse, is_admin: false, online: true, personas: [], usage: { used_percent: 55, extra_percent: 1, reported_at: now } }] },
@@ -1047,7 +1047,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'initupload') return { file_id: 'img' + (++initSeq), chunk_size: 524288, chunk_count: 1 };
     if (action === 'uploadchunk' || action === 'completeupload') return {};
     if (action === 'sendmessage')
-      return { id: 601, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 601, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: args.fileIds[0], attachments: args.fileIds.map((f, i) => ({ file_id: f, position: i, name: 'x.png', mime: 'image/png', size: 2 })),
         created_at: now };
     return undefined;
@@ -1073,7 +1073,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
 {
   const h = await makeWin17((action, args) => {
     if (action === 'sendmessage')
-      return { id: 602, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [], attachments: [], created_at: now };
+      return { id: 602, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [], attachments: [], created_at: now };
     return undefined;
   });
   await openLobby17(h);
@@ -1114,7 +1114,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
       if (args.roomId === 'lobby' && sendPhase === '422') {
         const e = new Error('422 附件冲突'); e.status = 422; return Promise.reject(e);
       }
-      return { id: 700 + h.byAction('sendmessage').length, room_id: args.roomId, sender_id: 'owner-james',
+      return { id: 700 + h.byAction('sendmessage').length, room_id: args.roomId, sender_id: 'owner-example',
         text: args.text, mentions: [], file_id: (args.fileIds || [])[0] || null,
         attachments: (args.fileIds || []).map((f, i) => ({ file_id: f, position: i, name: 'w.txt', mime: 'text/plain', size: 2 })),
         created_at: now };
@@ -1174,7 +1174,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'sendmessage') {
       sendCalls++;
       if (sendCalls === 1) return Promise.reject(new Error('network down'));
-      return { id: 801, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 801, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'lost1', attachments: [{ file_id: 'lost1', position: 0, name: 'l.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1200,7 +1200,7 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'uploadchunk' || action === 'completeupload') return {};
     if (action === 'sendmessage') {
       if (sendPhase === 'down') return Promise.reject(new Error('network down'));
-      return { id: 802, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 802, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'u1', attachments: [{ file_id: 'u1', position: 0, name: 'u.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1236,10 +1236,10 @@ const mkFile17 = (h, name, content, type) => new h.w.File([content], name, { typ
     if (action === 'sendmessage') {
       sendCalls++;
       if (sendCalls === 1)
-        return { id: 803, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+        return { id: 803, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
           file_id: 'm1', attachments: [{ file_id: 'm1', position: 0, name: 'a.txt', mime: 'text/plain', size: 2 }],
           created_at: now };
-      return { id: 804, room_id: 'lobby', sender_id: 'owner-james', text: args.text, mentions: [],
+      return { id: 804, room_id: 'lobby', sender_id: 'owner-example', text: args.text, mentions: [],
         file_id: 'm2', attachments: [{ file_id: 'm2', position: 0, name: 'b.txt', mime: 'text/plain', size: 2 }],
         created_at: now };
     }
@@ -1334,7 +1334,7 @@ function makeShell18() {
   // （缓存证不同直接返回、相同才重签）+ 单飞，照 SPEC 契约模拟。
   const shell = {
     cachedToken: null, seq: 0, issued: 0, forceCalls: [], revoked: 0,
-    serverUrl: 'https://muse.jaml.top:16903', identityId: 'owner-james',
+    serverUrl: 'https://chat.example.com:8443', identityId: 'owner-example',
     validTokens: new Set(),
     issue() {
       const t = 'gc1_tok' + (++shell.seq) + 'x'.repeat(30);
@@ -1919,7 +1919,7 @@ const until18 = until17;
   admin.doc.querySelector('#gc-gear').click(); await sleep(300);
   const btn = admin.doc.querySelector('[data-revoke-sessions="owner-test"]');
   assert(!!btn, '管理员吊销：成员管理有「作废通行证」入口');
-  assert(!admin.doc.querySelector('[data-revoke-sessions="owner-james"]'),
+  assert(!admin.doc.querySelector('[data-revoke-sessions="owner-example"]'),
     '管理员吊销：不对自己显示（本人走作废并重签）');
   btn.click(); await sleep(300);
   assert(admin.sensCalls.length === 1 && admin.sensCalls[0].action === 'revokeidentitysessions' &&
@@ -1960,7 +1960,7 @@ const until18 = until17;
   const h = await makeWin18({ bridgeHandler(action) {
     if (action === 'getdirectsession') return {
       token: 'gc1_' + 'a'.repeat(40),
-      serverUrl: 'https://muse.jaml.top:16903', identityId: 'owner-james' };
+      serverUrl: 'https://chat.example.com:8443', identityId: 'owner-example' };
     return undefined;
   } });
   assert(h.w.__GC_TEST__.directState().channel === 'bridge', '无expiresAt：弃证 channel=bridge');
