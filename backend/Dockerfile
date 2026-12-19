@@ -25,5 +25,5 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
 # ~300ms -- connection reuse is the whole game, so keep-alive plus
 # no app redirects and a 1-day CORS preflight cache is sufficient;
 # no other first-connect optimisation is warranted.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", \
      "--timeout-keep-alive", "75"]
