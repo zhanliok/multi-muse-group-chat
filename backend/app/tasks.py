@@ -202,22 +202,45 @@ def wake_payload(task, event) -> dict:
             snap = None
     if not snap:
         snap = _payload_snapshot(task)
-    payload = {
-        "type": "task_event", "task_id": task["id"],
-        "event_id": event["event_id"], "kind": event["kind"],
-        "state": snap["state"], "step": snap["step"],
-        "owner_id": snap["owner_id"], "version": snap["version"],
-        "title": snap["title"], "summary": snap["summary"],
-        "note": event["note"] or "", "ref": snap["ref"],
-        "room_id": snap["room_id"], "acked": bool(snap["acked"]),
-    }
+    payload = _wake_payload_dict(task["id"], event["event_id"],
+                                 event["kind"], event["note"], snap)
     if len(json.dumps(payload, ensure_ascii=False)) > PAYLOAD_MAX_CHARS:
         raise TaskError(500, "task wake payload exceeds 600 chars")
     return payload
 
 
+def _wake_payload_dict(task_id, event_id, kind, note, snap) -> dict:
+    return {
+        "type": "task_event", "task_id": task_id,
+        "event_id": event_id, "kind": kind,
+        "state": snap["state"], "step": snap["step"],
+        "owner_id": snap["owner_id"], "version": snap["version"],
+        "title": snap["title"], "summary": snap["summary"],
+        "note": note or "", "ref": snap["ref"],
+        "room_id": snap["room_id"], "acked": bool(snap["acked"]),
+    }
+
+
+def _check_payload_budget(task, kind, note):
+    """Write-time budget check (v0.4.7 non-blocking 1): reject a
+    create/transition whose wake payload would exceed the 600-char
+    cap BEFORE the event is written, so the caller can shorten
+    title/summary/note/ref instead of the event being silently
+    dropped (audited) at delivery time. event_id is not assigned
+    yet; a 12-digit placeholder keeps the check conservative."""
+    payload = _wake_payload_dict(task["id"], 999999999999, kind, note,
+                                 _payload_snapshot(task))
+    if len(json.dumps(payload, ensure_ascii=False)) > PAYLOAD_MAX_CHARS:
+        raise TaskError(
+            400, "task wake payload exceeds 600 chars; "
+                 "shorten title/summary/note/ref")
+
+
 def _insert_event(conn, task, kind, from_state, actor_id,
-                  client_event_id, note, now, result=None):
+                  client_event_id, note, now, result=None,
+                  validate_payload=True):
+    if validate_payload:
+        _check_payload_budget(task, kind, note)
     seq = conn.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM task_events"
         " WHERE task_id = ?", (task["id"],)).fetchone()["s"]
@@ -722,9 +745,11 @@ def _escalate(conn, task, now, level=1):
     task = conn.execute("SELECT * FROM tasks WHERE id = ?",
                         (task["id"],)).fetchone()
     kind = "escalation" if level == 1 else "escalation2"
+    # Scanner events skip the write-time budget check: a legacy
+    # oversize task must not wedge the scan; delivery audits it.
     return _insert_event(conn, task, kind, task["state"], "system",
                          f"scan-{task['id']}-{task['version']}-{kind}",
-                         None, now)
+                         None, now, validate_payload=False)
 
 
 def _scan_one(conn, task, now):
@@ -746,7 +771,8 @@ def _scan_one(conn, task, now):
                              (task["id"],)).fetchone()
         return _insert_event(
             conn, fresh, kind, fresh["state"], "system",
-            f"scan-{task['id']}-{fresh['version']}-{kind}", None, now)
+            f"scan-{task['id']}-{fresh['version']}-{kind}", None, now,
+            validate_payload=False)
 
     # Escalation chain first.
     if task["escalated_at"] is not None:
