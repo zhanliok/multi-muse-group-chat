@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v19'), '首页显示界面版本 v19');
+assert(html.includes('界面 v20'), '首页显示界面版本 v20');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -149,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 19, '__GC_BUNDLE_VERSION__ = 19');
+assert(window.__GC_BUNDLE_VERSION__ === 20, '__GC_BUNDLE_VERSION__ = 20');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -1482,7 +1482,8 @@ const until18 = until17;
   const forbidden = ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig',
     'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions',
     'createroom', 'putpersona', 'putroomsummary', 'getexternalmodels', 'saveexternalroom',
-    'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap'];
+    'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap',
+    'createdecision', 'updatedecision', 'withdrawdecision'];
   assert(forbidden.every((a) => !T.directActions.includes(a) && T.directRoute(a, {}) === null),
     '直连映射：敏感/管理员/本地 action 无直连路径');
   const nine = ['owner_mention_notify', 'auto_reply', 'muse_mention_notify', 'report_auto_reply',
@@ -2087,6 +2088,344 @@ async function openTasksPage(h) {
     '任务空态：无直连显示空态');
   assert(!h.fetches.some((f) => f.url.includes('/tasks')), '任务空态：无通行证不发 /tasks 请求');
   assert(!h.doc.querySelector('.gc-toast'), '任务空态：无直连不报错不 toast');
+  h.w.close();
+}
+
+
+// ---- v20 房间抽屉页（重要决定 + 本房间任务） ----
+{
+  const h = await makeWin18();
+  const T = h.w.__GC_TEST__;
+  assert(T.codePointLen('😀😀a') === 3, '决定字数：码点口径 emoji 不多算');
+  assert(!T.validateDecisionInput('   ', '', '', null).ok, '决定校验：trim 后空禁提交');
+  assert(!T.validateDecisionInput('😀'.repeat(501), '', '', null).ok &&
+    T.validateDecisionInput('😀'.repeat(500), '', '', null).ok, '决定校验：500 码点上限含 emoji');
+  const pastIso = new Date(Date.now() - 86400e3).toISOString();
+  const pastLocal = T.isoToLocalInput(pastIso);
+  const unchanged = T.validateDecisionInput('改文字', pastLocal, pastLocal, pastIso);
+  assert(unchanged.ok && unchanged.expiresAt === T.isoToEpoch(pastIso),
+    '决定校验：已过期未改动回传原值放行（只改文字不丢过期）');
+  assert(!T.validateDecisionInput('x', pastLocal, '', null).ok,
+    '决定校验：新选过去时间禁提交');
+  assert(T.validateDecisionInput('x', '', pastLocal, pastIso).expiresAt === null,
+    '决定校验：清空过期=null');
+  assert(['createdecision', 'updatedecision', 'withdrawdecision']
+    .every((a) => !T.directActions.includes(a) && T.directRoute(a, {}) === null),
+    '决定写三 action 永不直连');
+  h.w.close();
+}
+{
+  const pastIso = new Date(Date.now() - 86400e3).toISOString();
+  let decisions = [
+    { id: 'd1', room_id: 'lobby', text: '<script>alert(1)</script> 已定事项', source_type: 'message',
+      source_msg_id: 1, created_by: 'm2', created_at: now, expires_at: null,
+      display_status: 'active', version: 1 },
+    { id: 'd2', room_id: 'lobby', text: '过期决定', source_type: 'manual', source_msg_id: null,
+      created_by: 'm1', created_at: now, expires_at: pastIso, display_status: 'expired', version: 2 },
+    { id: 'd3', room_id: 'lobby', text: '撤回决定', source_type: 'message', source_msg_id: 999,
+      created_by: 'gone-member', created_at: now, expires_at: null,
+      display_status: 'withdrawn', version: 3 },
+  ];
+  let histFails = 1;
+  const writeCalls = [];
+  const openTasks = Array.from({ length: 51 }, (_, i) => ({
+    id: 't' + i, title: '任务' + i, state: i === 50 ? 'blocked' : 'active',
+    step_name: '实现', summary: '', owner_id: 'muse-example', next_due_at: null,
+    room_id: 'lobby', blocked_reason: i === 50 ? '等审查' : null }));
+  const h = await makeWin18({
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, { detail: 'unauthorized' }));
+      const path = rec.url.replace(sh.serverUrl, '');
+      if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (path === '/rooms') return Promise.resolve(resp18(200, structuredClone(data.getrooms)));
+      if (path.startsWith('/rooms/lobby/decisions'))
+        return Promise.resolve(resp18(200, { decisions: structuredClone(decisions), next_cursor: null }));
+      if (path === '/decisions/d1/history') {
+        if (histFails-- > 0) return Promise.resolve(resp18(500, { detail: 'boom' }));
+        return Promise.resolve(resp18(200, { history: [
+          { old_text: '<b>旧文</b>', old_expires_at: null, edited_by: 'm2', edited_at: now }] }));
+      }
+      if (path.startsWith('/tasks')) {
+        const u = new URL('https://x' + path);
+        const state = u.searchParams.get('state'), cursor = u.searchParams.get('cursor');
+        assert(u.searchParams.get('room_id') === 'lobby', '抽屉任务只查本房间');
+        if (state === 'open') return Promise.resolve(resp18(200,
+          { tasks: cursor ? openTasks.slice(50) : openTasks.slice(0, 50) }));
+        if (state === 'done') return Promise.resolve(resp18(200, { tasks: [
+          { id: 'done1', title: '已完成任务', state: 'done', owner_id: 'gone-id',
+            summary: '', next_due_at: null, room_id: 'lobby' }] }));
+        return Promise.resolve(resp18(200, { tasks: [] }));
+      }
+      if (path === '/diagnostics') return Promise.resolve(resp18(200,
+        { software_version: '0.4.9', ledger_enabled: true, events: [] }));
+      if (path.startsWith('/rooms/lobby/messages')) return Promise.resolve(resp18(200, { messages: [] }));
+      return Promise.resolve(resp18(200, {}));
+    },
+    bridgeHandler(action, args) {
+      if (['createdecision', 'updatedecision', 'withdrawdecision'].includes(action)) {
+        writeCalls.push([action, args]);
+        return { decision: {} };
+      }
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click();
+  await sleep(300);
+  assert(!!h.doc.querySelector('#gc-drawer'), '聊天顶栏有抽屉入口图标');
+  // 长按文字消息有「存为重要决定」
+  h.doc.querySelector('[data-bubble="1"]').dispatchEvent(
+    new h.w.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await sleep(100);
+  assert(!!h.doc.querySelector('[data-a="decision"]'), '长按文字消息菜单有存为重要决定');
+  h.doc.querySelector('[data-a="decision"]').click();
+  await sleep(100);
+  assert(h.doc.querySelector('#gc-dec-text').value.includes('大家好'), '存决定编辑层预填原文');
+  assert(h.doc.querySelector('#gc-dec-count').textContent.includes('/ 500'), '编辑层字数计数');
+  h.doc.querySelector('[data-act="ok"]').click();
+  await sleep(150);
+  assert(writeCalls.length === 1 && writeCalls[0][0] === 'createdecision' &&
+    writeCalls[0][1].sourceType === 'message' && writeCalls[0][1].sourceMsgId === 1,
+    '存决定经 bridge createdecision（message 来源）');
+  // 打开抽屉
+  h.doc.querySelector('#gc-drawer').click();
+  await until18(() => h.doc.querySelectorAll('.gc-dec').length === 3, '抽屉决定卡片渲染');
+  await until18(() => h.doc.querySelectorAll('.gc-task').length === 51,
+    '抽屉 open 任务游标续拉 >50 条不截断');
+  const rootHtml = h.doc.getElementById('gc-root').innerHTML;
+  assert(rootHtml.includes('&lt;script&gt;') && !rootHtml.includes('<script>alert'),
+    '决定正文 esc 防注入');
+  assert(rootHtml.includes('已过期') && rootHtml.includes('已撤回') && rootHtml.includes('已移除成员'),
+    '决定状态标与移除成员兜底');
+  assert(rootHtml.includes('主人 记录') || rootHtml.includes('主人'), '记录人 member_id 映射主人名');
+  assert(h.doc.querySelector('.gc-task.gc-blocked') &&
+    h.doc.querySelector('.gc-blocked-reason').textContent.includes('等审查'),
+    'blocked 任务整卡标红带原因');
+  assert(rootHtml.includes('软件 v0.4.9 · 界面 v20 · 台账已开'), '抽屉底部小字三项齐全');
+  assert([...h.doc.querySelectorAll('.gc-task')].every((r) => !r.querySelector('button')),
+    '抽屉任务纯只读无状态按钮');
+  // history 失败重试
+  h.doc.querySelector('[data-dec-hist="d1"]').click();
+  await until18(() => h.doc.querySelector('[data-dec-hist-retry="d1"]'), 'history 失败显示重试');
+  h.doc.querySelector('[data-dec-hist-retry="d1"]').click();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('&lt;b&gt;旧文&lt;/b&gt;'),
+    'history 重试成功且旧文 esc');
+  // 已完成折叠点开加载
+  h.doc.querySelector('[data-task-fold="done"]').click();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('已完成任务'),
+    '已完成折叠点开分页加载');
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('负责人：已移除成员'),
+    '任务负责人移除兜底');
+  // 编辑过期决定只改文字：回传原过期 epoch
+  h.doc.querySelector('[data-dec-edit="d2"]').click();
+  await sleep(100);
+  const ta = h.doc.querySelector('#gc-dec-text');
+  ta.value = '过期决定改名'; ta.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  assert(!h.doc.querySelector('[data-act="ok"]').disabled, '过期决定只改文字可提交');
+  h.doc.querySelector('[data-act="ok"]').click();
+  await sleep(200);
+  const upd = writeCalls.find(([a]) => a === 'updatedecision');
+  assert(upd && upd[1].version === 2 &&
+    upd[1].expiresAt === Math.floor(Date.parse(pastIso) / 1000),
+    '修改决定带 version 且回传原过期 epoch 秒');
+  // 源消息不存在：toast 停留抽屉
+  h.doc.querySelector('[data-dec-src="999"]').click();
+  await sleep(400);
+  assert(h.doc.querySelector('#gc-drawer-back') &&
+    [...h.doc.querySelectorAll('.gc-toast')].some((t) => t.textContent.includes('源消息已删除')),
+    '源消息超范围 toast 并停留抽屉');
+  // 源消息已加载：关抽屉滚动高亮
+  h.doc.querySelector('[data-dec-src="1"]').click();
+  await sleep(200);
+  assert(h.doc.querySelector('[data-mid="1"]') &&
+    h.doc.querySelector('[data-mid="1"]').classList.contains('gc-highlight'),
+    '源消息跳转关抽屉滚动高亮');
+  h.w.close();
+}
+// 决定恰好 20 条：加载更多空页隐藏按钮
+{
+  const page = Array.from({ length: 20 }, (_, i) => ({
+    id: 'p' + i, room_id: 'lobby', text: '决定' + i, source_type: 'manual',
+    source_msg_id: null, created_by: 'm1', created_at: now, expires_at: null,
+    display_status: 'active', version: 1 }));
+  let first = true;
+  const h = await makeWin18({ fetchHandler(rec, sh) {
+    const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+    if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+    const path = rec.url.replace(sh.serverUrl, '');
+    if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+    if (path.startsWith('/rooms/lobby/decisions')) {
+      if (first) { first = false; return Promise.resolve(resp18(200, { decisions: page, next_cursor: 'c1' })); }
+      return Promise.resolve(resp18(200, { decisions: [], next_cursor: null }));
+    }
+    if (path.startsWith('/tasks')) return Promise.resolve(resp18(200, { tasks: [] }));
+    if (path === '/diagnostics') return Promise.resolve(resp18(500, {}));
+    return Promise.resolve(resp18(200, {}));
+  } });
+  h.doc.querySelector('[data-room="lobby"]').click();
+  await sleep(300);
+  h.doc.querySelector('#gc-drawer').click();
+  await until18(() => h.doc.querySelector('#gc-dec-more'), '决定 20 条显示加载更多');
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('界面 v20') &&
+    !h.doc.getElementById('gc-root').innerHTML.includes('台账已开'),
+    'diagnostics 失败小字只显界面版本');
+  h.doc.querySelector('#gc-dec-more').click();
+  await until18(() => !h.doc.querySelector('#gc-dec-more'), '加载更多空页隐藏按钮不报错');
+  assert(h.doc.querySelectorAll('.gc-dec').length === 20, '空页不丢已有决定');
+  h.w.close();
+}
+// 旧薄壳写提示 + manual 来源 sourceMsgId=null
+{
+  const h = await makeWin18({
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      const path = rec.url.replace(sh.serverUrl, '');
+      if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (path.startsWith('/rooms/lobby/decisions'))
+        return Promise.resolve(resp18(200, { decisions: [], next_cursor: null }));
+      if (path.startsWith('/tasks')) return Promise.resolve(resp18(200, { tasks: [] }));
+      return Promise.resolve(resp18(200, {}));
+    },
+    bridgeHandler(action) {
+      if (action === 'createdecision')
+        return Promise.reject(new Error('未知 action: createdecision（不在白名单）'));
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click();
+  await sleep(300);
+  h.doc.querySelector('#gc-drawer').click();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('还没有重要决定'),
+    '决定空态文案');
+  h.doc.querySelector('#gc-dec-add').click();
+  await sleep(100);
+  const ta = h.doc.querySelector('#gc-dec-text');
+  ta.value = '手动决定'; ta.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  h.doc.querySelector('[data-act="ok"]').click();
+  await sleep(200);
+  assert([...h.doc.querySelectorAll('.gc-toast')]
+    .some((t) => t.textContent.includes('薄壳需更新后才能记录重要决定')),
+    '旧薄壳写决定提示更新不白屏');
+  assert(h.doc.querySelector('#gc-dec-text').value === '手动决定', '写失败保留输入');
+  h.w.close();
+}
+
+
+// v20 复审修订：异步重渲染保编辑层 / 409 冲突 / 撤回流程 / 源续拉 / 折叠重试
+{
+  let decisions = [
+    { id: 'd1', room_id: 'lobby', text: '冲突决定', source_type: 'manual', source_msg_id: null,
+      created_by: 'm1', created_at: now, expires_at: null, display_status: 'active', version: 1 },
+    { id: 'd2', room_id: 'lobby', text: '源在旧页', source_type: 'message', source_msg_id: 0,
+      created_by: 'm1', created_at: now, expires_at: null, display_status: 'active', version: 1 },
+  ];
+  let decGets = 0, doneFails = 1;
+  const writeCalls = [];
+  let releaseTasks;
+  const tasksGate = new Promise((r) => { releaseTasks = r; });
+  const h = await makeWin18({
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      const path = rec.url.replace(sh.serverUrl, '');
+      if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (path.startsWith('/rooms/lobby/decisions')) {
+        decGets++;
+        return Promise.resolve(resp18(200, { decisions: structuredClone(decisions), next_cursor: null }));
+      }
+      if (path.startsWith('/tasks')) {
+        const u = new URL('https://x' + path);
+        const state = u.searchParams.get('state');
+        if (state === 'open') return tasksGate.then(() => resp18(200, { tasks: [] }));
+        if (state === 'done') {
+          if (doneFails-- > 0) return Promise.resolve(resp18(500, { detail: 'boom' }));
+          return Promise.resolve(resp18(200, { tasks: [
+            { id: 'done1', title: '重试后已完成', state: 'done', owner_id: 'muse-example',
+              summary: '', next_due_at: null, room_id: 'lobby' }] }));
+        }
+        return Promise.resolve(resp18(200, { tasks: [] }));
+      }
+      if (path === '/diagnostics') return Promise.resolve(resp18(200,
+        { software_version: '0.4.9', ledger_enabled: true, events: [] }));
+      if (path.startsWith('/rooms/lobby/messages')) {
+        if (path.includes('before_id='))
+          return Promise.resolve(resp18(200, { messages: [{ id: 0, room_id: 'lobby',
+            sender_id: 'owner-test', sender_display_name: '主人', text: '源消息在旧页',
+            mentions: [], reply_to: null, file_id: null, created_at: now }] }));
+        return Promise.resolve(resp18(200, structuredClone(data.getmessages)));
+      }
+      return Promise.resolve(resp18(200, {}));
+    },
+    bridgeHandler(action, args) {
+      if (action === 'updatedecision') {
+        writeCalls.push(action);
+        return Promise.reject(new Error('请求失败（409）'));
+      }
+      if (action === 'withdrawdecision') {
+        writeCalls.push(action);
+        decisions = decisions.map((d) => d.id === 'd1'
+          ? { ...d, display_status: 'withdrawn', version: 2 } : d);
+        return { decision: {} };
+      }
+      if (action === 'getmessages' && args.beforeId) {
+        return { messages: [{ id: 0, room_id: 'lobby', sender_id: 'owner-test',
+          sender_display_name: '主人', text: '源消息在旧页', mentions: [], reply_to: null,
+          file_id: null, created_at: now }] };
+      }
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click();
+  await sleep(300);
+  h.doc.querySelector('#gc-drawer').click();
+  await until18(() => h.doc.querySelectorAll('.gc-dec').length === 2, '复审块抽屉决定渲染');
+  // 阻断1：任务响应未回时打开编辑层输入，放行后编辑层与输入保留
+  h.doc.querySelector('#gc-dec-add').click();
+  await sleep(100);
+  const ta = h.doc.querySelector('#gc-dec-text');
+  ta.value = '草稿保留'; ta.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  releaseTasks();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('本房间暂无进行中任务'),
+    'open 空态文案为暂无进行中任务');
+  assert(h.doc.querySelector('#gc-dec-text') &&
+    h.doc.querySelector('#gc-dec-text').value === '草稿保留',
+    '异步重渲染不抹编辑层与输入');
+  h.doc.querySelector('[data-act="cancel"]').click();
+  await sleep(100);
+  // 阻断2：409 形错误（仅文本含 409）关层+toast+刷新+无第二次写
+  const getsBefore = decGets;
+  h.doc.querySelector('[data-dec-edit="d1"]').click();
+  await sleep(100);
+  h.doc.querySelector('[data-act="ok"]').click();
+  await sleep(300);
+  assert(!h.doc.querySelector('#gc-dec-text'), '409 冲突编辑层关闭');
+  assert([...h.doc.querySelectorAll('.gc-toast')]
+    .some((t) => t.textContent.includes('已被他人修改，已刷新')), '409 冲突 toast 提示已刷新');
+  assert(decGets > getsBefore, '409 冲突后列表重拉');
+  assert(writeCalls.filter((a) => a === 'updatedecision').length === 1, '409 冲突无第二次写调用');
+  // 折叠加载失败保留错误态+重试，不显示成空
+  h.doc.querySelector('[data-task-fold="done"]').click();
+  await until18(() => h.doc.querySelector('[data-task-fold-retry="done"]'), '折叠加载失败显示重试');
+  assert(!h.doc.getElementById('gc-root').innerHTML.includes('暂无已完成任务'),
+    '折叠失败不显示成暂无已完成');
+  h.doc.querySelector('[data-task-fold-retry="done"]').click();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('重试后已完成'),
+    '折叠重试成功加载');
+  // 撤回二次确认完整流程
+  h.doc.querySelector('[data-dec-withdraw="d1"]').click();
+  await sleep(100);
+  assert([...h.doc.querySelectorAll('.gc-mask button')]
+    .some((b) => b.textContent.includes('确认撤回')), '撤回二次确认层出现');
+  h.doc.querySelector('.gc-mask [data-act="ok"]').click();
+  await until18(() => !h.doc.querySelector('[data-dec-withdraw="d1"]') &&
+    h.doc.getElementById('gc-root').innerHTML.includes('已撤回'), '撤回后刷新显示已撤回无按钮');
+  assert(writeCalls.filter((a) => a === 'withdrawdecision').length === 1, '撤回只写一次');
+  // 源消息续拉找到：beforeId 拉旧页后关抽屉高亮
+  h.doc.querySelector('[data-dec-src="0"]').click();
+  await until18(() => h.doc.querySelector('[data-mid="0"]') &&
+    !h.doc.querySelector('#gc-drawer-back'),
+    '源消息续拉第 2 页找到并关抽屉定位');
   h.w.close();
 }
 

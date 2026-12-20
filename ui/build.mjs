@@ -27,7 +27,8 @@ for (const a of ['addmember', 'removemember', 'transferadmin', 'clearconfig', 's
   const forbidden = ['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig',
     'saveexternalmodel', 'deleteexternalmodel', 'revokedirectsession', 'revokeidentitysessions',
     'createroom', 'putpersona', 'putroomsummary', 'getexternalmodels', 'saveexternalroom',
-    'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap'];
+    'getstatus', 'getcachedbootstrap', 'getdirectsession', 'cachebootstrap',
+    'createdecision', 'updatedecision', 'withdrawdecision'];
   for (const a of forbidden) {
     if (directActions.includes(a)) throw new Error(`直连映射含禁止 action: ${a}，构建拒绝`);
   }
