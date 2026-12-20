@@ -1022,6 +1022,14 @@
      拉聚合（后端 /bootstrap 或薄壳并行聚合）并写缓存。旧薄壳无此 action 时
      标记 noBootstrap 并回退 v1 的串行/并行旧链，保证新 bundle 配旧薄壳不白屏。 */
   function isUnknownAction(e) { return /白名单|未知|unknown|not.*allowed/i.test(errText(e)); }
+  /* 409 冲突识别：状态码字段或文本含 409/version conflict/版本冲突（薄壳契约
+     要求 Error message 保留后端状态码与 detail，见 SPEC/BRIDGE）。 */
+  function isVersionConflict(e) {
+    if (!e) return false;
+    var status = e.status || e.code || e.statusCode;
+    if (+status === 409) return true;
+    return /\b409\b|version conflict|版本冲突/i.test(errText(e));
+  }
   function applyBootstrap(d) {
     if (!d) return false;
     if (d.status) S.status = Object.assign({}, S.status || {}, d.status);
@@ -1478,6 +1486,7 @@
       decError: false, decLoadingMore: false, tasksOpen: null, tasksError: false,
       done: null, cancelled: null, doneOpen: false, cancelledOpen: false,
       doneEnd: false, cancelledEnd: false, doneLoading: false, cancelledLoading: false,
+      doneError: false, cancelledError: false,
       diag: null, history: {}, histState: {}, histOpen: {}, jumping: false };
     S.view = 'drawer'; stopPoll();
     renderDrawer();
@@ -1562,7 +1571,7 @@
     else if (drawer.tasksError) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载失败（直连不可用或接口异常）</div></div>' +
       '<button class="gc-btn ghost gc-smallbtn" id="gc-task-retry">重试</button></div>';
     else if (!drawer.tasksOpen.length && !drawer.done && !drawer.cancelled)
-      html += '<div class="gc-row"><div class="gc-sub">本房间暂无任务</div></div>';
+      html += '<div class="gc-row"><div class="gc-sub">本房间暂无进行中任务</div></div>';
     else html += drawer.tasksOpen.map(roomTaskRowHtml).join('');
     html += taskFoldHtml('done', '已完成') + taskFoldHtml('cancelled', '已取消');
     html += '</div>';
@@ -1571,7 +1580,11 @@
       ver = '软件 v' + drawer.diag.software_version + ' · ' + ver +
         ' · 台账' + (drawer.diag.ledger_enabled ? '已开' : '未开');
     html += '<div class="gc-ver">' + esc(ver) + '</div></div>';
+    /* 异步重渲染不得抹掉打开中的编辑层/确认层/toast：先摘下节点，
+       替换后再挂回（节点移动保留事件绑定与已输入内容）。 */
+    var masks = Array.prototype.slice.call(root.querySelectorAll('.gc-mask,.gc-toast'));
     root.innerHTML = html;
+    masks.forEach(function (m) { root.appendChild(m); });
     if (prevScroll) { var sc2 = root.querySelector('.gc-scroll'); if (sc2) sc2.scrollTop = prevScroll; }
     bindDrawer();
   }
@@ -1580,12 +1593,16 @@
     var list = state === 'done' ? drawer.done : drawer.cancelled;
     var loading = state === 'done' ? drawer.doneLoading : drawer.cancelledLoading;
     var end = state === 'done' ? drawer.doneEnd : drawer.cancelledEnd;
+    var foldError = state === 'done' ? drawer.doneError : drawer.cancelledError;
     var html = '<div class="gc-row" data-task-fold="' + state + '" style="cursor:pointer"><div class="gc-row-main">' +
       '<div>' + label + '</div></div><span style="color:#999;font-size:18px">' + (open ? '⌄' : '›') + '</span></div>';
     if (open) {
-      if (list === null || (loading && !list.length)) html += '<div class="gc-row"><div class="gc-sub">加载中…</div></div>';
-      else if (!list.length) html += '<div class="gc-row"><div class="gc-sub">暂无' + label + '任务</div></div>';
-      else html += list.map(roomTaskRowHtml).join('');
+      if (list === null || (loading && !(list && list.length))) html += '<div class="gc-row"><div class="gc-sub">加载中…</div></div>';
+      else if (!list.length && !foldError) html += '<div class="gc-row"><div class="gc-sub">暂无' + label + '任务</div></div>';
+      else if (list.length) html += list.map(roomTaskRowHtml).join('');
+      if (foldError && !loading)
+        html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载失败</div></div>' +
+          '<button class="gc-btn ghost gc-smallbtn" data-task-fold-retry="' + state + '">重试</button></div>';
       if (list && list.length && !end)
         html += '<button class="gc-btn block ghost" data-task-more="' + state + '"' +
           (loading ? ' disabled' : '') + '>加载更多</button>';
@@ -1674,6 +1691,9 @@
     root.querySelectorAll('[data-task-more]').forEach(function (b) {
       b.onclick = function () { loadTaskFoldPage(b.getAttribute('data-task-more'), seq); };
     });
+    root.querySelectorAll('[data-task-fold-retry]').forEach(function (b) {
+      b.onclick = function () { loadTaskFoldPage(b.getAttribute('data-task-fold-retry'), seq); };
+    });
   }
   function reloadDecisions(seq) {
     if (!drawerAlive(seq)) return;
@@ -1691,7 +1711,7 @@
   }
   function decisionWriteError(e, seq) {
     if (isUnknownAction(e)) toast('薄壳需更新后才能记录重要决定');
-    else if (e && (e.status === 409 || /version conflict/i.test(errText(e)))) {
+    else if (isVersionConflict(e)) {
       toast('已被他人修改，已刷新'); reloadDecisions(seq);
     } else toast(errText(e));
   }
@@ -1714,13 +1734,15 @@
     var openKey = state === 'done' ? 'doneOpen' : 'cancelledOpen';
     drawer[openKey] = !drawer[openKey];
     renderDrawer(true);
-    if (drawer[openKey] && drawer[state] === null) loadTaskFoldPage(state, seq);
+    if (drawer[openKey] && (drawer[state] === null ||
+        drawer[state === 'done' ? 'doneError' : 'cancelledError'])) loadTaskFoldPage(state, seq);
   }
   function loadTaskFoldPage(state, seq) {
     var loadKey = state === 'done' ? 'doneLoading' : 'cancelledLoading';
     var endKey = state === 'done' ? 'doneEnd' : 'cancelledEnd';
+    var errKey = state === 'done' ? 'doneError' : 'cancelledError';
     if (drawer[loadKey]) return;
-    drawer[loadKey] = true; renderDrawer(true);
+    drawer[loadKey] = true; drawer[errKey] = false; renderDrawer(true);
     var cursor = drawer[state] && drawer[state].length
       ? drawer[state][drawer[state].length - 1].id : null;
     loadRoomTasksPage(state, cursor).then(function (page) {
@@ -1730,7 +1752,8 @@
       drawer[loadKey] = false; renderDrawer(true);
     }).catch(function () {
       if (!drawerAlive(seq)) return;
-      drawer[loadKey] = false;
+      /* 失败保留错误态+重试入口，不把失败显示成空列表。 */
+      drawer[loadKey] = false; drawer[errKey] = true;
       if (drawer[state] === null) drawer[state] = [];
       toast('加载失败，请重试'); renderDrawer(true);
     });
@@ -1808,7 +1831,7 @@
         sh.close();
         if (opts.onDone) opts.onDone();
       }).catch(function (e) {
-        if (e && (e.status === 409 || /version conflict/i.test(errText(e)))) {
+        if (isVersionConflict(e)) {
           sh.close(); toast('已被他人修改，已刷新');
           if (opts.onConflict) opts.onConflict();
           return;

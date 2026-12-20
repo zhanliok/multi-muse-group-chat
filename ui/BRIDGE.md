@@ -63,7 +63,7 @@ bundle 持有通行证时**不经 bridge**、直接请求服务器对应端点�
 （本群已开启房间可见的外部模型：`[{id,display_name,enabled,room_ids,rooms}]`，
 薄壳须原样透传；@ 选择器按 `room_ids` 过滤，未开启房间不显示）。
 
-失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
+失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。**薄壳转发后端失败时，Error message 必须保留后端 HTTP 状态码与 detail**（如「请求失败（409）：version conflict」），bundle 据此识别 409 版本冲突等状态；只回泛化文案视为不合契约。
 
 数据加载 stale-while-revalidate（v2 起）：打开先 `getcachedbootstrap`
 秒显房间列表，后台 `getdirectsession`+`getstatus` 并行取证（不阻塞

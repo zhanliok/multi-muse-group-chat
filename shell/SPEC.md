@@ -85,7 +85,7 @@ createdecision updatedecision withdrawdecision
 | `updatedecision` | `{decisionId,text,expiresAt,version}` | `{decision}`；非敏感，签名转发 PUT `/decisions/{decisionId}`（全量替换+version 乐观锁，冲突 409），永不直连 |
 | `withdrawdecision` | `{decisionId,version}` | `{decision}`；非敏感，签名转发 POST `/decisions/{decisionId}/withdraw`，永不直连 |
 
-失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
+失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。**薄壳转发后端失败时，Error message 必须保留后端 HTTP 状态码与 detail**（如「请求失败（409）：version conflict」），bundle 据此识别 409 版本冲突等状态；只回泛化文案视为不合契约。
 薄壳后端转发时用主人私钥按后端签名协议签名（canonical string 五段，
 见 `../backend/README.md`）；请求可安全重试（消息靠 clientMsgId 去重、
 分片可重传、nonce 防重放）。

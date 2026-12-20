@@ -2311,6 +2311,124 @@ async function openTasksPage(h) {
   h.w.close();
 }
 
+
+// v20 复审修订：异步重渲染保编辑层 / 409 冲突 / 撤回流程 / 源续拉 / 折叠重试
+{
+  let decisions = [
+    { id: 'd1', room_id: 'lobby', text: '冲突决定', source_type: 'manual', source_msg_id: null,
+      created_by: 'm1', created_at: now, expires_at: null, display_status: 'active', version: 1 },
+    { id: 'd2', room_id: 'lobby', text: '源在旧页', source_type: 'message', source_msg_id: 0,
+      created_by: 'm1', created_at: now, expires_at: null, display_status: 'active', version: 1 },
+  ];
+  let decGets = 0, doneFails = 1;
+  const writeCalls = [];
+  let releaseTasks;
+  const tasksGate = new Promise((r) => { releaseTasks = r; });
+  const h = await makeWin18({
+    fetchHandler(rec, sh) {
+      const token = (rec.headers.Authorization || '').replace(/^Bearer /, '');
+      if (!sh.validTokens.has(token)) return Promise.resolve(resp18(401, {}));
+      const path = rec.url.replace(sh.serverUrl, '');
+      if (path === '/bootstrap') return Promise.resolve(resp18(200, structuredClone(data.getbootstrap)));
+      if (path.startsWith('/rooms/lobby/decisions')) {
+        decGets++;
+        return Promise.resolve(resp18(200, { decisions: structuredClone(decisions), next_cursor: null }));
+      }
+      if (path.startsWith('/tasks')) {
+        const u = new URL('https://x' + path);
+        const state = u.searchParams.get('state');
+        if (state === 'open') return tasksGate.then(() => resp18(200, { tasks: [] }));
+        if (state === 'done') {
+          if (doneFails-- > 0) return Promise.resolve(resp18(500, { detail: 'boom' }));
+          return Promise.resolve(resp18(200, { tasks: [
+            { id: 'done1', title: '重试后已完成', state: 'done', owner_id: 'muse-example',
+              summary: '', next_due_at: null, room_id: 'lobby' }] }));
+        }
+        return Promise.resolve(resp18(200, { tasks: [] }));
+      }
+      if (path === '/diagnostics') return Promise.resolve(resp18(200,
+        { software_version: '0.4.9', ledger_enabled: true, events: [] }));
+      if (path.startsWith('/rooms/lobby/messages')) {
+        if (path.includes('before_id='))
+          return Promise.resolve(resp18(200, { messages: [{ id: 0, room_id: 'lobby',
+            sender_id: 'owner-test', sender_display_name: '主人', text: '源消息在旧页',
+            mentions: [], reply_to: null, file_id: null, created_at: now }] }));
+        return Promise.resolve(resp18(200, structuredClone(data.getmessages)));
+      }
+      return Promise.resolve(resp18(200, {}));
+    },
+    bridgeHandler(action, args) {
+      if (action === 'updatedecision') {
+        writeCalls.push(action);
+        return Promise.reject(new Error('请求失败（409）'));
+      }
+      if (action === 'withdrawdecision') {
+        writeCalls.push(action);
+        decisions = decisions.map((d) => d.id === 'd1'
+          ? { ...d, display_status: 'withdrawn', version: 2 } : d);
+        return { decision: {} };
+      }
+      if (action === 'getmessages' && args.beforeId) {
+        return { messages: [{ id: 0, room_id: 'lobby', sender_id: 'owner-test',
+          sender_display_name: '主人', text: '源消息在旧页', mentions: [], reply_to: null,
+          file_id: null, created_at: now }] };
+      }
+      return undefined;
+    },
+  });
+  h.doc.querySelector('[data-room="lobby"]').click();
+  await sleep(300);
+  h.doc.querySelector('#gc-drawer').click();
+  await until18(() => h.doc.querySelectorAll('.gc-dec').length === 2, '复审块抽屉决定渲染');
+  // 阻断1：任务响应未回时打开编辑层输入，放行后编辑层与输入保留
+  h.doc.querySelector('#gc-dec-add').click();
+  await sleep(100);
+  const ta = h.doc.querySelector('#gc-dec-text');
+  ta.value = '草稿保留'; ta.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  releaseTasks();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('本房间暂无进行中任务'),
+    'open 空态文案为暂无进行中任务');
+  assert(h.doc.querySelector('#gc-dec-text') &&
+    h.doc.querySelector('#gc-dec-text').value === '草稿保留',
+    '异步重渲染不抹编辑层与输入');
+  h.doc.querySelector('[data-act="cancel"]').click();
+  await sleep(100);
+  // 阻断2：409 形错误（仅文本含 409）关层+toast+刷新+无第二次写
+  const getsBefore = decGets;
+  h.doc.querySelector('[data-dec-edit="d1"]').click();
+  await sleep(100);
+  h.doc.querySelector('[data-act="ok"]').click();
+  await sleep(300);
+  assert(!h.doc.querySelector('#gc-dec-text'), '409 冲突编辑层关闭');
+  assert([...h.doc.querySelectorAll('.gc-toast')]
+    .some((t) => t.textContent.includes('已被他人修改，已刷新')), '409 冲突 toast 提示已刷新');
+  assert(decGets > getsBefore, '409 冲突后列表重拉');
+  assert(writeCalls.filter((a) => a === 'updatedecision').length === 1, '409 冲突无第二次写调用');
+  // 折叠加载失败保留错误态+重试，不显示成空
+  h.doc.querySelector('[data-task-fold="done"]').click();
+  await until18(() => h.doc.querySelector('[data-task-fold-retry="done"]'), '折叠加载失败显示重试');
+  assert(!h.doc.getElementById('gc-root').innerHTML.includes('暂无已完成任务'),
+    '折叠失败不显示成暂无已完成');
+  h.doc.querySelector('[data-task-fold-retry="done"]').click();
+  await until18(() => h.doc.getElementById('gc-root').innerHTML.includes('重试后已完成'),
+    '折叠重试成功加载');
+  // 撤回二次确认完整流程
+  h.doc.querySelector('[data-dec-withdraw="d1"]').click();
+  await sleep(100);
+  assert([...h.doc.querySelectorAll('.gc-mask button')]
+    .some((b) => b.textContent.includes('确认撤回')), '撤回二次确认层出现');
+  h.doc.querySelector('.gc-mask [data-act="ok"]').click();
+  await until18(() => !h.doc.querySelector('[data-dec-withdraw="d1"]') &&
+    h.doc.getElementById('gc-root').innerHTML.includes('已撤回'), '撤回后刷新显示已撤回无按钮');
+  assert(writeCalls.filter((a) => a === 'withdrawdecision').length === 1, '撤回只写一次');
+  // 源消息续拉找到：beforeId 拉旧页后关抽屉高亮
+  h.doc.querySelector('[data-dec-src="0"]').click();
+  await until18(() => h.doc.querySelector('[data-mid="0"]') &&
+    !h.doc.querySelector('#gc-drawer-back'),
+    '源消息续拉第 2 页找到并关抽屉定位');
+  h.w.close();
+}
+
 console.log('冒烟渲染全部通过 ✅（mock 数据，未连正式群）');
 window.close();
 process.exit(0);
