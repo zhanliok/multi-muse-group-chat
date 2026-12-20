@@ -1,6 +1,6 @@
 # 薄壳 ↔ 界面 bundle 契约（BRIDGE）
 
-界面 bundle（`dist/bundle.js`，当前 v18）由薄壳空间从服务器拉取、验签后注入页面运行。
+界面 bundle（`dist/bundle.js`，当前 v20）由薄壳空间从服务器拉取、验签后注入页面运行。
 bundle 不持有主人私钥；日常操作凭薄壳签发的**直连通行证**直连群聊服务器
 （方案 `docs/direct-session-plan-v2.md` §3 白名单），敏感/管理员操作仍经
 薄壳 bridge 走空间 action 签名。通行证只放 bundle 内存变量，不写
@@ -55,6 +55,9 @@ bundle 持有通行证时**不经 bridge**、直接请求服务器对应端点�
 | `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员；开关/范围变更服务端在房间发告知；**永不直连**） |
 | `getdirectsession` | `{}` 或 `{force:true, staleToken}` | `{token, expiresAt, serverUrl, identityId}`；薄壳用私钥签名调 `POST /auth/session` 签发/返回缓存通行证（见「直连分类」force 语义）；旧薄壳无此 action 时 bundle 整会话 bridge |
 | `cachebootstrap` | `{bootstrap}` | 任意；bundle 直连拉到 bootstrap 后写回空间缓存（节流见下），薄壳校验形状与大小后只存不解析 |
+| `createdecision` | `{roomId,text,sourceType,sourceMsgId,expiresAt}` | `{decision}`；非敏感、**永不直连**，薄壳签名转发 `POST /rooms/{roomId}/decisions`，键名转换在薄壳层完成（`sourceType→source_type`、`sourceMsgId→source_msg_id`、`expiresAt→expires_at`，epoch 秒或 null）；`sourceType=manual` 时 `source_msg_id` 必须传 null 或省略（带值后端 422），`message` 时为源消息 id。旧薄壳无此 action 时 bundle toast「薄壳需更新后才能记录重要决定」 |
+| `updatedecision` | `{decisionId,text,expiresAt,version}` | `{decision}`；非敏感、**永不直连**，签名转发 `PUT /decisions/{decisionId}`（全量替换，`expiresAt` epoch 秒或 null，省略即清除过期；`version` 乐观锁，冲突后端 409） |
+| `withdrawdecision` | `{decisionId,version}` | `{decision}`；非敏感、**永不直连**，签名转发 `POST /decisions/{decisionId}/withdraw`（撤回终态，界面二次确认后调用） |
 
 `getbootstrap`/`getcachedbootstrap` 返回另含 `external_models`
 （本群已开启房间可见的外部模型：`[{id,display_name,enabled,room_ids,rooms}]`，
@@ -81,7 +84,8 @@ bridge；点进房间先用 `recent[room_id]` 缓存秒显消息，后台
   renameroom 的 settings 九键路、setautoreply、initupload、
   uploadchunk、completeupload、getfile、getfilemeta。映射表外
   action 一律 bridge；敏感与管理员 action（createroom、putpersona、
-  putroomsummary、getexternalmodels、saveexternalroom、renameroom 的
+  putroomsummary、getexternalmodels、saveexternalroom、createdecision、updatedecision、
+  withdrawdecision（重要决定写操作仅签名）、renameroom 的
   identity/真实 roomId 路及全部敏感 action）**永不直连**，即使持证人
   是管理员本人。构建脚本强制检查映射表不含禁止 action。
 - **取证与绑定**：启动后台 `getdirectsession`+`getstatus` 并行；
@@ -115,6 +119,11 @@ bridge；点进房间先用 `recent[room_id]` 缓存秒显消息，后台
   形状（含 rooms/members/settings 等顶层键）与大小（≤1MB，
   超限丢弃不报错），只存不解析业务。bridge 拉 bootstrap 时
   薄壳原写缓存路径不变，不重复写回。
+- **房间抽屉页读（v20）**：重要决定列表/history、本房间任务、
+  diagnostics 凭通行证直连 GET（`/rooms/{id}/decisions`、
+  `/decisions/{id}/history`、`/tasks?room_id=`、`/diagnostics`），
+  不新增 bridge 读 action；无证/失败抽屉空态+重试且不弃证（401
+  force 重取一次），聊天不受影响。决定写三 action 见上表，永远 bridge。
 - **连接复用与预热**：同 origin 请求走浏览器连接池复用；除
   Authorization 与 JSON 的 Content-Type 外不加自定义头（自定义头
   仅直传 `x-file-*`，分片二进制不设 Content-Type），预检由服务端

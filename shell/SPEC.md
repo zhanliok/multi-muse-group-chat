@@ -48,6 +48,7 @@ sendmessage markread getpersonas putpersona putroomsummary
 createroom renameroom setautoreply
 initupload uploadchunk completeupload getfile getfilemeta
 getexternalmodels saveexternalroom getdirectsession cachebootstrap
+createdecision updatedecision withdrawdecision
 ```
 
 每个 action 的 args 与期望返回形状见下表（与 `../ui/BRIDGE.md`
@@ -80,6 +81,9 @@ getexternalmodels saveexternalroom getdirectsession cachebootstrap
 | `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员，永不直连） |
 | `getdirectsession` | `{}` 或 `{force:true, staleToken}` | `{token,expiresAt,serverUrl,identityId}`；签发/缓存/force 语义见第 9 节 |
 | `cachebootstrap` | `{bootstrap}` | 任意；校验形状与大小后写 bootstrap 缓存（见 6.4/第 9 节） |
+| `createdecision` | `{roomId,text,sourceType,sourceMsgId,expiresAt}` | `{decision}`；非敏感，签名转发 POST `/rooms/{roomId}/decisions`；键名转换在薄壳层完成（source_type/source_msg_id/expires_at，epoch 秒或 null），manual 时 source_msg_id 传 null 或省略，永不直连 |
+| `updatedecision` | `{decisionId,text,expiresAt,version}` | `{decision}`；非敏感，签名转发 PUT `/decisions/{decisionId}`（全量替换+version 乐观锁，冲突 409），永不直连 |
+| `withdrawdecision` | `{decisionId,version}` | `{decision}`；非敏感，签名转发 POST `/decisions/{decisionId}/withdraw`，永不直连 |
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。
 薄壳后端转发时用主人私钥按后端签名协议签名（canonical string 五段，

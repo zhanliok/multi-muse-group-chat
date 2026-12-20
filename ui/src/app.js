@@ -1,12 +1,12 @@
-/* 多 Muse 群聊界面 bundle v19 — 由薄壳空间加载。
+/* 多 Muse 群聊界面 bundle v20 — 由薄壳空间加载。
    日常操作凭薄壳签发的通行证直连服务器（方案 docs/direct-session-plan-v2.md
    §3 白名单）；敏感/管理员操作只走 bridge.confirmSensitive / bridge 签名，
    本文件不直接调用敏感 action。通行证只放内存变量，不落盘、不进日志/toast。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。
-   v19：任务台账只读列表（项目设置入口，直连 GET /tasks，一期无 ack 按钮）。 */
+   v20：房间抽屉页（重要决定+本房间任务，读直连、写经薄壳三非敏感 action）。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 19;
+  var BUNDLE_VERSION = 20;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -653,6 +653,9 @@
       identityId: direct.identityId, disabled: direct.disabled }; },
     bootstrapFingerprint: bootstrapFingerprint, shouldCacheBootstrap: shouldCacheBootstrap,
     taskStateLabel: taskStateLabel, taskRowHtml: taskRowHtml,
+    codePointLen: codePointLen, isoToEpoch: isoToEpoch, isoToLocalInput: isoToLocalInput,
+    validateDecisionInput: validateDecisionInput, decisionCardHtml: decisionCardHtml,
+    roomTaskRowHtml: roomTaskRowHtml, memberDisplayName: memberDisplayName,
     parseRetryAfter: parseRetryAfter, callAction: call,
     cacheFile: cacheFile, dropCachedFile: dropCachedFile,
     fileCacheSize: function () { return fileCacheOrder.length; },
@@ -937,6 +940,16 @@
     '.gc-fileretry{border:0;border-radius:6px;background:rgba(0,0,0,.06);color:inherit;font-size:13px;padding:5px 12px;cursor:pointer;margin-top:4px}',
     '.gc-bubble.gc-pressing{user-select:none;-webkit-user-select:none}',
     '.gc-row.gc-switchrow{cursor:pointer;min-height:56px}',
+    '.gc-tag-grey{background:#eee;color:#888}',
+    '.gc-dec-text{font-size:15px;line-height:1.5;white-space:pre-wrap;word-break:break-word}',
+    '.gc-dec.withdrawn .gc-dec-text{text-decoration:line-through;color:#999}',
+    '.gc-dec-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}',
+    '.gc-smallbtn{padding:6px 12px;font-size:13px;min-height:36px}',
+    '.gc-linkbtn{border:0;background:none;padding:0;color:#576b95;font-size:13px;cursor:pointer}',
+    '.gc-hist{border-left:3px solid #ddd;padding:4px 10px;margin:8px 0}',
+    '.gc-task.gc-blocked{border:1px solid #fa5151;border-radius:8px;margin:8px 14px}',
+    '.gc-blocked-reason{color:#fa5151;font-size:14px;margin-top:3px;word-break:break-word}',
+    '.gc-msg.gc-highlight .gc-bubble{outline:2px solid #fa9d3b;outline-offset:2px}',
     '@media (prefers-color-scheme:dark){#gc-root{background:#111;color:#eee}.gc-bar,.gc-inputbar{background:#1c1c1c;border-color:#333}.gc-room,.gc-sec,.gc-bubble,.gc-sheet,.gc-input,.gc-textarea,.gc-inputrow textarea,.gc-replybar,.gc-attachbar,.gc-newbtn{background:#232323;color:#eee}.gc-room,.gc-row{border-color:#2c2c2c}.gc-input,.gc-textarea{border-color:#3a3a3a}.gc-pendingitem{background:#232323;color:#ccc}.gc-msg.me .gc-bubble{background:#2f6b3a}.gc-menuitem{color:#eee}.gc-btn.ghost{background:#333;color:#eee}.gc-selectbar{background:#1c1c1c;border-color:#333;color:#eee}.gc-quote{background:rgba(255,255,255,.08);color:#bbb;border-color:#555}.gc-sender,.gc-sub,.gc-sec-t{color:#999}.gc-toast{background:rgba(60,60,60,.95)}.gc-msgmenu{background:#2a2a2a}.gc-msgmenu button{color:#eee}.gc-menuitem:active{background:#333}}'
   ].join('\n');
   var styleEl = document.createElement('style'); styleEl.textContent = css; document.head.appendChild(styleEl);
@@ -1305,22 +1318,9 @@
       '</div></div>';
   }
   function loadTasks() {
-    var path = '/tasks?state=open&limit=50';
-    return ensureDirectSession().then(function (ok) {
-      if (!ok || !direct.token) return [];
-      var tokenUsed = direct.token;
-      return apiOnce('GET', path, { timeoutMs: 15000 }, tokenUsed)
-        .catch(function (e) {
-          if (!e || e.status !== 401) throw e;
-          if (direct.token && direct.token !== tokenUsed)
-            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
-          return refreshDirectSession(tokenUsed).then(function (refreshed) {
-            if (!refreshed || !direct.token) return { tasks: [] };
-            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
-          });
-        })
-        .then(function (res) { return arr(res, ['tasks']); });
-    }).catch(function () { return []; });
+    return directRead('/tasks?state=open&limit=50')
+      .then(function (res) { return arr(res, ['tasks']); })
+      .catch(function () { return []; });
   }
   var tasksSeq = 0;
   function renderTasks() {
@@ -1341,6 +1341,495 @@
         : '<div class="gc-empty">暂无进行中的任务</div>');
       bindBack();
     });
+  }
+
+  /* ---------- 房间抽屉页（轻量版第二步，bundle v20） ----------
+     重要决定 + 本房间任务，只看本房间。读走通行证直连（directRead，
+     不新增 bridge 读 action，失败空态+重试不弃证）；写经薄壳三非敏感
+     action 签名转发（createdecision/updatedecision/withdrawdecision，
+     永不直连）。打开才请求，关页不轮询，不进唤醒上下文。 */
+  function codePointLen(s) { return Array.from(String(s == null ? '' : s)).length; }
+  function isoToEpoch(iso) {
+    if (!iso) return null;
+    var t = Date.parse(iso);
+    return isFinite(t) ? Math.floor(t / 1000) : null;
+  }
+  function isoToLocalInput(iso) {
+    if (!iso) return '';
+    var d = new Date(iso); if (isNaN(d)) return '';
+    function p(n) { return ('0' + n).slice(-2); }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+      'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  /* 编辑校验（非阻断2/4）：trim 后空禁提交；>500 码点禁提交；过期时间
+     未改动（输入值与预填相同）回传原 ISO 转换值，哪怕已过去也放行；
+     新选/改动后的过去时间禁提交；清空=null。 */
+  function validateDecisionInput(text, expiresLocal, initialLocal, originalIso, nowMs) {
+    var t = String(text == null ? '' : text).trim();
+    if (!t) return { ok: false, error: '内容不能为空' };
+    if (codePointLen(t) > 500) return { ok: false, error: '超过 500 字，请删减' };
+    var expiresAt;
+    if (expiresLocal === initialLocal) expiresAt = isoToEpoch(originalIso);
+    else if (!expiresLocal) expiresAt = null;
+    else {
+      var ms = new Date(expiresLocal).getTime();
+      if (!isFinite(ms)) return { ok: false, error: '过期时间格式不对' };
+      if (ms <= (nowMs == null ? Date.now() : nowMs))
+        return { ok: false, error: '过期时间已过去，请改期或清空' };
+      expiresAt = Math.floor(ms / 1000);
+    }
+    return { ok: true, text: t, expiresAt: expiresAt };
+  }
+  function memberDisplayName(memberId) {
+    var mem = S.members.filter(function (m) { return m.id === memberId; })[0];
+    if (!mem) return '已移除成员';
+    var owner = arr(mem, ['identities']).filter(function (i) { return i.kind === 'owner'; })[0];
+    return (owner && (owner.display_name || owner.displayName || owner.name)) ||
+      mem.display_name || mem.displayName || mem.name || '已移除成员';
+  }
+  function myMemberId() {
+    var m = identityMap()[myId()];
+    return m ? m.memberId : null;
+  }
+  function canEditDecision(d) {
+    return d && d.display_status !== 'withdrawn' &&
+      (isAdmin() || (!!myMemberId() && d.created_by === myMemberId()));
+  }
+  /* 直连只读（decisions/history/tasks/diagnostics 共用）：401 force
+     重取一次再试；其余失败原样抛出给上层空态+重试，不弃证、不回退
+     bridge（读失败不拖累聊天通道，同 loadTasks 口径）。 */
+  function directRead(path) {
+    return ensureDirectSession().then(function (ok) {
+      if (!ok || !direct.token) throw new Error('直连不可用');
+      var tokenUsed = direct.token;
+      return apiOnce('GET', path, { timeoutMs: 15000 }, tokenUsed)
+        .catch(function (e) {
+          if (!e || e.status !== 401) throw e;
+          if (direct.token && direct.token !== tokenUsed)
+            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
+          return refreshDirectSession(tokenUsed).then(function (refreshed) {
+            if (!refreshed || !direct.token) throw e;
+            return apiOnce('GET', path, { timeoutMs: 15000 }, direct.token);
+          });
+        });
+    });
+  }
+  var drawer = null, drawerSeq = 0;
+  function drawerAlive(seq) {
+    return drawer && drawer.seq === seq && S.view === 'drawer' && drawer.roomId === S.roomId;
+  }
+  function decisionCardHtml(d) {
+    var st = d.display_status || 'active';
+    var tag = st === 'expired' ? '<span class="gc-tag gc-tag-grey">已过期</span>'
+      : st === 'withdrawn' ? '<span class="gc-tag gc-tag-grey">已撤回</span>' : '';
+    var src = d.source_type === 'message' && d.source_msg_id != null
+      ? '<button class="gc-linkbtn" data-dec-src="' + esc(d.source_msg_id) + '">源消息 ›</button>'
+      : '<span>手动记录</span>';
+    var hist = '';
+    if (drawer && drawer.histOpen[d.id]) {
+      var hs = drawer.histState[d.id];
+      if (hs === 'loading') hist = '<div class="gc-sub">修改记录加载中…</div>';
+      else if (hs === 'error') hist = '<div class="gc-sub">修改记录加载失败 <button class="gc-linkbtn" data-dec-hist-retry="' + esc(d.id) + '">重试</button></div>';
+      else {
+        var list = (drawer.history[d.id] || []);
+        hist = list.length ? list.map(function (h) {
+          return '<div class="gc-hist"><div class="gc-dec-text">' + esc(h.old_text) + '</div>' +
+            '<div class="gc-sub">' + esc(memberDisplayName(h.edited_by)) + ' · ' + esc(fmtTime(h.edited_at)) +
+            (h.old_expires_at ? ' · 原过期 ' + esc(fmtTime(h.old_expires_at)) : '') + '</div></div>';
+        }).join('') : '<div class="gc-sub">未修改过</div>';
+      }
+    }
+    return '<div class="gc-row gc-dec' + (st === 'withdrawn' ? ' withdrawn' : '') + '"><div class="gc-row-main">' +
+      '<div class="gc-dec-text">' + esc(d.text) + tag + '</div>' +
+      '<div class="gc-sub">' + src + ' · ' + esc(memberDisplayName(d.created_by)) + ' 记录 · ' +
+      esc(fmtTime(d.created_at)) + (d.expires_at ? ' · 过期 ' + esc(fmtTime(d.expires_at)) : '') + '</div>' +
+      hist +
+      '<div class="gc-dec-actions">' +
+      '<button class="gc-btn ghost gc-smallbtn" data-dec-hist="' + esc(d.id) + '">修改记录</button>' +
+      (canEditDecision(d)
+        ? '<button class="gc-btn ghost gc-smallbtn" data-dec-edit="' + esc(d.id) + '">修改</button>' +
+          '<button class="gc-btn ghost gc-smallbtn" data-dec-withdraw="' + esc(d.id) + '" style="color:#fa5151">撤回</button>'
+        : '') +
+      '</div></div></div>';
+  }
+  function roomTaskRowHtml(t) {
+    t = t || {};
+    var due = t.next_due_at || null;
+    var dueMs = due ? new Date(due).getTime() : NaN;
+    var overdue = isFinite(dueMs) && dueMs < Date.now();
+    var state = taskStateLabel(t.state);
+    var owner = t.owner_id ? (identityMap()[t.owner_id]
+      ? displayName(t.owner_id) : '已移除成员') : '';
+    return '<div class="gc-row gc-task' + (t.state === 'blocked' ? ' gc-blocked' : '') + '"><div class="gc-row-main">' +
+      '<div class="gc-task-title">' + esc(t.title || '未命名任务') +
+      (state ? '<span class="gc-tag">' + esc(state) + '</span>' : '') + '</div>' +
+      ((t.step_name || t.step) ? '<div class="gc-sub">步骤：' + esc(t.step_name || t.step) + '</div>' : '') +
+      (t.summary ? '<div class="gc-task-sum">' + esc(t.summary) + '</div>' : '') +
+      (t.state === 'blocked' ? '<div class="gc-blocked-reason">卡住：' +
+        esc(t.blocked_reason || '已卡住，原因未填') + '</div>' : '') +
+      (owner ? '<div class="gc-sub">负责人：' + esc(owner) + '</div>' : '') +
+      (due ? '<div class="gc-sub gc-task-due' + (overdue ? ' overdue' : '') + '">到期：' +
+        esc(fmtTime(due)) + (overdue ? '（已到期）' : '') + '</div>' : '') +
+      '</div></div>';
+  }
+  function openDrawer() {
+    if (!S.roomId) return;
+    drawer = { seq: ++drawerSeq, roomId: S.roomId, decisions: null, nextCursor: null,
+      decError: false, decLoadingMore: false, tasksOpen: null, tasksError: false,
+      done: null, cancelled: null, doneOpen: false, cancelledOpen: false,
+      doneEnd: false, cancelledEnd: false, doneLoading: false, cancelledLoading: false,
+      diag: null, history: {}, histState: {}, histOpen: {}, jumping: false };
+    S.view = 'drawer'; stopPoll();
+    renderDrawer();
+    loadDrawerData(drawer.seq);
+  }
+  function closeDrawerToChat(highlightId) {
+    drawerSeq++; /* 作废在途抽屉请求 */
+    renderRoomShell();
+    renderMessages(!highlightId);
+    if (highlightId) {
+      var el = root.querySelector('[data-mid="' + highlightId + '"]');
+      if (el) {
+        el.classList.add('gc-highlight');
+        if (el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+        setTimeout(function () { el.classList.remove('gc-highlight'); }, 2400);
+      }
+    }
+    startPoll('room:' + S.roomId, pollRoom);
+  }
+  function loadDrawerData(seq) {
+    var roomId = drawer.roomId;
+    directRead('/rooms/' + encodeURIComponent(roomId) + '/decisions?limit=20')
+      .then(function (res) {
+        if (!drawerAlive(seq)) return;
+        drawer.decisions = arr(res, ['decisions']);
+        drawer.nextCursor = res && res.next_cursor ? res.next_cursor : null;
+        drawer.decError = false; renderDrawer(true);
+      }).catch(function () {
+        if (!drawerAlive(seq)) return;
+        drawer.decisions = []; drawer.decError = true; renderDrawer(true);
+      });
+    loadRoomTasksAll(seq, 'open').then(function (tasks) {
+      if (!drawerAlive(seq)) return;
+      drawer.tasksOpen = tasks; drawer.tasksError = false; renderDrawer(true);
+    }).catch(function () {
+      if (!drawerAlive(seq)) return;
+      drawer.tasksOpen = []; drawer.tasksError = true; renderDrawer(true);
+    });
+    directRead('/diagnostics').then(function (res) {
+      if (!drawerAlive(seq)) return;
+      drawer.diag = res; renderDrawer(true);
+    }).catch(function () { /* 小字失败只显界面版本 */ });
+  }
+  /* 任务分页：游标=末条 id，limit 50，不足一页即到底（open 同样续拉，
+     非阻断1，防 >50 条静默截断埋掉 blocked）。 */
+  function loadRoomTasksPage(state, cursor) {
+    var path = '/tasks?room_id=' + encodeURIComponent(drawer.roomId) +
+      '&state=' + state + '&limit=50' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    return directRead(path).then(function (res) { return arr(res, ['tasks']); });
+  }
+  function loadRoomTasksAll(seq, state) {
+    var all = [];
+    function next(cursor) {
+      return loadRoomTasksPage(state, cursor).then(function (page) {
+        all = all.concat(page);
+        if (page.length === 50 && drawerAlive(seq))
+          return next(page[page.length - 1].id);
+        return all;
+      });
+    }
+    return next(null);
+  }
+  function renderDrawer(keepScroll) {
+    if (!drawer) return;
+    var prevScroll = 0;
+    if (keepScroll) { var sc = root.querySelector('.gc-scroll'); if (sc) prevScroll = sc.scrollTop; }
+    var room = roomById(drawer.roomId) || { name: '房间' };
+    var html = '<div class="gc-bar"><button class="gc-iconbtn" id="gc-drawer-back">‹</button><h1>' +
+      esc(room.name || '房间') + '</h1><span style="width:36px"></span></div><div class="gc-scroll">';
+    html += '<div class="gc-sec"><div class="gc-sec-t">重要决定</div>';
+    if (drawer.decisions === null) html += '<div class="gc-row"><div class="gc-sub">加载中…</div></div>';
+    else if (drawer.decError) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载失败（直连不可用或接口异常）</div></div>' +
+      '<button class="gc-btn ghost gc-smallbtn" id="gc-dec-retry">重试</button></div>';
+    else if (!drawer.decisions.length) html += '<div class="gc-row"><div class="gc-sub">还没有重要决定，长按消息可存</div></div>';
+    else html += drawer.decisions.map(decisionCardHtml).join('');
+    if (drawer.nextCursor && !drawer.decError)
+      html += '<button class="gc-btn block ghost" id="gc-dec-more"' +
+        (drawer.decLoadingMore ? ' disabled' : '') + '>加载更多</button>';
+    html += '<button class="gc-btn block" id="gc-dec-add">＋ 新增重要决定</button></div>';
+    html += '<div class="gc-sec"><div class="gc-sec-t">本房间任务</div>';
+    if (drawer.tasksOpen === null) html += '<div class="gc-row"><div class="gc-sub">加载中…</div></div>';
+    else if (drawer.tasksError) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">加载失败（直连不可用或接口异常）</div></div>' +
+      '<button class="gc-btn ghost gc-smallbtn" id="gc-task-retry">重试</button></div>';
+    else if (!drawer.tasksOpen.length && !drawer.done && !drawer.cancelled)
+      html += '<div class="gc-row"><div class="gc-sub">本房间暂无任务</div></div>';
+    else html += drawer.tasksOpen.map(roomTaskRowHtml).join('');
+    html += taskFoldHtml('done', '已完成') + taskFoldHtml('cancelled', '已取消');
+    html += '</div>';
+    var ver = '界面 v' + BUNDLE_VERSION;
+    if (drawer.diag && drawer.diag.software_version)
+      ver = '软件 v' + drawer.diag.software_version + ' · ' + ver +
+        ' · 台账' + (drawer.diag.ledger_enabled ? '已开' : '未开');
+    html += '<div class="gc-ver">' + esc(ver) + '</div></div>';
+    root.innerHTML = html;
+    if (prevScroll) { var sc2 = root.querySelector('.gc-scroll'); if (sc2) sc2.scrollTop = prevScroll; }
+    bindDrawer();
+  }
+  function taskFoldHtml(state, label) {
+    var open = state === 'done' ? drawer.doneOpen : drawer.cancelledOpen;
+    var list = state === 'done' ? drawer.done : drawer.cancelled;
+    var loading = state === 'done' ? drawer.doneLoading : drawer.cancelledLoading;
+    var end = state === 'done' ? drawer.doneEnd : drawer.cancelledEnd;
+    var html = '<div class="gc-row" data-task-fold="' + state + '" style="cursor:pointer"><div class="gc-row-main">' +
+      '<div>' + label + '</div></div><span style="color:#999;font-size:18px">' + (open ? '⌄' : '›') + '</span></div>';
+    if (open) {
+      if (list === null || (loading && !list.length)) html += '<div class="gc-row"><div class="gc-sub">加载中…</div></div>';
+      else if (!list.length) html += '<div class="gc-row"><div class="gc-sub">暂无' + label + '任务</div></div>';
+      else html += list.map(roomTaskRowHtml).join('');
+      if (list && list.length && !end)
+        html += '<button class="gc-btn block ghost" data-task-more="' + state + '"' +
+          (loading ? ' disabled' : '') + '>加载更多</button>';
+    }
+    return html;
+  }
+  function bindDrawer() {
+    var seq = drawer.seq;
+    root.querySelector('#gc-drawer-back').onclick = function () { closeDrawerToChat(null); };
+    var add = root.querySelector('#gc-dec-add');
+    if (add) add.onclick = function () {
+      decisionEditor({ title: '新增重要决定', initialText: '', initialExpiresIso: null,
+        onSubmit: function (v) {
+          return call('createdecision', { roomId: drawer.roomId, room_id: drawer.roomId,
+            text: v.text, sourceType: 'manual', source_type: 'manual',
+            sourceMsgId: null, source_msg_id: null,
+            expiresAt: v.expiresAt, expires_at: v.expiresAt });
+        },
+        onDone: function () { toast('已存为重要决定'); reloadDecisions(seq); } });
+    };
+    var more = root.querySelector('#gc-dec-more');
+    if (more) more.onclick = function () {
+      if (drawer.decLoadingMore || !drawer.nextCursor) return;
+      drawer.decLoadingMore = true; renderDrawer(true);
+      directRead('/rooms/' + encodeURIComponent(drawer.roomId) +
+        '/decisions?limit=20&cursor=' + encodeURIComponent(drawer.nextCursor))
+        .then(function (res) {
+          if (!drawerAlive(seq)) return;
+          var page = arr(res, ['decisions']);
+          drawer.decisions = drawer.decisions.concat(page);
+          /* 恰好 20 条的空页：隐藏按钮不报错 */
+          drawer.nextCursor = page.length && res.next_cursor ? res.next_cursor : null;
+          drawer.decLoadingMore = false; renderDrawer(true);
+        }).catch(function () {
+          if (!drawerAlive(seq)) return;
+          drawer.decLoadingMore = false; toast('加载失败，请重试'); renderDrawer(true);
+        });
+    };
+    var decRetry = root.querySelector('#gc-dec-retry');
+    if (decRetry) decRetry.onclick = function () {
+      drawer.decisions = null; drawer.decError = false; renderDrawer(true); loadDrawerData(seq);
+    };
+    var taskRetry = root.querySelector('#gc-task-retry');
+    if (taskRetry) taskRetry.onclick = function () {
+      drawer.tasksOpen = null; drawer.tasksError = false; renderDrawer(true); loadDrawerData(seq);
+    };
+    root.querySelectorAll('[data-dec-src]').forEach(function (b) {
+      b.onclick = function () { jumpToSourceMessage(+b.getAttribute('data-dec-src'), seq); };
+    });
+    root.querySelectorAll('[data-dec-hist]').forEach(function (b) {
+      b.onclick = function () { toggleHistory(b.getAttribute('data-dec-hist'), seq); };
+    });
+    root.querySelectorAll('[data-dec-hist-retry]').forEach(function (b) {
+      b.onclick = function () { toggleHistory(b.getAttribute('data-dec-hist-retry'), seq, true); };
+    });
+    root.querySelectorAll('[data-dec-edit]').forEach(function (b) {
+      b.onclick = function () {
+        var d = drawer.decisions.filter(function (x) { return x.id === b.getAttribute('data-dec-edit'); })[0];
+        if (!d) return;
+        decisionEditor({ title: '修改重要决定', initialText: d.text,
+          initialExpiresIso: d.expires_at || null,
+          onSubmit: function (v) {
+            return call('updatedecision', { decisionId: d.id, decision_id: d.id,
+              text: v.text, expiresAt: v.expiresAt, expires_at: v.expiresAt,
+              version: d.version });
+          },
+          onDone: function () { toast('已修改'); reloadDecisions(seq); },
+          onConflict: function () { reloadDecisions(seq); } });
+      };
+    });
+    root.querySelectorAll('[data-dec-withdraw]').forEach(function (b) {
+      b.onclick = function () {
+        var d = drawer.decisions.filter(function (x) { return x.id === b.getAttribute('data-dec-withdraw'); })[0];
+        if (!d) return;
+        confirmSheet('撤回这条重要决定？', '撤回后不能再修改，原文保留显示为已撤回。', '确认撤回')
+          .then(function (ok) {
+            if (!ok) return;
+            return call('withdrawdecision', { decisionId: d.id, decision_id: d.id, version: d.version })
+              .then(function () { toast('已撤回'); reloadDecisions(seq); });
+          }).catch(function (e) { decisionWriteError(e, seq); });
+      };
+    });
+    root.querySelectorAll('[data-task-fold]').forEach(function (el) {
+      el.onclick = function () { toggleTaskFold(el.getAttribute('data-task-fold'), seq); };
+    });
+    root.querySelectorAll('[data-task-more]').forEach(function (b) {
+      b.onclick = function () { loadTaskFoldPage(b.getAttribute('data-task-more'), seq); };
+    });
+  }
+  function reloadDecisions(seq) {
+    if (!drawerAlive(seq)) return;
+    directRead('/rooms/' + encodeURIComponent(drawer.roomId) + '/decisions?limit=20')
+      .then(function (res) {
+        if (!drawerAlive(seq)) return;
+        drawer.decisions = arr(res, ['decisions']);
+        drawer.nextCursor = res && res.next_cursor ? res.next_cursor : null;
+        drawer.decError = false; drawer.history = {}; drawer.histState = {}; drawer.histOpen = {};
+        renderDrawer(true);
+      }).catch(function () {
+        if (!drawerAlive(seq)) return;
+        drawer.decError = true; renderDrawer(true);
+      });
+  }
+  function decisionWriteError(e, seq) {
+    if (isUnknownAction(e)) toast('薄壳需更新后才能记录重要决定');
+    else if (e && (e.status === 409 || /version conflict/i.test(errText(e)))) {
+      toast('已被他人修改，已刷新'); reloadDecisions(seq);
+    } else toast(errText(e));
+  }
+  function toggleHistory(id, seq, retry) {
+    if (!retry && drawer.histOpen[id]) { drawer.histOpen[id] = false; renderDrawer(true); return; }
+    drawer.histOpen[id] = true;
+    if (drawer.history[id] && !retry) { renderDrawer(true); return; }
+    drawer.histState[id] = 'loading'; renderDrawer(true);
+    directRead('/decisions/' + encodeURIComponent(id) + '/history')
+      .then(function (res) {
+        if (!drawerAlive(seq)) return;
+        drawer.history[id] = arr(res, ['history']);
+        drawer.histState[id] = 'done'; renderDrawer(true);
+      }).catch(function () {
+        if (!drawerAlive(seq)) return;
+        drawer.histState[id] = 'error'; renderDrawer(true);
+      });
+  }
+  function toggleTaskFold(state, seq) {
+    var openKey = state === 'done' ? 'doneOpen' : 'cancelledOpen';
+    drawer[openKey] = !drawer[openKey];
+    renderDrawer(true);
+    if (drawer[openKey] && drawer[state] === null) loadTaskFoldPage(state, seq);
+  }
+  function loadTaskFoldPage(state, seq) {
+    var loadKey = state === 'done' ? 'doneLoading' : 'cancelledLoading';
+    var endKey = state === 'done' ? 'doneEnd' : 'cancelledEnd';
+    if (drawer[loadKey]) return;
+    drawer[loadKey] = true; renderDrawer(true);
+    var cursor = drawer[state] && drawer[state].length
+      ? drawer[state][drawer[state].length - 1].id : null;
+    loadRoomTasksPage(state, cursor).then(function (page) {
+      if (!drawerAlive(seq)) return;
+      drawer[state] = (drawer[state] || []).concat(page);
+      if (page.length < 50) drawer[endKey] = true;
+      drawer[loadKey] = false; renderDrawer(true);
+    }).catch(function () {
+      if (!drawerAlive(seq)) return;
+      drawer[loadKey] = false;
+      if (drawer[state] === null) drawer[state] = [];
+      toast('加载失败，请重试'); renderDrawer(true);
+    });
+  }
+  /* 源消息跳转（非阻断3）：已加载直接关抽屉滚动高亮；未加载 beforeId
+     续拉至多 5 页×50；防重复点击，seq 守卫（关抽屉/切房间后作废）。 */
+  function jumpToSourceMessage(mid, seq) {
+    if (drawer.jumping) return;
+    if (msgById(mid)) { closeDrawerToChat(mid); return; }
+    drawer.jumping = true;
+    var pages = 0;
+    function next() {
+      if (!drawerAlive(seq)) return;
+      if (msgById(mid)) { drawer.jumping = false; closeDrawerToChat(mid); return; }
+      if (pages >= 5 || !S.messages.length) {
+        drawer.jumping = false;
+        toast('源消息已删除或不在可达范围'); return;
+      }
+      pages++;
+      var first = S.messages[0].id;
+      call('getmessages', { roomId: drawer.roomId, room_id: drawer.roomId,
+        beforeId: first, before_id: first, limit: 50 }).then(function (r) {
+        if (!drawerAlive(seq)) return;
+        var older = arr(r, ['messages']).filter(function (m) { return m.id < first; });
+        if (!older.length) {
+          drawer.jumping = false;
+          toast('源消息已删除或不在可达范围'); return;
+        }
+        S.messages = sortMsgs(older.concat(S.messages));
+        next();
+      }).catch(function () {
+        if (!drawerAlive(seq)) return;
+        drawer.jumping = false;
+        toast('源消息已删除或不在可达范围');
+      });
+    }
+    next();
+  }
+  /* 决定编辑层：字数码点计数实时显示，提交防连点，失败不关层保留输入；
+     409 关层提示并刷新不覆盖；旧薄壳提示更新。 */
+  function decisionEditor(opts) {
+    var initialLocal = isoToLocalInput(opts.initialExpiresIso);
+    var sh = sheet('<h2>' + esc(opts.title) + '</h2>' +
+      '<div class="gc-field"><label>内容（最多 500 字）</label>' +
+      '<textarea class="gc-textarea" id="gc-dec-text" rows="4">' + esc(opts.initialText || '') + '</textarea>' +
+      '<div class="gc-sub" id="gc-dec-count" style="text-align:right"></div></div>' +
+      '<div class="gc-field"><label>过期时间（不填=长期有效）</label>' +
+      '<input class="gc-input" id="gc-dec-expires" type="datetime-local" value="' + esc(initialLocal) + '"></div>' +
+      '<div class="gc-sub" id="gc-dec-error" style="margin:0 16px;color:#fa5151"></div>' +
+      '<div style="display:flex;gap:10px;padding:12px 16px 0">' +
+      '<button class="gc-btn ghost" data-act="cancel" style="flex:1">取消</button>' +
+      '<button class="gc-btn" data-act="ok" style="flex:2">保存</button></div>');
+    var ta = sh.q('#gc-dec-text'), exp = sh.q('#gc-dec-expires'),
+      count = sh.q('#gc-dec-count'), err = sh.q('#gc-dec-error'),
+      okBtn = sh.q('[data-act=ok]');
+    function refresh() {
+      var n = codePointLen(ta.value);
+      count.textContent = n + ' / 500';
+      count.style.color = n > 500 ? '#fa5151' : '';
+      var v = validateDecisionInput(ta.value, exp.value, initialLocal, opts.initialExpiresIso);
+      okBtn.disabled = !v.ok;
+      err.textContent = v.ok ? '' : v.error;
+      return v;
+    }
+    ta.addEventListener('input', refresh);
+    exp.addEventListener('input', refresh);
+    exp.addEventListener('change', refresh);
+    refresh();
+    sh.q('[data-act=cancel]').onclick = function () { sh.close(); };
+    okBtn.onclick = function () {
+      var v = refresh();
+      if (!v.ok || okBtn.disabled) return;
+      okBtn.disabled = true; okBtn.textContent = '保存中…';
+      Promise.resolve(opts.onSubmit(v)).then(function () {
+        sh.close();
+        if (opts.onDone) opts.onDone();
+      }).catch(function (e) {
+        if (e && (e.status === 409 || /version conflict/i.test(errText(e)))) {
+          sh.close(); toast('已被他人修改，已刷新');
+          if (opts.onConflict) opts.onConflict();
+          return;
+        }
+        okBtn.disabled = false; okBtn.textContent = '保存';
+        if (isUnknownAction(e)) { toast('薄壳需更新后才能记录重要决定'); err.textContent = '薄壳需更新后才能记录重要决定'; }
+        else { toast(errText(e)); err.textContent = errText(e); }
+      });
+    };
+  }
+  function saveMessageAsDecision(m) {
+    var roomId = S.roomId;
+    decisionEditor({ title: '存为重要决定', initialText: m.text || '',
+      initialExpiresIso: null,
+      onSubmit: function (v) {
+        return call('createdecision', { roomId: roomId, room_id: roomId,
+          text: v.text, sourceType: 'message', source_type: 'message',
+          sourceMsgId: m.id, source_msg_id: m.id,
+          expiresAt: v.expiresAt, expires_at: v.expiresAt });
+      },
+      onDone: function () { toast('已存为重要决定'); } });
   }
 
   /* ---------- 外部模型（管理员配置） ---------- */
@@ -1693,6 +2182,7 @@
     var room = roomById(S.roomId) || { name: '房间' };
     root.innerHTML =
       '<div class="gc-bar"><button class="gc-iconbtn" id="gc-back">‹</button><h1>' + esc(room.name || '房间') + '</h1>' +
+      '<button class="gc-iconbtn" id="gc-drawer" title="重要决定与任务" aria-label="重要决定与任务">📌</button>' +
       '<button class="gc-iconbtn" id="gc-roomset" title="房间设置">⋯</button></div>' +
       '<div class="gc-chatwrap"><div class="gc-msgs" id="gc-msgs">' +
       (S.messages.length ? '' : '<div class="gc-skel" style="width:55%;height:44px;margin:14px 0"></div><div class="gc-skel" style="width:42%;height:44px;margin:14px 0 14px auto"></div><div class="gc-skel" style="width:62%;height:44px;margin:14px 0"></div>') +
@@ -1724,6 +2214,7 @@
     });
     root.querySelector('#gc-back').onclick = refreshHome;
     root.querySelector('#gc-roomset').onclick = renderRoomSettings;
+    root.querySelector('#gc-drawer').onclick = openDrawer;
     /* 键盘修复（方案 §6）：发送/@/附件三按钮 pointerdown preventDefault 保焦
        （防 textarea 失焦→键盘收起→输入栏位移→click 落空），动作仍走 click
        （保留滑出取消与键盘/辅助技术路径、防双发）。 */
@@ -2100,6 +2591,7 @@
     menu.innerHTML =
       (m.text ? '<button data-a="copy">复制</button>' : '') +
       '<button data-a="quote">引用回复</button>' +
+      (m.text ? '<button data-a="decision">存为重要决定</button>' : '') +
       '<button data-a="at">@' + esc(name) + '</button>' +
       (isAdmin() ? '<button data-a="select">多选</button><button class="danger" data-a="delete">删除</button>' : '');
     root.appendChild(bg); root.appendChild(menu);
@@ -2130,6 +2622,7 @@
       b.onclick = function () {
         var a = b.getAttribute('data-a'); close();
         if (a === 'copy') copyText(m.text || '');
+        else if (a === 'decision') saveMessageAsDecision(m);
         else if (a === 'quote') { S.replyTo = m; renderBars(); var ta = root.querySelector('#gc-text'); if (ta) ta.focus(); }
         else if (a === 'at') insertMention(m.sender_id, name);
         else if (a === 'delete') confirmDeleteMessages([mid]);
