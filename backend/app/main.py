@@ -91,6 +91,7 @@ ALLOWED_MIME = {
     "application/pdf", "text/plain", "text/markdown", "application/zip",
 }
 ORPHAN_FILE_TTL = 24 * 3600           # uncompleted / unreferenced file TTL
+SOFTWARE_VERSION = "0.4.8"            # bump at release; env override below
 
 
 def image_magic_matches(mime: str, head: bytes) -> bool:
@@ -1291,7 +1292,7 @@ def create_app(data_dir: str) -> FastAPI:
     @app.get("/tasks")
     async def list_tasks_route(request: Request, owner: str = "",
                                state: str = "", limit: int = 50,
-                               cursor: str = ""):
+                               cursor: str = "", room_id: str = ""):
         identity = await authenticate(request, allow_token=True)
         if identity["kind"] == "external_model":
             raise ApiError(403, "external identities cannot use tasks")
@@ -1309,6 +1310,9 @@ def create_app(data_dir: str) -> FastAPI:
         elif state:
             clauses.append("state = ?")
             params.append(state)
+        if room_id:
+            clauses.append("room_id = ?")
+            params.append(room_id)
         if cursor:
             clauses.append("id > ?")
             params.append(cursor)
@@ -1316,7 +1320,20 @@ def create_app(data_dir: str) -> FastAPI:
         rows = store.query(
             f"SELECT * FROM tasks{where} ORDER BY id LIMIT ?",
             (*params, limit))
-        return {"tasks": [task_ledger.task_dict(r) for r in rows],
+        tasks = []
+        for r in rows:
+            item = task_ledger.task_dict(r)
+            item["blocked_reason"] = None
+            if r["state"] == "blocked":
+                ev = store.query_one(
+                    "SELECT note FROM task_events WHERE task_id = ?"
+                    " AND to_state = 'blocked' ORDER BY seq DESC LIMIT 1",
+                    (r["id"],))
+                item["blocked_reason"] = (
+                    ev["note"] if ev and ev["note"]
+                    else "已卡住，原因未填")
+            tasks.append(item)
+        return {"tasks": tasks,
                 "ledger_enabled": task_ledger.ledger_enabled()}
 
     @app.get("/tasks/{task_id}/events")
@@ -1335,6 +1352,232 @@ def create_app(data_dir: str) -> FastAPI:
             "step": r["step"], "actor_id": r["actor_id"],
             "note": r["note"], "at": iso(r["at"]),
         } for r in rows]}
+
+
+    # ---- room decisions + diagnostics (plan lightweight v2) -------
+    def _reject_external(identity):
+        if identity["kind"] == "external_model":
+            raise ApiError(403, "external identities cannot use this")
+
+    def _decision_dict(r, now=None):
+        now = time.time() if now is None else now
+        expired = bool(r["expires_at"] and r["expires_at"] <= now)
+        return {
+            "id": r["id"], "room_id": r["room_id"], "text": r["text"],
+            "source_type": r["source_type"],
+            "source_msg_id": r["source_msg_id"],
+            "created_by": r["created_by"],
+            "created_at": iso(r["created_at"]),
+            "expires_at": iso(r["expires_at"]),
+            "status": r["status"], "expired": expired,
+            "display_status": ("withdrawn" if r["status"] == "withdrawn"
+                               else "expired" if expired else "active"),
+            "withdrawn_by": r["withdrawn_by"],
+            "withdrawn_at": iso(r["withdrawn_at"]),
+            "updated_at": iso(r["updated_at"]), "version": r["version"],
+        }
+
+    def _decision_body(request):
+        body = _task_body(request)
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ApiError(422, "text required")
+        if len(text) > 500:
+            raise ApiError(422, "text over 500 chars, split it")
+        # PUT is full-replace: omitting expires_at clears it (history
+        # keeps the old value). UI must send current expires_at when
+        # only editing text.
+        expires = body.get("expires_at")
+        if expires is not None and (isinstance(expires, bool)
+                                    or not isinstance(expires, (int, float))):
+            raise ApiError(422, "expires_at must be epoch seconds")
+        return body, text.strip(), expires
+
+    @app.get("/rooms/{room_id}/decisions")
+    async def list_decisions(request: Request, room_id: str,
+                             limit: int = 20, cursor: str = ""):
+        identity = await authenticate(request, allow_token=True)
+        _reject_external(identity)
+        get_room(room_id)
+        limit = max(1, min(limit, 20))
+        clauses, params = ["room_id = ?"], [room_id]
+        if cursor:
+            # Composite cursor matching ORDER BY created_at DESC, id DESC
+            # (id is random uuid hex, not time-ordered).
+            try:
+                cur_at, cur_id = cursor.rsplit(":", 1)
+                cur_at = float(cur_at)
+            except ValueError:
+                raise ApiError(422, "bad cursor")
+            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            params += [cur_at, cur_at, cur_id]
+        rows = store.query(
+            "SELECT * FROM room_decisions WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*params, limit))
+        next_cursor = None
+        if len(rows) == limit:
+            last = rows[-1]
+            next_cursor = f"{last['created_at']!r}:{last['id']}"
+        return {"decisions": [_decision_dict(r) for r in rows],
+                "next_cursor": next_cursor}
+
+    @app.post("/rooms/{room_id}/decisions", status_code=201)
+    async def create_decision(request: Request, room_id: str):
+        identity = await authenticate(request)  # signature only
+        _reject_external(identity)
+        get_room(room_id)
+        body, text, expires = _decision_body(request)
+        source_type = body.get("source_type")
+        source_msg_id = body.get("source_msg_id")
+        if source_type not in ("message", "manual"):
+            raise ApiError(422, "source_type required: message|manual")
+        if source_type == "manual" and source_msg_id is not None:
+            raise ApiError(422, "manual source takes no source_msg_id")
+        if source_type == "message":
+            if isinstance(source_msg_id, bool) or not isinstance(source_msg_id, int):
+                raise ApiError(422, "source_msg_id required")
+            msg = store.query_one(
+                "SELECT room_id FROM messages WHERE id = ?",
+                (source_msg_id,))
+            if msg is None or msg["room_id"] != room_id:
+                raise ApiError(422, "source message not in this room")
+        now = time.time()
+        did = new_id()
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                "INSERT INTO room_decisions (id, room_id, text,"
+                " source_type, source_msg_id, created_by, created_at,"
+                " expires_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (did, room_id, text, source_type, source_msg_id,
+                 identity["member_id"], now, expires, now))
+            conn.commit()
+        row = store.query_one(
+            "SELECT * FROM room_decisions WHERE id = ?", (did,))
+        return {"decision": _decision_dict(row, now)}
+
+    def _decision_write(identity, decision_id, body, apply_sql, params, now):
+        """Re-read + permission + withdrawn-terminal + version check and
+        history snapshot all inside store.lock; UPDATE carries version
+        and status conditions, rowcount 0 => 409 (no silent overwrite)."""
+        with store.lock:
+            conn = store.conn()
+            row = conn.execute(
+                "SELECT * FROM room_decisions WHERE id = ?",
+                (decision_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "decision not found")
+            if not (identity["member_id"] == row["created_by"]
+                    or (identity["is_admin"] and identity["kind"] == "owner")):
+                raise ApiError(403, "only creator member or admin may edit")
+            if row["status"] == "withdrawn":
+                raise ApiError(409, "decision already withdrawn")
+            if body.get("version") != row["version"]:
+                raise ApiError(409, "version conflict, refresh first")
+            conn.execute(
+                "INSERT INTO room_decision_history (decision_id,"
+                " old_text, old_expires_at, edited_by, edited_at)"
+                " VALUES (?,?,?,?,?)",
+                (decision_id, row["text"], row["expires_at"],
+                 identity["member_id"], now))
+            cur = conn.execute(
+                apply_sql + " WHERE id = ? AND version = ?"
+                " AND status != 'withdrawn'",
+                (*params, decision_id, row["version"]))
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise ApiError(409, "version conflict, refresh first")
+            conn.commit()
+        return store.query_one(
+            "SELECT * FROM room_decisions WHERE id = ?", (decision_id,))
+
+    @app.put("/decisions/{decision_id}")
+    async def update_decision(request: Request, decision_id: str):
+        identity = await authenticate(request)
+        _reject_external(identity)
+        body, text, expires = _decision_body(request)
+        now = time.time()
+        row = _decision_write(
+            identity, decision_id, body,
+            "UPDATE room_decisions SET text = ?, expires_at = ?,"
+            " updated_at = ?, version = version + 1",
+            (text, expires, now), now)
+        return {"decision": _decision_dict(row, now)}
+
+    @app.post("/decisions/{decision_id}/withdraw")
+    async def withdraw_decision(request: Request, decision_id: str):
+        identity = await authenticate(request)
+        _reject_external(identity)
+        body = _task_body(request)
+        now = time.time()
+        row = _decision_write(
+            identity, decision_id, body,
+            "UPDATE room_decisions SET status = 'withdrawn',"
+            " withdrawn_by = ?, withdrawn_at = ?, updated_at = ?,"
+            " version = version + 1",
+            (identity["member_id"], now, now), now)
+        return {"decision": _decision_dict(row, now)}
+
+    @app.get("/decisions/{decision_id}/history")
+    async def decision_history(request: Request, decision_id: str):
+        identity = await authenticate(request, allow_token=True)
+        _reject_external(identity)
+        if store.query_one("SELECT id FROM room_decisions WHERE id = ?",
+                           (decision_id,)) is None:
+            raise ApiError(404, "decision not found")
+        rows = store.query(
+            "SELECT * FROM room_decision_history WHERE decision_id = ?"
+            " ORDER BY id", (decision_id,))
+        return {"history": [{
+            "old_text": r["old_text"],
+            "old_expires_at": iso(r["old_expires_at"]),
+            "edited_by": r["edited_by"], "edited_at": iso(r["edited_at"]),
+        } for r in rows]}
+
+    @app.get("/diagnostics")
+    async def diagnostics(request: Request, error_code: str = "",
+                          task_id: str = ""):
+        """Whitelist-only diagnostic data (plan lightweight v2 §3):
+        versions, ledger switch, recent event type+time only.
+        audit_log detail/actor never leave the server; 7-day window
+        is read-time filtering, nothing is deleted."""
+        identity = await authenticate(request, allow_token=True)
+        _reject_external(identity)
+        since = time.time() - 7 * 24 * 3600
+        events = []
+        if task_id:
+            rows = store.query(
+                "SELECT kind, to_state, at FROM task_events"
+                " WHERE task_id = ? AND at >= ? ORDER BY at DESC"
+                " LIMIT 20", (task_id, since))
+            events = [{"type": r["kind"], "status": r["to_state"],
+                       "at": iso(r["at"])} for r in rows]
+        else:
+            if error_code:
+                rows = store.query(
+                    "SELECT action, created_at FROM audit_log"
+                    " WHERE created_at >= ? AND action LIKE ?"
+                    " ORDER BY created_at DESC LIMIT 20",
+                    (since, f"%{error_code}%"))
+            else:
+                rows = store.query(
+                    "SELECT action, created_at FROM audit_log"
+                    " WHERE created_at >= ? ORDER BY created_at DESC"
+                    " LIMIT 20", (since,))
+            events = [{"type": r["action"], "status": None,
+                       "at": iso(r["created_at"])} for r in rows]
+        return {
+            "software_version": os.environ.get(
+                "GROUP_CHAT_VERSION", SOFTWARE_VERSION),
+            # Bundle is admin-signed/distributed separately; backend
+            # only knows it if deployment sets BUNDLE_VERSION.
+            "bundle_version": os.environ.get("BUNDLE_VERSION"),
+            "rules_version": get_rules_version(store),
+            "ledger_enabled": task_ledger.ledger_enabled(),
+            "events": events,
+        }
 
     def run_task_scan(now=None):
         """Deterministic scan; also exposed for tests/ops."""

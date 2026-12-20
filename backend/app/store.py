@@ -295,6 +295,34 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 CREATE INDEX IF NOT EXISTS idx_task_events_task
     ON task_events(task_id, seq);
+CREATE TABLE IF NOT EXISTS room_decisions (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    text TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK (source_type IN ('message','manual')),
+    source_msg_id INTEGER,
+    created_by TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','withdrawn')),
+    withdrawn_by TEXT,
+    withdrawn_at REAL,
+    updated_at REAL NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_room_decisions_room
+    ON room_decisions(room_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS room_decision_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id TEXT NOT NULL REFERENCES room_decisions(id),
+    old_text TEXT NOT NULL,
+    old_expires_at REAL,
+    edited_by TEXT NOT NULL,
+    edited_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_decision_history_decision
+    ON room_decision_history(decision_id, id);
 CREATE TABLE IF NOT EXISTS external_model_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT,
