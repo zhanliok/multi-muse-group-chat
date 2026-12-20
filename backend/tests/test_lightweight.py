@@ -37,13 +37,26 @@ def env(tmp_path, monkeypatch):
     data_dir = str(tmp_path / "data")
     store = Store(data_dir)
     people = {}
-    for name, is_admin in (("admin", True), ("tech", False)):
+    for name, is_admin in (("admin", True), ("tech", False),
+                           ("other", False)):
         ok, mk = SigningKey.generate(), SigningKey.generate()
         m = create_member(store, name, bytes(ok.verify_key),
                           name + " muse", bytes(mk.verify_key),
                           is_admin=is_admin)
         people[name] = Identity(m["owner_id"], ok)
         people[name + "_muse"] = Identity(m["muse_id"], mk)
+    # external-model identity with a keypair (worst case: it can sign)
+    ek = SigningKey.generate()
+    ext_id = uuid.uuid4().hex
+    other_member = store.query_one(
+        "SELECT member_id FROM identities WHERE id = ?",
+        (people["other"].id,))["member_id"]
+    store.execute(
+        "INSERT INTO identities (id, member_id, kind, display_name,"
+        " public_key, is_admin, created_at)"
+        " VALUES (?, ?, 'external_model', 'ext', ?, 0, ?)",
+        (ext_id, other_member, bytes(ek.verify_key), time.time()))
+    people["external"] = Identity(ext_id, ek)
     app = create_app(data_dir)
     return {"client": TestClient(app), "data_dir": data_dir, **people}
 
@@ -142,3 +155,121 @@ def test_diagnostics_whitelist_and_window(env):
     # audit rows not deleted by the 7-day window
     rows = store.query("SELECT COUNT(*) AS n FROM audit_log")
     assert rows[0]["n"] >= 2
+
+
+def test_decisions_pagination_no_dup_no_miss(env):
+    ids = [make_decision(env, text=f"结论{i}")["id"] for i in range(25)]
+    seen, cursor = [], ""
+    for _ in range(5):
+        path = "/rooms/lobby/decisions?limit=20"
+        if cursor:
+            path += f"&cursor={cursor}"
+        body = signed(env, env["admin"], "GET", path).json()
+        seen += [d["id"] for d in body["decisions"]]
+        cursor = body["next_cursor"]
+        if not cursor:
+            break
+    assert sorted(seen) == sorted(ids) and len(seen) == len(set(seen)) == 25
+
+
+def test_withdrawn_is_terminal(env):
+    d = make_decision(env)
+    w = signed(env, env["tech"], "POST", f"/decisions/{d['id']}/withdraw",
+               {"version": d["version"]}).json()["decision"]
+    # edit after withdraw rejected, text unchanged
+    resp = signed(env, env["tech"], "PUT", f"/decisions/{d['id']}",
+                  {"text": "改", "version": w["version"]})
+    assert resp.status_code == 409
+    # repeat withdraw rejected, first withdrawer/time kept
+    resp = signed(env, env["admin"], "POST",
+                  f"/decisions/{d['id']}/withdraw",
+                  {"version": w["version"]})
+    assert resp.status_code == 409
+    got = signed(env, env["admin"], "GET",
+                 "/rooms/lobby/decisions").json()["decisions"][0]
+    assert got["withdrawn_by"] == w["withdrawn_by"]
+    assert got["withdrawn_at"] == w["withdrawn_at"]
+    assert got["text"] == "结论一"
+
+
+def test_external_and_permission_and_token_gates(env):
+    d = make_decision(env)
+    ext = env["external"]
+    assert signed(env, ext, "GET",
+                  "/rooms/lobby/decisions").status_code == 403
+    assert signed(env, ext, "POST", "/rooms/lobby/decisions",
+                  {"text": "x", "source_type": "manual"}).status_code == 403
+    assert signed(env, ext, "GET", "/diagnostics").status_code == 403
+    # non-creator non-admin cannot edit/withdraw
+    assert signed(env, env["other"], "PUT", f"/decisions/{d['id']}",
+                  {"text": "x", "version": d["version"]}).status_code == 403
+    assert signed(env, env["other"], "POST",
+                  f"/decisions/{d['id']}/withdraw",
+                  {"version": d["version"]}).status_code == 403
+    # write endpoints reject direct-session pass (signature only)
+    tok = signed(env, env["admin"], "POST", "/auth/session", {})
+    assert tok.status_code in (200, 201), tok.text
+    token = tok.json().get("token") or tok.json().get("session_token")
+    resp = env["client"].post(
+        "/rooms/lobby/decisions",
+        json={"text": "x", "source_type": "manual"},
+        headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 403
+
+
+def test_source_message_same_room_and_other_room(env):
+    store = Store(env["data_dir"])
+    store.execute(
+        "INSERT INTO rooms (id, name, created_at) VALUES ('r2','r2',?)",
+        (time.time(),))
+    cur = store.execute(
+        "INSERT INTO messages (room_id, sender_id, client_msg_id, text,"
+        " created_at) VALUES ('lobby', ?, 'm1', 'hi', ?)",
+        (env["tech"].id, time.time()))
+    mid = cur.lastrowid
+    resp = signed(env, env["tech"], "POST", "/rooms/lobby/decisions",
+                  {"text": "源结论", "source_type": "message",
+                   "source_msg_id": mid})
+    assert resp.status_code == 201, resp.text
+    resp = signed(env, env["tech"], "POST", "/rooms/r2/decisions",
+                  {"text": "跨房", "source_type": "message",
+                   "source_msg_id": mid})
+    assert resp.status_code == 422
+
+
+def test_expired_and_withdrawn_display_priority(env):
+    past = time.time() - 10
+    d = make_decision(env, expires_at=past)
+    got = signed(env, env["admin"], "GET",
+                 "/rooms/lobby/decisions").json()["decisions"][0]
+    assert got["expired"] is True and got["display_status"] == "expired"
+    signed(env, env["tech"], "POST", f"/decisions/{d['id']}/withdraw",
+           {"version": d["version"]})
+    got = signed(env, env["admin"], "GET",
+                 "/rooms/lobby/decisions").json()["decisions"][0]
+    assert got["display_status"] == "withdrawn"  # withdrawn wins
+
+
+def test_tasks_get_writes_no_messages(env):
+    store = Store(env["data_dir"])
+    before = store.query_one("SELECT COUNT(*) AS n FROM messages")["n"]
+    signed(env, env["admin"], "GET", "/tasks?room_id=lobby")
+    after = store.query_one("SELECT COUNT(*) AS n FROM messages")["n"]
+    assert after == before
+
+
+def test_diagnostics_branches_and_version(env):
+    store = Store(env["data_dir"])
+    now = time.time()
+    for i in range(30):  # matching event beyond first 20 by recency
+        store.execute(
+            "INSERT INTO audit_log (actor_identity_id, action, detail,"
+            " created_at) VALUES ('a', ?, 'x', ?)",
+            ("noise_event" if i else "target_error", now - i))
+    body = signed(env, env["admin"], "GET",
+                  "/diagnostics?error_code=target_error").json()
+    assert [e["type"] for e in body["events"]] == ["target_error"]
+    assert body["software_version"]  # real constant, not null
+    body = signed(env, env["admin"], "GET",
+                  "/diagnostics?task_id=nope").json()
+    assert body["events"] == []

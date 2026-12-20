@@ -91,6 +91,7 @@ ALLOWED_MIME = {
     "application/pdf", "text/plain", "text/markdown", "application/zip",
 }
 ORPHAN_FILE_TTL = 24 * 3600           # uncompleted / unreferenced file TTL
+SOFTWARE_VERSION = "0.4.8"            # bump at release; env override below
 
 
 def image_magic_matches(mime: str, head: bytes) -> bool:
@@ -1383,8 +1384,12 @@ def create_app(data_dir: str) -> FastAPI:
             raise ApiError(422, "text required")
         if len(text) > 500:
             raise ApiError(422, "text over 500 chars, split it")
+        # PUT is full-replace: omitting expires_at clears it (history
+        # keeps the old value). UI must send current expires_at when
+        # only editing text.
         expires = body.get("expires_at")
-        if expires is not None and not isinstance(expires, (int, float)):
+        if expires is not None and (isinstance(expires, bool)
+                                    or not isinstance(expires, (int, float))):
             raise ApiError(422, "expires_at must be epoch seconds")
         return body, text.strip(), expires
 
@@ -1397,14 +1402,26 @@ def create_app(data_dir: str) -> FastAPI:
         limit = max(1, min(limit, 20))
         clauses, params = ["room_id = ?"], [room_id]
         if cursor:
-            clauses.append("id < ?")
-            params.append(cursor)
+            # Composite cursor matching ORDER BY created_at DESC, id DESC
+            # (id is random uuid hex, not time-ordered).
+            try:
+                cur_at, cur_id = cursor.rsplit(":", 1)
+                cur_at = float(cur_at)
+            except ValueError:
+                raise ApiError(422, "bad cursor")
+            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            params += [cur_at, cur_at, cur_id]
         rows = store.query(
             "SELECT * FROM room_decisions WHERE "
             + " AND ".join(clauses)
             + " ORDER BY created_at DESC, id DESC LIMIT ?",
             (*params, limit))
-        return {"decisions": [_decision_dict(r) for r in rows]}
+        next_cursor = None
+        if len(rows) == limit:
+            last = rows[-1]
+            next_cursor = f"{last['created_at']!r}:{last['id']}"
+        return {"decisions": [_decision_dict(r) for r in rows],
+                "next_cursor": next_cursor}
 
     @app.post("/rooms/{room_id}/decisions", status_code=201)
     async def create_decision(request: Request, room_id: str):
@@ -1419,7 +1436,7 @@ def create_app(data_dir: str) -> FastAPI:
         if source_type == "manual" and source_msg_id is not None:
             raise ApiError(422, "manual source takes no source_msg_id")
         if source_type == "message":
-            if not isinstance(source_msg_id, int):
+            if isinstance(source_msg_id, bool) or not isinstance(source_msg_id, int):
                 raise ApiError(422, "source_msg_id required")
             msg = store.query_one(
                 "SELECT room_id FROM messages WHERE id = ?",
@@ -1441,17 +1458,40 @@ def create_app(data_dir: str) -> FastAPI:
             "SELECT * FROM room_decisions WHERE id = ?", (did,))
         return {"decision": _decision_dict(row, now)}
 
-    def _decision_for_write(identity, decision_id, body):
-        row = store.query_one(
+    def _decision_write(identity, decision_id, body, apply_sql, params, now):
+        """Re-read + permission + withdrawn-terminal + version check and
+        history snapshot all inside store.lock; UPDATE carries version
+        and status conditions, rowcount 0 => 409 (no silent overwrite)."""
+        with store.lock:
+            conn = store.conn()
+            row = conn.execute(
+                "SELECT * FROM room_decisions WHERE id = ?",
+                (decision_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "decision not found")
+            if not (identity["member_id"] == row["created_by"]
+                    or (identity["is_admin"] and identity["kind"] == "owner")):
+                raise ApiError(403, "only creator member or admin may edit")
+            if row["status"] == "withdrawn":
+                raise ApiError(409, "decision already withdrawn")
+            if body.get("version") != row["version"]:
+                raise ApiError(409, "version conflict, refresh first")
+            conn.execute(
+                "INSERT INTO room_decision_history (decision_id,"
+                " old_text, old_expires_at, edited_by, edited_at)"
+                " VALUES (?,?,?,?,?)",
+                (decision_id, row["text"], row["expires_at"],
+                 identity["member_id"], now))
+            cur = conn.execute(
+                apply_sql + " WHERE id = ? AND version = ?"
+                " AND status != 'withdrawn'",
+                (*params, decision_id, row["version"]))
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise ApiError(409, "version conflict, refresh first")
+            conn.commit()
+        return store.query_one(
             "SELECT * FROM room_decisions WHERE id = ?", (decision_id,))
-        if row is None:
-            raise ApiError(404, "decision not found")
-        if not (identity["member_id"] == row["created_by"]
-                or (identity["is_admin"] and identity["kind"] == "owner")):
-            raise ApiError(403, "only creator member or admin may edit")
-        if body.get("version") != row["version"]:
-            raise ApiError(409, "version conflict, refresh first")
-        return row
 
     @app.put("/decisions/{decision_id}")
     async def update_decision(request: Request, decision_id: str):
@@ -1459,22 +1499,11 @@ def create_app(data_dir: str) -> FastAPI:
         _reject_external(identity)
         body, text, expires = _decision_body(request)
         now = time.time()
-        row = _decision_for_write(identity, decision_id, body)
-        with store.lock:
-            conn = store.conn()
-            conn.execute(
-                "INSERT INTO room_decision_history (decision_id,"
-                " old_text, old_expires_at, edited_by, edited_at)"
-                " VALUES (?,?,?,?,?)",
-                (decision_id, row["text"], row["expires_at"],
-                 identity["member_id"], now))
-            conn.execute(
-                "UPDATE room_decisions SET text = ?, expires_at = ?,"
-                " updated_at = ?, version = version + 1 WHERE id = ?",
-                (text, expires, now, decision_id))
-            conn.commit()
-        row = store.query_one(
-            "SELECT * FROM room_decisions WHERE id = ?", (decision_id,))
+        row = _decision_write(
+            identity, decision_id, body,
+            "UPDATE room_decisions SET text = ?, expires_at = ?,"
+            " updated_at = ?, version = version + 1",
+            (text, expires, now), now)
         return {"decision": _decision_dict(row, now)}
 
     @app.post("/decisions/{decision_id}/withdraw")
@@ -1483,29 +1512,21 @@ def create_app(data_dir: str) -> FastAPI:
         _reject_external(identity)
         body = _task_body(request)
         now = time.time()
-        row = _decision_for_write(identity, decision_id, body)
-        with store.lock:
-            conn = store.conn()
-            conn.execute(
-                "INSERT INTO room_decision_history (decision_id,"
-                " old_text, old_expires_at, edited_by, edited_at)"
-                " VALUES (?,?,?,?,?)",
-                (decision_id, row["text"], row["expires_at"],
-                 identity["member_id"], now))
-            conn.execute(
-                "UPDATE room_decisions SET status = 'withdrawn',"
-                " withdrawn_by = ?, withdrawn_at = ?, updated_at = ?,"
-                " version = version + 1 WHERE id = ?",
-                (identity["member_id"], now, now, decision_id))
-            conn.commit()
-        row = store.query_one(
-            "SELECT * FROM room_decisions WHERE id = ?", (decision_id,))
+        row = _decision_write(
+            identity, decision_id, body,
+            "UPDATE room_decisions SET status = 'withdrawn',"
+            " withdrawn_by = ?, withdrawn_at = ?, updated_at = ?,"
+            " version = version + 1",
+            (identity["member_id"], now, now), now)
         return {"decision": _decision_dict(row, now)}
 
     @app.get("/decisions/{decision_id}/history")
     async def decision_history(request: Request, decision_id: str):
         identity = await authenticate(request, allow_token=True)
         _reject_external(identity)
+        if store.query_one("SELECT id FROM room_decisions WHERE id = ?",
+                           (decision_id,)) is None:
+            raise ApiError(404, "decision not found")
         rows = store.query(
             "SELECT * FROM room_decision_history WHERE decision_id = ?"
             " ORDER BY id", (decision_id,))
@@ -1534,19 +1555,24 @@ def create_app(data_dir: str) -> FastAPI:
             events = [{"type": r["kind"], "status": r["to_state"],
                        "at": iso(r["at"])} for r in rows]
         else:
-            rows = store.query(
-                "SELECT action, created_at FROM audit_log"
-                " WHERE created_at >= ? ORDER BY created_at DESC"
-                " LIMIT 100", (since,))
-            for r in rows:
-                if error_code and error_code not in r["action"]:
-                    continue
-                events.append({"type": r["action"], "status": None,
-                               "at": iso(r["created_at"])})
-                if len(events) >= 20:
-                    break
+            if error_code:
+                rows = store.query(
+                    "SELECT action, created_at FROM audit_log"
+                    " WHERE created_at >= ? AND action LIKE ?"
+                    " ORDER BY created_at DESC LIMIT 20",
+                    (since, f"%{error_code}%"))
+            else:
+                rows = store.query(
+                    "SELECT action, created_at FROM audit_log"
+                    " WHERE created_at >= ? ORDER BY created_at DESC"
+                    " LIMIT 20", (since,))
+            events = [{"type": r["action"], "status": None,
+                       "at": iso(r["created_at"])} for r in rows]
         return {
-            "software_version": os.environ.get("GROUP_CHAT_VERSION"),
+            "software_version": os.environ.get(
+                "GROUP_CHAT_VERSION", SOFTWARE_VERSION),
+            # Bundle is admin-signed/distributed separately; backend
+            # only knows it if deployment sets BUNDLE_VERSION.
             "bundle_version": os.environ.get("BUNDLE_VERSION"),
             "rules_version": get_rules_version(store),
             "ledger_enabled": task_ledger.ledger_enabled(),

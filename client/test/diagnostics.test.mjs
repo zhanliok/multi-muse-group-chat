@@ -25,3 +25,23 @@ test('pack caps at 8KB and 20 events', () => {
   const pack = buildPack({ events });
   assert.ok(Buffer.byteLength(pack) <= PACK_MAX_BYTES);
 });
+
+import { checkSendGate, packClientMsgId } from '../diagnostics.mjs';
+import { GUARDRAIL_VERSION } from '../rules.mjs';
+
+test('pack carries local guardrail version', () => {
+  const pack = buildPack({ software_version: '0.4.8', events: [] });
+  assert.ok(pack.includes(`"guardrail_version": ${GUARDRAIL_VERSION}`));
+});
+
+test('send gate: needs admin confirmation and preview file', () => {
+  assert.ok(checkSendGate(['--send', '--pack', 'p.txt']));
+  assert.ok(checkSendGate(['--send', '--admin-confirmed']));
+  assert.equal(checkSendGate(
+    ['--send', '--pack', 'p.txt', '--admin-confirmed']), null);
+});
+
+test('client_msg_id deterministic from content', () => {
+  assert.equal(packClientMsgId('abc'), packClientMsgId('abc'));
+  assert.notEqual(packClientMsgId('abc'), packClientMsgId('abd'));
+});
