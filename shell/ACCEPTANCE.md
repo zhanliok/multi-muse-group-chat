@@ -49,7 +49,7 @@
 - [ ] `window.__GC_BRIDGE__` 在 bundle 执行前已挂载，挂载点为 `#gc-root`。
 - [ ] `bridge.call` 只放行 SPEC 第 3 节白名单；白名单外 action 被拒绝。
 - [ ] 敏感 action（addmember/removemember/transferadmin/setconfig/
-      saveexternalmodel/deleteexternalmodel/
+      saveexternalmodel/deleteexternalmodel/probeexternalmodels/
       clearconfig）经 `call` 直接调用被拒绝。
 - [ ] 敏感操作弹出薄壳原生确认（非 bundle 渲染），展示标题与详情；
       点取消后不执行且 bundle 静默返回（resolve `{cancelled:true}`）。

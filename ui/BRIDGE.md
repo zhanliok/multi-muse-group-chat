@@ -51,7 +51,7 @@ bundle 持有通行证时**不经 bridge**、直接请求服务器对应端点�
 | `completeupload` | `{fileId}` | 任意（服务端校验哈希；**直连** `POST /files/{id}/complete`） |
 | `getfile` | `{fileId}` | `{dataUrl}` 或 `{base64,mime,name}` 或 `{url}`（**直连** `GET /files/{id}` fetch blob + objectURL，不经 bridge） |
 | `getfilemeta` | `{fileId}` | `{file_id,name,size,sha256,mime,status}`；上传者本人且 uploading 时另有 `received_chunks`、`chunk_size`（恢复补片用），其余情况两字段不出现，薄壳须透传（**直连** `GET /files/{id}/meta`） |
-| `getexternalmodels` | `{}` | `{external_models:[{id,display_name,enabled,base_url,endpoint,model_name,api_key_configured,rooms:{roomId:{enabled,persona,context_scope}},...限额}]}`（仅管理员；Key 永不回显，只给 `api_key_configured`；**永不直连**） |
+| `getexternalmodels` | `{}` | `{external_models:[{id,display_name,enabled,base_url,endpoint,model_name,description,api_key_configured,rooms:{roomId:{enabled,persona,context_scope}},...限额}]}`（仅管理员；Key 永不回显，只给 `api_key_configured`；**永不直连**） |
 | `saveexternalroom` | `{modelId,roomId,enabled,persona,contextScope}` | 任意（仅管理员；开关/范围变更服务端在房间发告知；**永不直连**） |
 | `getdirectsession` | `{}` 或 `{force:true, staleToken}` | `{token, expiresAt, serverUrl, identityId}`；薄壳用私钥签名调 `POST /auth/session` 签发/返回缓存通行证（见「直连分类」force 语义）；旧薄壳无此 action 时 bundle 整会话 bridge |
 | `cachebootstrap` | `{bootstrap}` | 任意；bundle 直连拉到 bootstrap 后写回空间缓存（节流见下），薄壳校验形状与大小后只存不解析 |
@@ -60,7 +60,7 @@ bundle 持有通行证时**不经 bridge**、直接请求服务器对应端点�
 | `withdrawdecision` | `{decisionId,version}` | `{decision}`；非敏感、**永不直连**，签名转发 `POST /decisions/{decisionId}/withdraw`（撤回终态，界面二次确认后调用） |
 
 `getbootstrap`/`getcachedbootstrap` 返回另含 `external_models`
-（本群已开启房间可见的外部模型：`[{id,display_name,enabled,room_ids,rooms}]`，
+（本群已开启房间可见的外部模型：`[{id,display_name,model_name,description,enabled,room_ids,rooms}]`，
 薄壳须原样透传；@ 选择器按 `room_ids` 过滤，未开启房间不显示）。
 
 失败时 reject 一个带 `message` 的 Error，bundle 会 toast 显示。**薄壳转发后端失败时，Error message 必须保留后端 HTTP 状态码与 detail**（如「请求失败（409）：version conflict」），bundle 据此识别 409 版本冲突等状态；只回泛化文案视为不合契约。
@@ -167,7 +167,8 @@ bridge；点进房间先用 `recent[room_id]` 缓存秒显消息，后台
 - `transferadmin`：args `{targetIdentityId,confirm:true}`
 - `setconfig`：args `{serverUrl,identityId,privateKey}`（privateKey 可空=不改）
 - `clearconfig`：args `{}`
-- `saveexternalmodel`：args `{modelId(空=新建),displayName,baseUrl,modelName,apiKey(空=不改),enabled,temperature,maxInputTokens,reservedOutputTokens,maxTokensParam,timeoutSeconds,globalConcurrency,hourlyLimit,dailyLimit,dailyTokenBudget}`；薄壳转发 `POST /admin/external-models`（新建）或 `PUT /admin/external-models/{modelId}`（编辑），apiKey 只经此通道、不得记录日志
+- `saveexternalmodel`：args `{modelId(空=新建),displayName,baseUrl,modelName,description?(可选,缺失=保留现值,空串=清空,薄壳缺失时不得转发该键),apiKey(空=不改),enabled,temperature,maxInputTokens,reservedOutputTokens,maxTokensParam,timeoutSeconds,globalConcurrency,hourlyLimit,dailyLimit,dailyTokenBudget}`；薄壳转发 `POST /admin/external-models`（新建）或 `PUT /admin/external-models/{modelId}`（编辑），apiKey 只经此通道、不得记录日志
+- `probeexternalmodels`：args `{baseUrl,apiKey?(本次填写) | modelId?(编辑用已存 Key),二者互斥,均缺=不带 Key}`；**敏感**（modelId 路径服务端解密已存 Key 发往 baseUrl，确认 detail 须写目标 host 与 Key 来源）；薄壳签名转发 `POST /admin/external-models/probe-models`，返回 `{models:[...],truncated}`，apiKey 不得记日志，永不直连。旧薄壳无此 action 时 bundle 提示更新、可先手动填写
 - `deleteexternalmodel`：args `{modelId}`；薄壳转发 `DELETE /admin/external-models/{modelId}`（软删，Key 销毁）
 - `revokedirectsession`：args `{}`；薄壳签名转发 `DELETE /auth/session` 吊销本人全部直连通行证并清本地缓存证。确认文案由 bundle 给出（作废泄露证、本机自动重签、非关闭直连）；成功后 bundle 立即 `getdirectsession` 重新取证保持直连，其他窗口靠 401 force 自动换证
 - `revokeidentitysessions`：args `{identityId}`；仅管理员（项目设置成员管理里对其他成员的「作废通行证」入口），薄壳签名转发 `DELETE /admin/identities/{identityId}/sessions` 吊销该成员全部直连通行证。确认文案由 bundle 给出（旧证立即失效、对方自动重签、非移除/非封禁）；对方旧证下次请求 401 后 force 自动换新证恢复直连。旧薄壳无此 action 时 bundle 提示薄壳需更新

@@ -102,7 +102,8 @@ bundle 绝不直接 `call` 以下 action（构建脚本强制检查，薄壳再�
 | `transferadmin` | `{targetIdentityId,confirm:true}` |
 | `setconfig` | `{serverUrl,identityId,privateKey}`（privateKey 可空=不改） |
 | `clearconfig` | `{}` |
-| `saveexternalmodel` | `{modelId,displayName,baseUrl,modelName,apiKey,enabled,...限额}`；转发 POST/PUT `/admin/external-models[/{id}]`，apiKey 不得记日志 |
+| `saveexternalmodel` | `{modelId,displayName,baseUrl,modelName,description?,apiKey,enabled,...限额}`；转发 POST/PUT `/admin/external-models[/{id}]`，apiKey 不得记日志；`description` 可选，缺失时不得转发该键（后端缺失=保留现值，显式空串=清空） |
+| `probeexternalmodels` | `{baseUrl,apiKey?\|modelId?}`（互斥，均缺=不带 Key）；签名转发 POST `/admin/external-models/probe-models` 返回 `{models,truncated}`，apiKey 不得记日志，永不直连；确认 detail 须写目标 host 与 Key 来源（已存/本次填写/不带） |
 | `deleteexternalmodel` | `{modelId}`；转发 DELETE `/admin/external-models/{id}` |
 | `revokedirectsession` | `{}`；签名转发 DELETE `/auth/session` 吊销本人全部通行证并清本地缓存证（见第 9 节） |
 | `revokeidentitysessions` | `{identityId}`；仅管理员，签名转发 DELETE `/admin/identities/{identityId}/sessions` 吊销该成员全部通行证（见第 9 节） |

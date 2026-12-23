@@ -52,8 +52,7 @@ def validate_model_display_name(name: str) -> str:
     return name
 
 
-def normalize_endpoint(base_url: str) -> tuple[str, str]:
-    """Return (full endpoint, hostname). Raises ExternalError(config)."""
+def _validated_base_parts(base_url: str):
     raw = (base_url or "").strip()
     parts = urlsplit(raw)
     if parts.scheme != "https":
@@ -69,13 +68,66 @@ def normalize_endpoint(base_url: str) -> tuple[str, str]:
         port = parts.port
     except ValueError:
         raise ExternalError("config", "接口地址端口不合法")
-    path = parts.path.rstrip("/")
-    if not path.endswith("/chat/completions"):
-        path = path + "/chat/completions"
     netloc = host if port is None else f"{host}:{port}"
     if ":" in host and not host.startswith("["):  # IPv6 literal
         netloc = f"[{host}]" + (f":{port}" if port else "")
+    return parts, host, netloc
+
+
+def normalize_endpoint(base_url: str) -> tuple[str, str]:
+    """Return (full endpoint, hostname). Raises ExternalError(config)."""
+    parts, host, netloc = _validated_base_parts(base_url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path = path + "/chat/completions"
     return f"https://{netloc}{path}", host
+
+
+def models_endpoint(base_url: str) -> tuple[str, str]:
+    """Derive the OpenAI-compatible /models endpoint from base_url,
+    same origin/path prefix (custom port / IPv6 preserved)."""
+    parts, host, netloc = _validated_base_parts(base_url)
+    path = parts.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    return f"https://{netloc}{path}/models", host
+
+
+MAX_PROBE_MODELS = 500
+
+
+def parse_model_list(data: bytes) -> tuple[list, bool]:
+    """Parse an OpenAI-compatible {data:[{id}]} body. Returns
+    (ids, truncated); ids are stripped, deduped in upstream order,
+    control-char / overlong ids dropped. Raises ExternalError(read)
+    for non-JSON / missing data / empty result."""
+    import json as _json
+    try:
+        payload = _json.loads((data or b"").decode("utf-8"))
+    except Exception:
+        raise ExternalError("read", "上游返回的不是 JSON，可手动填写模型名")
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise ExternalError("read", "上游返回缺少 data 列表，可手动填写模型名")
+    out, seen = [], set()
+    truncated = False
+    for item in items:
+        mid = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(mid, str):
+            continue
+        mid = mid.strip()
+        if not mid or len(mid) > 256 or mid in seen:
+            continue
+        if any(unicodedata.category(ch) == "Cc" for ch in mid):
+            continue
+        seen.add(mid)
+        if len(out) >= MAX_PROBE_MODELS:
+            truncated = True
+            break
+        out.append(mid)
+    if not out:
+        raise ExternalError("read", "上游模型列表为空，可手动填写模型名")
+    return out, truncated
 
 
 def estimate_tokens(text: str) -> int:
@@ -156,7 +208,15 @@ def resolve_public_ips(host: str, resolver=None) -> list[str]:
 def pinned_https_post(endpoint: str, ip: str, headers: dict,
                       body: bytes, timeout: float,
                       connect_timeout: float = 10.0):
-    """POST to a pre-validated IP; TLS SNI/cert check uses the hostname,
+    return pinned_https_request("POST", endpoint, ip, headers, body,
+                                timeout, connect_timeout)
+
+
+def pinned_https_request(method: str, endpoint: str, ip: str,
+                         headers: dict, body: bytes | None,
+                         timeout: float,
+                         connect_timeout: float = 10.0):
+    """Request to a pre-validated IP; TLS SNI/cert check uses the hostname,
     so DNS rebinding between validation and connect cannot redirect us.
     ``timeout`` is the remaining total budget for this attempt (connect
     + read); connecting (TCP+TLS) is capped separately at
@@ -187,9 +247,10 @@ def pinned_https_post(endpoint: str, ip: str, headers: dict,
         host_hdr = f"[{host}]" if ":" in host else host
         hdrs.setdefault("Host",
                         host_hdr if port == 443 else f"{host_hdr}:{port}")
-        hdrs["Content-Length"] = str(len(body))
+        if body is not None:
+            hdrs["Content-Length"] = str(len(body))
         hdrs["Connection"] = "close"
-        conn.request("POST", path, body=body, headers=hdrs)
+        conn.request(method, path, body=body, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
