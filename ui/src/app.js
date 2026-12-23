@@ -1,13 +1,14 @@
-/* 多 Muse 群聊界面 bundle v20 — 由薄壳空间加载。
+/* 多 Muse 群聊界面 bundle v21 — 由薄壳空间加载。
    日常操作凭薄壳签发的通行证直连服务器（方案 docs/direct-session-plan-v2.md
    §3 白名单）；敏感/管理员操作只走 bridge.confirmSensitive / bridge 签名，
    本文件不直接调用敏感 action。通行证只放内存变量，不落盘、不进日志/toast。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。
-   v20：房间抽屉页（重要决定+本房间任务，读直连、写经薄壳三非敏感 action）。 */
+   v20：房间抽屉页（重要决定+本房间任务，读直连、写经薄壳三非敏感 action）。
+   v21：外部模型配置增强（拉模型列表+介绍，probe 为敏感 action）。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 20;
-  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
+  var BUNDLE_VERSION = 21;
+  var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, probeexternalmodels: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
   var isAndroid = /Android/i.test(navigator.userAgent || '');
@@ -966,7 +967,7 @@
     mask.addEventListener('touchmove', function (e) { if (e.target === mask) e.preventDefault(); }, { passive: false });
     return { el: mask, close: close, q: function (s) { return mask.querySelector(s); }, qa: function (s) { return Array.prototype.slice.call(mask.querySelectorAll(s)); } };
   }
-  function formSheet(title, hint, fields, submitText) {
+  function formSheet(title, hint, fields, submitText, onMount) {
     return new Promise(function (resolve) {
       var html = '<h2>' + esc(title) + '</h2>' + (hint ? '<p class="hint">' + esc(hint) + '</p>' : '');
       fields.forEach(function (f) {
@@ -981,6 +982,7 @@
       });
       html += '<div style="display:flex;gap:10px;padding:12px 16px 0"><button class="gc-btn ghost" data-act="cancel" style="flex:1">取消</button><button class="gc-btn" data-act="ok" style="flex:2">' + esc(submitText || '确定') + '</button></div>';
       var sh = sheet(html);
+      if (onMount) onMount(sh);
       sh.q('[data-act=cancel]').onclick = function () { sh.close(); resolve(null); };
       sh.q('[data-act=ok]').onclick = function () {
         var out = {};
@@ -1872,12 +1874,93 @@
     else S.extAdmin.forEach(function (em) {
       html += '<div class="gc-row"><div class="gc-ava muse" style="width:40px;height:40px;font-size:16px">' + esc(String(em.display_name || '?').slice(0, 1)) + '</div>' +
         '<div class="gc-row-main"><div>' + esc(em.display_name) + '<span class="gc-tag">外部模型</span>' + (em.enabled ? '' : '<span class="gc-tag auto">已停用</span>') + '</div>' +
-        '<div class="gc-sub">' + esc(em.model_name || '') + ' · ' + esc(em.endpoint || '') + ' · Key ' + (em.api_key_configured ? '已配置' : '未配置') + '</div></div>' +
+        '<div class="gc-sub">' + esc(em.model_name || '') + ' · ' + esc(em.endpoint || '') + ' · Key ' + (em.api_key_configured ? '已配置' : '未配置') + '</div>' +
+        (em.description ? '<div class="gc-sub">' + esc(em.description) + '</div>' : '') + '</div>' +
         '<button class="gc-btn ghost" data-ext-edit="' + esc(em.id) + '">编辑</button>' +
         '<button class="gc-btn ghost" data-ext-del="' + esc(em.id) + '" style="color:#fa5151">删除</button></div>';
     });
     html += '<button class="gc-btn block" id="gc-ext-add">＋ 添加外部模型</button></div>';
     return html;
+  }
+  /* 拉模型列表（v21）：模型名输入框下加拉取按钮+过滤+下拉。
+     probe 是敏感 action：原生确认 detail 写目标 host 与 Key 来源，
+     取消不发请求；失败/旧薄壳保留手动填写，不清空已填内容；
+     base URL/Key 改动后旧列表失效。 */
+  function mountExtProbe(em, sh) {
+    var modelInput = sh.q('[data-k=modelName]');
+    if (!modelInput) return;
+    var wrap = document.createElement('div');
+    wrap.innerHTML =
+      '<div style="display:flex;gap:8px;margin-top:8px">' +
+      '<button type="button" class="gc-btn ghost" data-probe style="flex:1">拉取模型列表</button></div>' +
+      '<input class="gc-input" data-probe-filter placeholder="过滤已拉取的模型名" style="display:none;margin-top:8px">' +
+      '<select class="gc-input" data-probe-list style="display:none;margin-top:8px"></select>' +
+      '<div class="gc-sub" data-probe-hint style="margin-top:6px"></div>';
+    modelInput.parentNode.appendChild(wrap);
+    var btn = wrap.querySelector('[data-probe]');
+    var filter = wrap.querySelector('[data-probe-filter]');
+    var list = wrap.querySelector('[data-probe-list]');
+    var hint = wrap.querySelector('[data-probe-hint]');
+    var models = [];
+    function renderList() {
+      var kw = filter.value.trim().toLowerCase();
+      var shown = models.filter(function (m) {
+        return !kw || m.toLowerCase().indexOf(kw) >= 0;
+      });
+      list.innerHTML = '<option value="">选择模型（共 ' + models.length +
+        ' 个' + (kw ? '，过滤后 ' + shown.length + ' 个' : '') + '）</option>' +
+        shown.map(function (m) {
+          return '<option value="' + esc(m) + '">' + esc(m) + '</option>';
+        }).join('');
+      list.style.display = models.length ? '' : 'none';
+      filter.style.display = models.length ? '' : 'none';
+    }
+    function invalidate() {
+      if (!models.length) return;
+      models = []; renderList();
+      hint.textContent = '接口地址或 Key 已改动，旧列表已失效，可重新拉取或手动填写。';
+    }
+    ['baseUrl', 'apiKey'].forEach(function (k) {
+      var i = sh.q('[data-k=' + k + ']');
+      if (i) i.addEventListener('input', invalidate);
+    });
+    filter.addEventListener('input', renderList);
+    list.onchange = function () {
+      if (list.value) modelInput.value = list.value;
+    };
+    btn.onclick = function () {
+      var baseUrl = sh.q('[data-k=baseUrl]').value.trim();
+      var key = sh.q('[data-k=apiKey]').value.trim();
+      if (!baseUrl) { toast('先填接口地址 base URL'); return; }
+      var host = baseUrl;
+      try { host = new URL(baseUrl).host || baseUrl; } catch (e) {}
+      var keySource = key ? '本次填写的 Key'
+        : (em.id && em.api_key_configured ? '已存 Key' : '不带 Key');
+      var args = { baseUrl: baseUrl, base_url: baseUrl };
+      if (key) { args.apiKey = key; args.api_key = key; }
+      else if (em.id) { args.modelId = em.id; args.model_id = em.id; }
+      btn.disabled = true;
+      confirmSensitive('probeexternalmodels', '确认拉取模型列表',
+        '向 ' + host + ' 拉取模型列表？将使用' + keySource +
+        '。只拉模型名，不保存配置。',
+        'probeexternalmodels', args).then(function (r) {
+        btn.disabled = false;
+        if (!r || r.cancelled) return;
+        models = arr(r, ['models']).filter(function (m) {
+          return typeof m === 'string' && m;
+        });
+        renderList();
+        hint.textContent = models.length
+          ? ('已拉取 ' + models.length + ' 个模型，选中填入模型名，也可手改。' +
+             (r.truncated ? '列表已截断，可过滤或手动填写。' : ''))
+          : '没有拉到模型，可手动填写模型名。';
+      }).catch(function (e) {
+        btn.disabled = false;
+        toast(isUnknownAction(e)
+          ? '薄壳需更新后才能拉取，可先手动填写'
+          : errText(e));
+      });
+    };
   }
   function extModelForm(em) {
     em = em || {};
@@ -1885,7 +1968,8 @@
       '接口填 OpenAI 兼容 base URL（如 https://api.example.com/v1），保存后显示完整端点。Key 留空表示不改；提交后弹原生确认。', [
       { key: 'displayName', label: '显示名（全群唯一，不能含空格或 @）', value: em.display_name || '' },
       { key: 'baseUrl', label: '接口地址 base URL（仅 https）', value: em.base_url || '', placeholder: 'https://api.example.com/v1' },
-      { key: 'modelName', label: '模型名', value: em.model_name || '' },
+      { key: 'modelName', label: '模型名（可拉取列表选择，也可手动填写）', value: em.model_name || '' },
+      { key: 'description', label: '介绍（对全体成员可见，不要写 Key 等敏感信息；写擅长的任务类型）', value: em.description || '', multiline: true, rows: 3, placeholder: '如：擅长写代码和长文总结' },
       { key: 'apiKey', label: 'API Key', type: 'password', placeholder: em.api_key_configured ? '已配置，留空不改' : '填写 Key' },
       { key: 'enabled', label: '启用（全局）', checkbox: true, checked: em.id ? !!em.enabled : true },
       { key: 'temperature', label: 'temperature（0-2，留空不下发）', value: em.temperature == null ? '' : em.temperature },
@@ -1893,7 +1977,7 @@
       { key: 'reservedOutputTokens', label: '预留输出 token（256-8192）', value: em.reserved_output_tokens || 2048 },
       { key: 'timeoutSeconds', label: '单任务超时秒（10-180）', value: em.timeout_seconds || 90 },
       { key: 'dailyTokenBudget', label: '每日 token 预算（0=不限）', value: em.daily_token_budget == null ? 1000000 : em.daily_token_budget }
-    ], '下一步确认').then(function (v) {
+    ], '下一步确认', function (sh) { mountExtProbe(em, sh); }).then(function (v) {
       if (!v) return null;
       if (!v.displayName || !v.baseUrl || !v.modelName) { toast('显示名、接口地址、模型名都要填'); return null; }
       var args = {
@@ -1901,6 +1985,7 @@
         displayName: v.displayName, display_name: v.displayName,
         baseUrl: v.baseUrl, base_url: v.baseUrl,
         modelName: v.modelName, model_name: v.modelName,
+        description: v.description || '',
         apiKey: v.apiKey || null, api_key: v.apiKey || null,
         enabled: !!v.enabled,
         temperature: v.temperature === '' ? null : Number(v.temperature),
@@ -3630,7 +3715,10 @@
       if (!here.length) html += '<div class="gc-row"><div class="gc-row-main"><div class="gc-sub">本房间未开启外部模型</div></div></div>';
       here.forEach(function (em) {
         html += '<div class="gc-row"><div class="gc-row-main"><div>' + esc(em.display_name) +
-          '<span class="gc-tag">外部模型</span></div><div class="gc-sub">@ 时调用，只看文字，看不到图片和文件</div></div></div>';
+          '<span class="gc-tag">外部模型</span></div>' +
+          (em.model_name ? '<div class="gc-sub">' + esc(em.model_name) + '</div>' : '') +
+          (em.description ? '<div class="gc-sub">' + esc(em.description) + '</div>' : '') +
+          '<div class="gc-sub">@ 时调用，只看文字，看不到图片和文件</div></div></div>';
       });
     }
     return html + '</div>';

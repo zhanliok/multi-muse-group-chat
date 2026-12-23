@@ -42,7 +42,7 @@ data.getcachedbootstrap = { cached: true, cachedAt: now, status: data.getstatus,
   personas: { lobby: data.getpersonas.personas }, settings: { auto_reply: true, owner_mention_notify: true, muse_mention_notify: false, report_auto_reply: false, report_execution: true, report_redline: true, report_refusal: false, report_failure: true, daily_digest: false, archive: { count: 42, bytes: 12345, latest_at: now, reported_at: now, dir_label: '~/workspace/group-chat-archive' } }, server_time: now };
 data.getcachedbootstrap.external_models = [{ id: 'ext-1', kind: 'external_model', display_name: '外部甲', enabled: true, room_ids: ['lobby'], rooms: { lobby: { enabled: true, persona: '', context_scope: 'all' } } }];
 data.getbootstrap = { ...data.getcachedbootstrap, cached: false };
-data.getexternalmodels = { external_models: [{ id: 'ext-1', display_name: '外部甲', enabled: true, base_url: 'https://api.example.com/v1', endpoint: 'https://api.example.com/v1/chat/completions', model_name: 'mock-1', api_key_configured: true, rooms: { lobby: { enabled: true, persona: '', context_scope: 'all' } } }] };
+data.getexternalmodels = { external_models: [{ id: 'ext-1', display_name: '外部甲', enabled: true, base_url: 'https://api.example.com/v1', endpoint: 'https://api.example.com/v1/chat/completions', model_name: 'mock-1', description: '擅长写代码', api_key_configured: true, rooms: { lobby: { enabled: true, persona: '', context_scope: 'all' } } }] };
 
 const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="gc-root"></div></body></html>', {
 url: 'https://localhost/', runScripts: 'dangerously', pretendToBeVisual: true, userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
@@ -53,7 +53,7 @@ window.__GC_BRIDGE__ = {
 call(action, args) {
 calls.push(action); callArgs.push([action,args]);
 if (action==='renameroom' && String(args.roomId||'').startsWith('settings:')) { if (args.roomId==='settings:daily_digest') return new Promise((_,rej)=>setTimeout(()=>rej(new Error('mock 保存失败')),50)); return new Promise((r)=>setTimeout(()=>r({}),300)); }
-if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig', 'saveexternalmodel', 'deleteexternalmodel'].includes(action)) {
+if (['addmember', 'removemember', 'transferadmin', 'clearconfig', 'setconfig', 'saveexternalmodel', 'deleteexternalmodel', 'probeexternalmodels', 'revokedirectsession', 'revokeidentitysessions'].includes(action)) {
 return Promise.reject(new Error('敏感 action 被直接调用: ' + action));
 }
 if (action === 'getmessages' && args.afterId) return new Promise((r)=>setTimeout(()=>r({ messages: []}),400));
@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v20'), '首页显示界面版本 v20');
+assert(html.includes('界面 v21'), '首页显示界面版本 v21');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -149,7 +149,7 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 20, '__GC_BUNDLE_VERSION__ = 20');
+assert(window.__GC_BUNDLE_VERSION__ === 21, '__GC_BUNDLE_VERSION__ = 21');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -269,6 +269,25 @@ assert(html.includes('项目设置') && html.includes('管理员'), '项目设�
 await sleep(300); html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('外部模型（管理员配置）') && html.includes('外部甲') && html.includes('Key 已配置'), '项目设置显示外部模型配置（不回显 Key）');
 assert(calls.includes('getexternalmodels'), '项目设置拉外部模型配置');
+assert(html.includes('擅长写代码'), '管理员列表显示外部模型介绍');
+// 编辑表单：介绍字段 + 拉取按钮；probe 走敏感确认（detail 含 host 与已存 Key）
+window.document.querySelector('[data-ext-edit]').click();
+await sleep(150);
+html = window.document.getElementById('gc-root').innerHTML;
+assert(html.includes('拉取模型列表') && html.includes('对全体成员可见'), '编辑表单有拉取按钮与介绍警告');
+assert(window.document.querySelector('[data-k=description]').value === '擅长写代码', '介绍回填编辑表单');
+const sensBefore = sensitiveCalls.length;
+window.document.querySelector('[data-probe]').click();
+await sleep(150);
+assert(sensitiveCalls.length === sensBefore + 1 &&
+  sensitiveCalls[sensBefore].action === 'probeexternalmodels' &&
+  sensitiveCalls[sensBefore].detail.includes('api.example.com') &&
+  sensitiveCalls[sensBefore].detail.includes('已存 Key') &&
+  sensitiveCalls[sensBefore].args.model_id === 'ext-1' &&
+  !sensitiveCalls[sensBefore].args.api_key,
+  'probe 敏感确认 detail 含 host+Key 来源，编辑用已存 Key 不带明文');
+window.document.querySelector('[data-act=cancel]').click();
+await sleep(100);
 assert(html.includes('提醒设置') && !html.includes('@我时私下提醒'), '项目设置只留提醒设置跳转行');
 assert(html.includes('本地归档') && html.includes('已归档 42 条'), '项目设置显示本地归档状态');
 assert(html.includes('用量 剩余 40% · 额外剩余 100%'), '成员列表显示 Muse 最新用量剩余');
@@ -302,7 +321,7 @@ const removeBtn = window.document.querySelector('[data-remove]');
 assert(!!removeBtn, '管理员可见移除按钮');
 removeBtn.click();
 await sleep(200);
-assert(sensitiveCalls.length === 4 && sensitiveCalls[3].action === 'removemember', '移除成员走 confirmSensitive 原生确认');
+assert(sensitiveCalls.length === 5 && sensitiveCalls[4].action === 'removemember', '移除成员走 confirmSensitive 原生确认');
 assert(!calls.includes('removemember'), 'bundle 未直接调用敏感 action');
 
 const renameBtns = window.document.querySelectorAll('[data-rename]');
@@ -2201,7 +2220,7 @@ async function openTasksPage(h) {
   assert(h.doc.querySelector('.gc-task.gc-blocked') &&
     h.doc.querySelector('.gc-blocked-reason').textContent.includes('等审查'),
     'blocked 任务整卡标红带原因');
-  assert(rootHtml.includes('软件 v0.4.9 · 界面 v20 · 台账已开'), '抽屉底部小字三项齐全');
+  assert(rootHtml.includes('软件 v0.4.9 · 界面 v21 · 台账已开'), '抽屉底部小字三项齐全');
   assert([...h.doc.querySelectorAll('.gc-task')].every((r) => !r.querySelector('button')),
     '抽屉任务纯只读无状态按钮');
   // history 失败重试
@@ -2266,7 +2285,7 @@ async function openTasksPage(h) {
   await sleep(300);
   h.doc.querySelector('#gc-drawer').click();
   await until18(() => h.doc.querySelector('#gc-dec-more'), '决定 20 条显示加载更多');
-  assert(h.doc.getElementById('gc-root').innerHTML.includes('界面 v20') &&
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('界面 v21') &&
     !h.doc.getElementById('gc-root').innerHTML.includes('台账已开'),
     'diagnostics 失败小字只显界面版本');
   h.doc.querySelector('#gc-dec-more').click();

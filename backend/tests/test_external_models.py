@@ -574,3 +574,161 @@ def test_startup_recovers_stuck_running_task(ext_env):
     notice = [m for m in messages(env) if m["sender_kind"] == "system"
               and "调用失败" in m["text"]]
     assert notice
+
+
+# ---- config enhancement v2: probe-models + description -------------------
+
+class ProbeFake:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests = []
+
+    def __call__(self, endpoint, ip, headers, timeout):
+        self.requests.append({"endpoint": endpoint, "ip": ip,
+                              "headers": headers, "timeout": timeout})
+        item = self.replies.pop(0) if self.replies else (
+            200, {}, {"data": [{"id": "m-1"}]})
+        status, hdrs, payload = item
+        data = payload if isinstance(payload, bytes) else json.dumps(
+            payload).encode()
+        return status, hdrs, data
+
+
+def probe(env, body, who=None):
+    return call(env["client"], who or env["admin"], "POST",
+                "/admin/external-models/probe-models", body)
+
+
+def test_probe_models_list_and_key_sources(ext_env):
+    env = ext_env
+    fake = ProbeFake([
+        (200, {}, {"data": [{"id": "b-2"}, {"id": " a-1 "},
+                            {"id": "b-2"}, {"id": "bad\nid"},
+                            {"id": "x" * 300}, {"id": ""}, {"no": 1}]}),
+        (200, {}, {"data": [{"id": "only"}]}),
+        (200, {}, {"data": [{"id": "nokey"}]}),
+    ])
+    env["app"].state.external_probe_transport = fake
+    resp = probe(env, {"base_url": "https://api.example.com:8443/v1/",
+                       "api_key": "sk-probe-secret"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"models": ["b-2", "a-1"], "truncated": False}
+    req = fake.requests[0]
+    assert req["endpoint"] == "https://api.example.com:8443/v1/models"
+    assert req["headers"]["Authorization"] == "Bearer sk-probe-secret"
+    assert "sk-probe-secret" not in resp.text
+    # stored-key path: editing, no key in body
+    model = create_model(env, enable_room=False)
+    resp = probe(env, {"base_url": "https://api.example.com/v1/chat/completions",
+                       "model_id": model["id"]})
+    assert resp.status_code == 200, resp.text
+    req = fake.requests[1]
+    assert req["endpoint"] == "https://api.example.com/v1/models"
+    assert req["headers"]["Authorization"] == "Bearer sk-test-secret"
+    # empty key: no Authorization header at all
+    resp = probe(env, {"base_url": "https://api.example.com/v1"})
+    assert resp.status_code == 200, resp.text
+    assert "Authorization" not in fake.requests[2]["headers"]
+    # audit carries host/count only, never the key
+    audit = call(env["client"], env["admin"], "GET",
+                 "/admin/external-models-audit").json()["audit"]
+    probe_rows = [a for a in audit if a["action"] == "external_model_probe"]
+    assert len(probe_rows) == 3
+    assert "sk-probe-secret" not in json.dumps(audit)
+    assert "sk-test-secret" not in json.dumps(audit)
+
+
+def test_probe_models_failures(ext_env):
+    env = ext_env
+    fake = ProbeFake([
+        (401, {}, b"nope sk-reflected"),
+        (302, {"location": "https://evil.example/"}, b""),
+        (200, {}, b"not json"),
+        (200, {}, {"data": []}),
+        (500, {}, b"boom"),
+    ])
+    env["app"].state.external_probe_transport = fake
+    for expect in ("Key 可能不对", "重定向", "不是 JSON", "为空", "500"):
+        resp = probe(env, {"base_url": "https://api.example.com/v1"})
+        assert resp.status_code == 502, resp.text
+        assert expect in resp.json()["detail"]
+        assert "sk-reflected" not in resp.text
+    # mutual exclusion, unknown model, non-admin
+    assert probe(env, {"base_url": "https://api.example.com/v1",
+                       "api_key": "k", "model_id": "x"}).status_code == 422
+    assert probe(env, {"base_url": "https://api.example.com/v1",
+                       "model_id": "missing"}).status_code == 404
+    assert probe(env, {"base_url": "https://api.example.com/v1"},
+                 who=env["member"]).status_code == 403
+    # SSRF: resolver to private address -> rejected, no request sent
+    env["app"].state.external_resolver = lambda host: ["10.0.0.1"]
+    before = len(fake.requests)
+    resp = probe(env, {"base_url": "https://api.example.com/v1"})
+    assert resp.status_code == 422
+    assert len(fake.requests) == before
+
+
+def test_probe_models_truncation_and_rate_limit(ext_env):
+    env = ext_env
+    many = {"data": [{"id": f"m-{i}"} for i in range(600)]}
+    fake = ProbeFake([(200, {}, many)])
+    env["app"].state.external_probe_transport = fake
+    resp = probe(env, {"base_url": "https://api.example.com/v1"})
+    assert resp.status_code == 200
+    assert len(resp.json()["models"]) == 500
+    assert resp.json()["truncated"] is True
+    for _ in range(9):
+        assert probe(env, {"base_url": "https://api.example.com/v1"}
+                     ).status_code == 200
+    assert probe(env, {"base_url": "https://api.example.com/v1"}
+                 ).status_code == 429
+
+
+def test_description_roundtrip_and_visibility(ext_env):
+    env = ext_env
+    model = create_model(env, description="擅长写代码 <script>x</script>")
+    assert model["description"] == "擅长写代码 <script>x</script>"
+    boot = call(env["client"], env["member"], "GET", "/bootstrap").json()
+    visible = [m for m in boot["external_models"] if m["id"] == model["id"]]
+    assert len(visible) == 1
+    assert visible[0]["model_name"] == "mock-1"
+    assert visible[0]["description"] == "擅长写代码 <script>x</script>"
+    assert "base_url" not in visible[0] and "endpoint" not in visible[0]
+    # old shape (no description key) keeps it; explicit '' clears
+    body = {"display_name": "外部甲",
+            "base_url": "https://api.example.com/v1/",
+            "model_name": "mock-1"}
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/external-models/{model['id']}", body)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["description"] == "擅长写代码 <script>x</script>"
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/external-models/{model['id']}",
+                dict(body, description="  新介绍  "))
+    assert resp.json()["description"] == "新介绍"
+    audit = call(env["client"], env["admin"], "GET",
+                 "/admin/external-models-audit").json()["audit"]
+    upd = [a for a in audit if a["action"] == "external_model_update"]
+    assert "description" in upd[0]["detail"]
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/external-models/{model['id']}",
+                dict(body, description=""))
+    assert resp.json()["description"] == ""
+    # overlong rejected
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/external-models/{model['id']}",
+                dict(body, description="x" * 1001))
+    assert resp.status_code == 422
+    # delete clears description in the tombstone row
+    call(env["client"], env["admin"], "PUT",
+         f"/admin/external-models/{model['id']}",
+         dict(body, description="待删"))
+    resp = call(env["client"], env["admin"], "DELETE",
+                f"/admin/external-models/{model['id']}")
+    assert resp.status_code == 200
+    row = env["app"].state.store.query_one(
+        "SELECT description FROM external_models WHERE id = ?",
+        (model["id"],))
+    assert row["description"] == ""
+    boot = call(env["client"], env["member"], "GET", "/bootstrap").json()
+    assert all(m["id"] != model["id"] for m in boot["external_models"])

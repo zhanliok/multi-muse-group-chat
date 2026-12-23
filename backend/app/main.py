@@ -298,6 +298,8 @@ class ExternalModelBody(BaseModel):
     display_name: str = Field(min_length=1, max_length=64)
     base_url: str = Field(min_length=1, max_length=512)
     model_name: str = Field(min_length=1, max_length=256)
+    # None = field absent (keep existing on update); '' = clear.
+    description: str | None = Field(default=None, max_length=1000)
     api_key: str | None = Field(default=None, max_length=512)
     enabled: bool = True
     temperature: float | None = None
@@ -315,6 +317,12 @@ class ExternalRoomBody(BaseModel):
     enabled: bool = False
     persona: str = Field(default="", max_length=4000)
     context_scope: str = "all"
+
+
+class ProbeModelsBody(BaseModel):
+    base_url: str = Field(min_length=1, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    model_id: str | None = Field(default=None, max_length=64)
 
 
 class PersonaBody(BaseModel):
@@ -387,6 +395,9 @@ def create_app(data_dir: str) -> FastAPI:
     # body, timeout)->(status, headers, bytes). None = real SSRF-safe path.
     app.state.external_resolver = None
     app.state.external_transport = None
+    # Probe test hook: (endpoint, ip, headers, timeout)->(status,
+    # headers, bytes). None = real pinned GET.
+    app.state.external_probe_transport = None
     # Long-poll waiters register a future here and sleep on it (no busy
     # polling). Notification is thread/loop safe via call_soon_threadsafe.
     waiters: set[asyncio.Future] = set()
@@ -2426,6 +2437,11 @@ def create_app(data_dir: str) -> FastAPI:
         d = {
             "id": row["id"], "kind": "external_model",
             "display_name": row["display_name"],
+            # Read-only selection data for members/Muses (plan v2 §3):
+            # real model name + admin-written description. Never
+            # base_url/endpoint/Key here.
+            "model_name": row["model_name"],
+            "description": row["description"] or "",
             "enabled": bool(row["enabled"]), "deleted": bool(row["deleted"]),
             "rooms": rooms,
         }
@@ -2508,6 +2524,111 @@ def create_app(data_dir: str) -> FastAPI:
             return {"external_models": [ext_model_dict(conn, r, admin=True)
                                         for r in rows]}
 
+    # Probe rate limit (plan v2 §1.2): per admin <=10/min, <=2
+    # concurrent, so probe cannot be used as a public https scanner.
+    probe_hits: dict = defaultdict(deque)
+    probe_inflight: dict = defaultdict(int)
+
+    def probe_audit(actor_id, model_id, host, outcome):
+        with store.lock:
+            conn = store.conn()
+            ext_audit(conn, actor_id, model_id, "external_model_probe",
+                      f"host={host} {outcome}")
+            conn.commit()
+
+    @app.post("/admin/external-models/probe-models")
+    async def probe_external_models(request: Request):
+        # Admin + signature only (authenticate defaults signature;
+        # a direct-session pass here is 403 token_not_allowed).
+        identity = await authenticate(request)
+        require_admin(identity)
+        body = parse_body(request, ProbeModelsBody)
+        api_key = (body.api_key or "").strip()
+        if api_key and body.model_id:
+            raise ApiError(422, "api_key 与 model_id 不能同时提供")
+        try:
+            endpoint, host = ext.models_endpoint(body.base_url)
+        except ext.ExternalError as e:
+            raise ApiError(422, str(e))
+        if body.model_id:
+            with store.lock:
+                row = ext_model_row(store.conn(), body.model_id)
+            if row is None or row["deleted"]:
+                raise ApiError(404, "external model not found")
+            if row["api_key_cipher"] is not None:
+                try:
+                    api_key = ext.decrypt_api_key(
+                        app.state.external_master_key,
+                        row["api_key_cipher"], row["api_key_nonce"])
+                except Exception:
+                    raise ApiError(500, "已存 Key 解密失败")
+        now = time.monotonic()
+        hits = probe_hits[identity["id"]]
+        while hits and hits[0] <= now - 60:
+            hits.popleft()
+        if len(hits) >= 10 or probe_inflight[identity["id"]] >= 2:
+            probe_audit(identity["id"], body.model_id, host,
+                        "result=rate_limited")
+            raise ApiError(429, "拉取太频繁，稍后再试或手动填写模型名")
+        hits.append(now)
+        probe_inflight[identity["id"]] += 1
+        deadline = now + 15.0
+        try:
+            resolver = app.state.external_resolver
+            try:
+                ips = await asyncio.to_thread(
+                    ext.resolve_public_ips, host, resolver)
+            except ext.ExternalError as e:
+                probe_audit(identity["id"], body.model_id, host,
+                            f"result={e.kind}")
+                raise ApiError(422 if e.kind == "blocked" else 502,
+                               f"{e}，可手动填写模型名")
+            headers = {"Accept": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            remaining = max(0.001, deadline - time.monotonic())
+            probe_transport = app.state.external_probe_transport
+            try:
+                if probe_transport is not None:
+                    status, _hdrs, data = await asyncio.to_thread(
+                        probe_transport, endpoint, ips[0], headers,
+                        remaining)
+                else:
+                    status, _hdrs, data = await asyncio.to_thread(
+                        ext.pinned_https_request, "GET", endpoint,
+                        ips[0], headers, None, remaining,
+                        connect_timeout=min(10.0, remaining))
+            except ext.ExternalError as e:
+                probe_audit(identity["id"], body.model_id, host,
+                            f"result={e.kind}")
+                raise ApiError(502, f"{e}，可手动填写模型名")
+            if 300 <= status < 400:
+                probe_audit(identity["id"], body.model_id, host,
+                            f"result=redirect status={status}")
+                raise ApiError(502, "上游返回重定向，已拒绝跟随，"
+                                    "可手动填写模型名")
+            if status in (401, 403):
+                probe_audit(identity["id"], body.model_id, host,
+                            f"result=auth status={status}")
+                raise ApiError(502, f"上游返回 {status}，Key 可能不对，"
+                                    "可手动填写模型名")
+            if status != 200:
+                probe_audit(identity["id"], body.model_id, host,
+                            f"result=upstream status={status}")
+                raise ApiError(502, f"上游返回 {status}，"
+                                    "可手动填写模型名")
+            try:
+                models, truncated = ext.parse_model_list(data)
+            except ext.ExternalError as e:
+                probe_audit(identity["id"], body.model_id, host,
+                            "result=parse")
+                raise ApiError(502, str(e))
+            probe_audit(identity["id"], body.model_id, host,
+                        f"result=ok count={len(models)}")
+            return {"models": models, "truncated": truncated}
+        finally:
+            probe_inflight[identity["id"]] -= 1
+
     def validate_ext_fields(body: ExternalModelBody, partial=False):
         if body.max_tokens_param not in ("max_tokens", "max_completion_tokens"):
             raise ApiError(422, "max_tokens_param 不合法")
@@ -2549,14 +2670,16 @@ def create_app(data_dir: str) -> FastAPI:
                 (model_id, name, now))
             conn.execute(
                 "INSERT INTO external_models (id, base_url, endpoint,"
-                " model_name, api_key_cipher, api_key_nonce, enabled,"
+                " model_name, description, api_key_cipher,"
+                " api_key_nonce, enabled,"
                 " temperature, max_input_tokens, reserved_output_tokens,"
                 " max_tokens_param, timeout_seconds, global_concurrency,"
                 " hourly_limit, daily_limit, daily_token_budget,"
                 " created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (model_id, body.base_url.strip(), endpoint,
-                 body.model_name.strip(), cipher, nonce,
+                 body.model_name.strip(),
+                 (body.description or "").strip(), cipher, nonce,
                  1 if body.enabled else 0, body.temperature,
                  body.max_input_tokens, body.reserved_output_tokens,
                  body.max_tokens_param, body.timeout_seconds,
@@ -2565,6 +2688,8 @@ def create_app(data_dir: str) -> FastAPI:
             ext_audit(conn, identity["id"], model_id,
                       "external_model_create",
                       "fields: display_name,base_url,model_name"
+                      + (",description" if (body.description or "").strip()
+                         else "")
                       + (",api_key" if body.api_key else ""))
             conn.commit()
             row = ext_model_row(conn, model_id)
@@ -2602,6 +2727,14 @@ def create_app(data_dir: str) -> FastAPI:
                 changed.append("base_url")
             if model_changed:
                 changed.append("model_name")
+            # Description: absent (None) keeps existing (old bundle/
+            # shell must not silently clear it); explicit '' clears.
+            # Description-only change never cancels/announces.
+            new_description = (row["description"] or ""
+                               if body.description is None
+                               else body.description.strip())
+            if new_description != (row["description"] or ""):
+                changed.append("description")
             if key_changed:
                 changed.append("api_key")
             if param_changed:
@@ -2625,7 +2758,8 @@ def create_app(data_dir: str) -> FastAPI:
                 (name, model_id))
             conn.execute(
                 "UPDATE external_models SET base_url=?, endpoint=?,"
-                " model_name=?, api_key_cipher=?, api_key_nonce=?,"
+                " model_name=?, description=?, api_key_cipher=?,"
+                " api_key_nonce=?,"
                 " enabled=?, temperature=?, max_input_tokens=?,"
                 " reserved_output_tokens=?, max_tokens_param=?,"
                 " timeout_seconds=?, global_concurrency=?, hourly_limit=?,"
@@ -2633,7 +2767,8 @@ def create_app(data_dir: str) -> FastAPI:
                 " config_version=config_version+?, updated_at=?"
                 " WHERE id=?",
                 (body.base_url.strip(), endpoint, body.model_name.strip(),
-                 cipher, nonce, 1 if body.enabled else 0, body.temperature,
+                 new_description, cipher, nonce,
+                 1 if body.enabled else 0, body.temperature,
                  body.max_input_tokens, body.reserved_output_tokens,
                  body.max_tokens_param, body.timeout_seconds,
                  body.global_concurrency, body.hourly_limit,
@@ -2728,6 +2863,7 @@ def create_app(data_dir: str) -> FastAPI:
             conn.execute(
                 "UPDATE external_models SET deleted=1, enabled=0,"
                 " base_url='', endpoint='', model_name='',"
+                " description='',"
                 " api_key_cipher=NULL, api_key_nonce=NULL, updated_at=?"
                 " WHERE id=?", (now, model_id))
             conn.execute(

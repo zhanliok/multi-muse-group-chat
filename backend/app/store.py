@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS external_models (
     base_url TEXT NOT NULL DEFAULT '',
     endpoint TEXT NOT NULL DEFAULT '',
     model_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     api_key_cipher BLOB,
     api_key_nonce BLOB,
     key_version INTEGER NOT NULL DEFAULT 1,
@@ -427,6 +428,13 @@ class Store:
             for col in ("sender_kind_snapshot", "sender_name_snapshot"):
                 if col not in msg_cols:
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
+            # External-model description (config-enhancement plan v2):
+            # idempotent add-column; existing configs start empty.
+            ext_cols = {r[1] for r in
+                        conn.execute("PRAGMA table_info(external_models)")}
+            if ext_cols and "description" not in ext_cols:
+                conn.execute("ALTER TABLE external_models ADD COLUMN"
+                             " description TEXT NOT NULL DEFAULT ''")
             # Commit before the identities rebuild: PRAGMA foreign_keys
             # is a no-op inside a transaction, and the rules migration
             # above may have opened one.
