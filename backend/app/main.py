@@ -138,6 +138,21 @@ class ApiError(Exception):
         self.error_code = error_code
 
 
+_SCENE_ROUTE_PATTERNS = (
+    ("GET", re.compile(r"/scene/(bootstrap|state|manifest)")),
+    ("PUT", re.compile(r"/scene/assignments/(?!swap$)[^/]+")),
+    ("POST", re.compile(r"/scene/assignments/swap")),
+    ("GET", re.compile(r"/scene/models/[^/]+/(file|thumb)")),
+)
+
+
+def _scene_route_allowed(method: str, path: str) -> bool:
+    """Frozen scene route shapes for forwarded-signature verify
+    (contract-freeze-v1 §2.2); fullmatch, so no prefix tricks."""
+    return any(method == m and pattern.fullmatch(path)
+               for m, pattern in _SCENE_ROUTE_PATTERNS)
+
+
 def direct_session_enabled() -> bool:
     """Emergency switch, read per request so toggling the environment
     (container restart with DIRECT_SESSION=0) takes effect without any
@@ -474,11 +489,12 @@ def create_app(data_dir: str) -> FastAPI:
                             headers=exc.headers)
 
     # ---- auth -----------------------------------------------------------
-    def fail_401(request: Request, detail: str):
-        """Record an authentication failure in the per-IP bucket and
-        raise 401 -- or 429 once that IP exceeds 120 failures/minute.
-        The check runs after authentication has actually failed, so
-        valid credentials from the same IP always pass (plan §9)."""
+    def record_unauth_failure(request: Request) -> int | None:
+        """Record an authentication failure in the per-IP bucket.
+        Returns the Retry-After seconds once that IP exceeds 120
+        failures/minute, else None. The check runs after
+        authentication has actually failed, so valid credentials
+        from the same IP always pass (plan §9)."""
         now = time.time()
         if len(unauth_failures) > 4096:  # bound memory under IP churn
             for ip in [k for k, w in unauth_failures.items()
@@ -498,10 +514,16 @@ def create_app(data_dir: str) -> FastAPI:
             window.popleft()
         window.append(now)
         if len(window) > UNAUTH_IP_RATE_LIMIT:
-            retry = max(1, int(60 - (now - window[0])) + 1)
+            return max(1, int(60 - (now - window[0])) + 1)
+        return None
+
+    def fail_401(request: Request, detail: str,
+                 error_code: str | None = None):
+        retry = record_unauth_failure(request)
+        if retry is not None:
             raise ApiError(429, "too many unauthenticated requests",
                            headers={"Retry-After": str(retry)})
-        raise ApiError(401, detail)
+        raise ApiError(401, detail, error_code=error_code)
 
     def check_rate_limit(request: Request, identity_id: str,
                          now: float) -> None:
@@ -1129,6 +1151,15 @@ def create_app(data_dir: str) -> FastAPI:
         elif SCENE_SOURCE_SCOPE not in parse_scopes(row["scope"]):
             reason = "scope_missing"
         if reason is not None:
+            # Same per-IP failure bucket as member auth (plan §9):
+            # past 120 failures/minute the answer is 429 and no
+            # audit row is written, so an unauthenticated flood
+            # cannot grow audit_log or drown real audit entries.
+            # Valid credentials never touch the bucket.
+            retry = record_unauth_failure(request)
+            if retry is not None:
+                raise ApiError(429, "too many unauthenticated requests",
+                               headers={"Retry-After": str(retry)})
             credential_id = row["id"] if row is not None else "unknown"
             store.execute(
                 "INSERT INTO audit_log (actor_identity_id,"
@@ -1216,6 +1247,13 @@ def create_app(data_dir: str) -> FastAPI:
                 and not isinstance(timestamp, bool)
                 and isinstance(nonce, str) and 0 < len(nonce) <= 128
                 and isinstance(signature_b64, str) and signature_b64):
+            scene_error(422, "invalid_request")
+        # Only the frozen scene routes may be forwarded (contract
+        # §2.2). Anything else -- in particular a genuine group-chat
+        # signed request -- is rejected before the nonce is touched,
+        # so this endpoint cannot burn group-chat nonces or serve as
+        # a signature-validity oracle for other routes.
+        if not _scene_route_allowed(method.upper(), path):
             scene_error(422, "invalid_request")
         now = time.time()
         if abs(now - timestamp) > SCENE_VERIFY_TIMESTAMP_WINDOW:

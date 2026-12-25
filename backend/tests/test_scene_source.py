@@ -237,6 +237,27 @@ def test_credential_errors_401_and_audit_without_secrets(env):
         env["credential"].encode()).hexdigest() not in joined
 
 
+def test_credential_failures_rate_limited_and_audit_bounded(env):
+    # Unauthenticated flood: first 120 failures/minute are 401 with
+    # an audit row each; past that, 429 and no further audit rows,
+    # so the audit log cannot be grown by unauthenticated requests.
+    client = env["client"]
+    headers = {"Authorization": "Bearer wrong-credential",
+               "X-Service-Id": "scene"}
+    statuses = [client.get("/scene-source/bootstrap",
+                           headers=headers).status_code
+                for _ in range(135)]
+    assert statuses[:120] == [401] * 120
+    assert statuses[120:] == [429] * 15
+    audits = db(env).query(
+        "SELECT id FROM audit_log"
+        " WHERE action = 'service_credential_reject'")
+    assert len(audits) == 120
+    # A valid credential from the same IP still passes: the bucket
+    # only counts failures.
+    assert bootstrap(env).status_code == 200
+
+
 def test_member_credentials_cannot_call_scene_source(env):
     # A valid direct-session pass is not a service credential.
     token = issue_pass(env)["token"]
@@ -351,6 +372,42 @@ def test_verify_invalid_body_shapes(env):
                  "Content-Type": "application/json"})
     assert resp.status_code == 401
     assert resp.json() == {"error": "service_credential_invalid"}
+
+
+def test_verify_signature_route_whitelist_no_nonce_burn(env):
+    # Genuine signatures over non-scene routes are refused 422 and
+    # must not consume the nonce (no burning group-chat nonces, no
+    # signature oracle for other routes).
+    for method, path in (
+            ("POST", "/rooms/room-dev/messages"),
+            ("GET", "/bootstrap"),
+            ("DELETE", "/admin/identities/x/sessions"),
+            ("POST", "/scene/bootstrap"),          # wrong method
+            ("GET", "/scene/assignments/boss"),    # wrong method
+            ("PUT", "/scene/assignments/swap"),    # swap is POST only
+            ("GET", "/scene/models/m1"),           # missing file|thumb
+            ("GET", "/scene/bootstrap/extra")):
+        payload = env["member"].forwarded(method=method, path=path)
+        resp = verify(env, payload)
+        assert resp.status_code == 422, (method, path, resp.text)
+        assert resp.json() == {"error": "invalid_request"}
+        # Same nonce on a whitelisted scene route still verifies:
+        # the rejected attempt did not burn it.
+        legit = env["member"].forwarded(nonce=payload["nonce"])
+        assert verify(env, legit).status_code == 200, (method, path)
+
+    # Every frozen scene route shape verifies.
+    for method, path in (
+            ("GET", "/scene/bootstrap"), ("GET", "/scene/state"),
+            ("GET", "/scene/manifest"),
+            ("PUT", "/scene/assignments/boss"),
+            ("PUT", "/scene/assignments/clone:m:r"),
+            ("POST", "/scene/assignments/swap"),
+            ("GET", "/scene/models/m1/file"),
+            ("GET", "/scene/models/m1/thumb")):
+        resp = verify(env, env["member"].forwarded(method=method,
+                                                   path=path))
+        assert resp.status_code == 200, (method, path, resp.text)
 
 
 # ---- forwarded pass verify + scope issuance ------------------------------

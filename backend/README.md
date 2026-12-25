@@ -147,7 +147,9 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
   吊销一律 401 `{"error":"service_credential_invalid"}` 并记审计
   （只记 credential_id 与来源）；与成员凭证无效的 401
   `unauthorized` 可区分，场景服务据此按契约 §2.3 对成员回 503
-  `auth_unavailable`，不把服务侧凭证问题算到成员头上。
+  `auth_unavailable`，不把服务侧凭证问题算到成员头上。鉴权失败与
+  成员鉴权共用 per-IP 失败桶：超 120 次/分钟回 429 且不再写审计，
+  未鉴权请求刷不大审计表；有效凭证不受失败桶影响。
 - `GET /scene-source/bootstrap`：字段白名单写死——
   `{schema_version, generated_at, admin{identity_id,display_name},
   muses[{identity_id,owner_identity_id,display_name}],
@@ -157,7 +159,12 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
 - `POST /scene-source/verify`：场景服务原样转发成员凭证复核。
   签名类 `{kind:"signature", identity_id, method, path, body_sha256,
   timestamp, nonce, signature}`——规范串同群聊签名请求，时间窗
-  ±120s，nonce 防重放 10 分钟；通行证类 `{kind:"token", token}`——
+  ±120s，nonce 防重放 10 分钟；转发面只限冻结的场景路由形状
+  （`GET /scene/bootstrap|state|manifest`、
+  `PUT /scene/assignments/{key}`、`POST /scene/assignments/swap`、
+  `GET /scene/models/{id}/file|thumb`），其余 method+path 回 422
+  `invalid_request` 且不消费 nonce，不能拿来烧群聊请求的 nonce；
+  通行证类 `{kind:"token", token}`——
   查哈希/有效期/吊销/scope，scope 须含 `scene-read`，存量无此
   scope 回 403 `token_scope_missing`。成功只回
   `{identity_id, is_admin, active}`；坏签名/过期/已移除回 401
