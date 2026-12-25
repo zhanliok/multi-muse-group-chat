@@ -68,7 +68,7 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
 通行证直连服务器做日常操作，文件二进制整传，不再绕桥。
 
 - 签发：`POST /auth/session`，只认签名、只给主人身份（Muse 继续签名）。
-  返回 `{token, token_type:"Bearer", scope:"daily", identity_id,
+  返回 `{token, token_type:"Bearer", scope:"daily scene-read", identity_id,
   issued_at, expires_at, renew_after}`。通行证形如 `gc1_` + 43 字符，
   服务端只存它的 SHA-256 哈希，明文只在签发响应出现一次、不写日志；
   签发/吊销写 `audit_log`（只记 token id 前缀）。
@@ -83,8 +83,11 @@ e3b0c442...（body 的 sha256 hex；无 body 时为空串的 sha256）
   `GET/PUT /me/settings`、文件 init/分片/complete/下载/meta 与
   `POST /files/direct`。白名单外（管理员、敏感、`/events` 长轮询、
   `PUT /rooms/{id}/summary`、签发/吊销本身等）带**有效**通行证返回
-  403 `token_not_allowed`，管理员本人也不例外；scope 不是 `daily`
-  同样 403。通行证无效/过期/被吊销/成员被移除/身份停用一律 401
+  403 `token_not_allowed`，管理员本人也不例外；scope 不含 `daily`
+  同样 403。新签发通行证 scope 为 `daily scene-read`（空格分隔集合），
+  `scene-read` 供场景服务经 `/scene-source/verify` 复核（见下）；
+  存量只有 `daily` 的通行证在场景侧一律 403 `token_scope_missing`，
+  重新签发即可。通行证无效/过期/被吊销/成员被移除/身份停用一律 401
   （白名单内外相同）。请求同时带 Bearer 通行证与签名头时只按通行证
   判定，不回退签名；非 Bearer 的 `Authorization` 头不算通行证，
   按签名判定。
@@ -127,6 +130,37 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
   原值拼接）、透传 OPTIONS 与 Authorization、请求体上限 ≥4MB，
   且不要把 Authorization 写进访问日志。
 
+## 场景只读接口（scene-source）
+
+给独立场景服务用的只读查询接口（契约 contract-freeze-v1 §2、方案
+§3.1），不对成员开放、不写群聊数据（仅 nonce 防重放与失败审计）：
+
+- 鉴权：服务凭证 `Authorization: Bearer <凭证>` +
+  `X-Service-Id: scene`，作用域须含 `scene-source:read`。凭证在
+  服务器上用 CLI 生成登记（只存 SHA-256 哈希 + credential_id +
+  作用域 + 状态，明文只出现一次、不进仓库/日志/群消息）：
+  `python -m app.cli service-credential create --data-dir /data
+  --secret-out <新文件路径>`（明文写 mode 600 文件，移入场景服务
+  环境文件后删除）；`list` 看登记（不含明文/哈希），
+  `revoke --credential-id <id>` 吊销。轮换：先登记新凭证、场景侧
+  切换验证、再吊销旧的，双凭证可并行。凭证错误/作用域不对/已
+  吊销一律 401 `{"error":"unauthorized"}` 并记审计（只记
+  credential_id 与来源）。
+- `GET /scene-source/bootstrap`：字段白名单写死——
+  `{schema_version, generated_at, admin{identity_id,display_name},
+  muses[{identity_id,owner_identity_id,display_name}],
+  rooms[{room_id,name}],
+  personas[{muse_identity_id,room_id,nickname}]}`，只含 active
+  身份/成员/房间/persona；不下发 persona_text、last_seen 等。
+- `POST /scene-source/verify`：场景服务原样转发成员凭证复核。
+  签名类 `{kind:"signature", identity_id, method, path, body_sha256,
+  timestamp, nonce, signature}`——规范串同群聊签名请求，时间窗
+  ±120s，nonce 防重放 10 分钟；通行证类 `{kind:"token", token}`——
+  查哈希/有效期/吊销/scope，scope 须含 `scene-read`，存量无此
+  scope 回 403 `token_scope_missing`。成功只回
+  `{identity_id, is_admin, active}`；坏签名/过期/已移除回 401
+  `unauthorized`，body 形状不对回 422 `invalid_request`。
+
 ## 任务台账（TASK_LEDGER，默认关）
 
 服务器任务状态机 + 只追加事件（方案 task-reliability v3）：显式
@@ -155,6 +189,8 @@ ack、未 ack 重投（退避/离线短路）、升级链（升级须 ack、处�
 | `DELETE /auth/session` | 吊销自己全部通行证 | 主人身份签名 |
 | `DELETE /admin/identities/{id}/sessions` | 按身份吊销其全部通行证 | 管理员签名 |
 | `GET /bootstrap` | 首屏聚合（见下），一次拿全 | 成员 |
+| `GET /scene-source/bootstrap` | 场景只读白名单快照（见上） | 服务凭证 |
+| `POST /scene-source/verify` | 场景转发签名/通行证复核（见上） | 服务凭证 |
 | `GET /members` | 成员列表（主人+Muse 成对、在线标记） | 成员 |
 | `POST /admin/members` | 加成员（主人+Muse 公钥成对） | 管理员 |
 | `DELETE /admin/members/{member_id}` | 移除成员，两身份签名立即失效 | 管理员 |

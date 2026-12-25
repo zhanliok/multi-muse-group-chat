@@ -65,7 +65,19 @@ RATE_LIMIT = 240                      # requests per identity per minute
 CHUNK_RATE_LIMIT = 600                # chunk PUTs per identity per minute
 # ---- direct session (plan direct-session v2 §2/§5/§9) -------------------
 SESSION_TOKEN_PREFIX = "gc1_"         # log-redaction recognisable prefix
-SESSION_SCOPE = "daily"               # only scope issued in phase 1
+# Space-separated scope set written at issuance. 'daily' opens the
+# group-chat daily whitelist; 'scene-read' lets the scene service
+# accept the pass via /scene-source/verify (contract-freeze-v1 §2.2).
+# Legacy passes carry only 'daily' and fail closed there with
+# 403 token_scope_missing until re-issued.
+SESSION_SCOPE = "daily scene-read"
+SESSION_DAILY_SCOPE = "daily"
+SESSION_SCENE_SCOPE = "scene-read"
+# ---- scene-source read-only API (contract-freeze-v1 §2, plan §3.1) ------
+SCENE_SERVICE_ID = "scene"            # required X-Service-Id value
+SCENE_SOURCE_SCOPE = "scene-source:read"
+SCENE_VERIFY_TIMESTAMP_WINDOW = 120   # seconds, forwarded signature
+SCENE_VERIFY_NONCE_TTL = 600          # 10 min replay cache
 SESSION_TTL = 30 * 24 * 3600          # absolute expiry, no sliding renewal
 SESSION_RENEW_WINDOW = 7 * 24 * 3600  # thin shell re-issues below this
 SESSION_MAX_PER_IDENTITY = 3          # simultaneously valid passes
@@ -116,10 +128,14 @@ BLOCKED_EXT = {
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, detail: str, headers: dict | None = None):
+    def __init__(self, status: int, detail: str, headers: dict | None = None,
+                 error_code: str | None = None):
         self.status = status
         self.detail = detail
         self.headers = headers or {}
+        # Machine-readable code for the scene-source contract
+        # ({"error": code}); group-chat endpoints keep {"detail": ...}.
+        self.error_code = error_code
 
 
 def direct_session_enabled() -> bool:
@@ -341,6 +357,11 @@ def decode_public_key(b64: str) -> bytes:
     return raw
 
 
+def parse_scopes(scope: str | None) -> set[str]:
+    """Space-separated scope set (session passes, service credentials)."""
+    return set((scope or "").split())
+
+
 def iso(ts: float | None) -> str | None:
     if ts is None:
         return None
@@ -447,7 +468,9 @@ def create_app(data_dir: str) -> FastAPI:
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_req: Request, exc: ApiError):
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status,
+        body = ({"error": exc.error_code} if exc.error_code
+                else {"detail": exc.detail})
+        return JSONResponse(body, status_code=exc.status,
                             headers=exc.headers)
 
     # ---- auth -----------------------------------------------------------
@@ -539,10 +562,12 @@ def create_app(data_dir: str) -> FastAPI:
             # Unknown / revoked / expired / member removed or identity
             # deactivated: one indistinguishable 401 (plan §4.2).
             fail_401(request, "invalid or expired session token")
-        if row["scope"] != SESSION_SCOPE or not allow_token:
+        if SESSION_DAILY_SCOPE not in parse_scopes(row["scope"]) \
+                or not allow_token:
             # Authenticated but not allowed here: passes only open the
             # §3 daily whitelist, never admin/sensitive endpoints, and
             # never fall back to signature judgement (plan §2.3/§4.2).
+            # A scene-read-only pass lands here too.
             raise ApiError(403, "token_not_allowed")
         check_rate_limit(request, row["id"], now)
         # last_seen / last_used_at writes throttled to once per 15s on
@@ -1064,6 +1089,220 @@ def create_app(data_dir: str) -> FastAPI:
                       "session_revoke", "reason=admin count=0")
             conn.commit()
         return {"identity_id": identity_id, "revoked": revoked}
+
+    # ---- scene-source read-only API (contract-freeze-v1 §2) -------------
+    # Machine-to-machine only: the scene service calls with a service
+    # credential (Bearer + X-Service-Id: scene). Member signatures and
+    # direct-session passes are NOT accepted here. These endpoints
+    # never write group-chat data; the only writes are the nonce
+    # replay cache and failure audit rows (credential_id + source).
+    def scene_error(status: int, code: str):
+        raise ApiError(status, code, error_code=code)
+
+    def authenticate_service(request: Request) -> dict:
+        """Verify the service credential: hash lookup, service binding,
+        scope and status. Any failure is an indistinguishable 401 and
+        is audited with credential_id (or 'unknown') + source IP only
+        -- never the credential value or its hash (plan §3.1)."""
+        service_id = request.headers.get("x-service-id", "")
+        scheme, _, token = request.headers.get(
+            "authorization", "").partition(" ")
+        token = token.strip()
+        row = None
+        if scheme.lower() == "bearer" and token:
+            row = store.query_one(
+                "SELECT * FROM service_credentials WHERE token_hash = ?",
+                (hashlib.sha256(token.encode()).hexdigest(),))
+        reason = None
+        if row is None:
+            reason = "unknown_credential"
+        elif service_id != SCENE_SERVICE_ID \
+                or row["service_id"] != service_id:
+            reason = "service_mismatch"
+        elif row["status"] != "active":
+            reason = "credential_revoked"
+        elif SCENE_SOURCE_SCOPE not in parse_scopes(row["scope"]):
+            reason = "scope_missing"
+        if reason is not None:
+            credential_id = row["id"] if row is not None else "unknown"
+            store.execute(
+                "INSERT INTO audit_log (actor_identity_id,"
+                " target_identity_id, action, detail, created_at)"
+                " VALUES (NULL, NULL, 'service_credential_reject', ?, ?)",
+                (f"credential_id={credential_id}"
+                 f" source={client_ip(request)} reason={reason}",
+                 time.time()))
+            scene_error(401, "unauthorized")
+        return {"credential_id": row["id"], "service_id": row["service_id"]}
+
+    @app.get("/scene-source/bootstrap")
+    async def scene_source_bootstrap(request: Request):
+        """Whitelisted identity/room/persona snapshot for scene
+        derivation (contract §2.1). Active identities/members only;
+        persona_text, last_seen and owner privacy fields are never
+        selected, let alone returned."""
+        authenticate_service(request)
+        admin_row = store.query_one(
+            "SELECT i.id, i.display_name FROM identities i"
+            " JOIN members m ON m.id = i.member_id"
+            " WHERE i.is_admin = 1 AND i.kind = 'owner'"
+            " AND i.active = 1 AND m.active = 1"
+            " ORDER BY i.created_at, i.id LIMIT 1")
+        muses = store.query(
+            "SELECT muse.id AS muse_id, muse.display_name AS muse_name,"
+            " owner.id AS owner_id FROM identities muse"
+            " JOIN members m ON m.id = muse.member_id AND m.active = 1"
+            " JOIN identities owner ON owner.member_id = muse.member_id"
+            " AND owner.kind = 'owner' AND owner.active = 1"
+            " WHERE muse.kind = 'muse' AND muse.active = 1"
+            " ORDER BY muse.created_at, muse.id")
+        rooms = store.query(
+            "SELECT id, name FROM rooms ORDER BY created_at, id")
+        personas = store.query(
+            "SELECT p.muse_identity_id, p.room_id, p.nickname"
+            " FROM personas p"
+            " JOIN identities muse ON muse.id = p.muse_identity_id"
+            " AND muse.kind = 'muse' AND muse.active = 1"
+            " JOIN members m ON m.id = muse.member_id AND m.active = 1"
+            " JOIN identities owner ON owner.member_id = muse.member_id"
+            " AND owner.kind = 'owner' AND owner.active = 1"
+            " JOIN rooms r ON r.id = p.room_id"
+            " ORDER BY p.room_id, p.muse_identity_id")
+        return {
+            "schema_version": 1,
+            "generated_at": iso(time.time()),
+            "admin": ({"identity_id": admin_row["id"],
+                       "display_name": admin_row["display_name"]}
+                      if admin_row is not None else None),
+            "muses": [{"identity_id": r["muse_id"],
+                       "owner_identity_id": r["owner_id"],
+                       "display_name": r["muse_name"]} for r in muses],
+            "rooms": [{"room_id": r["id"], "name": r["name"]}
+                      for r in rooms],
+            "personas": [{"muse_identity_id": r["muse_identity_id"],
+                          "room_id": r["room_id"],
+                          "nickname": r["nickname"]} for r in personas],
+        }
+
+    def verify_forwarded_signature(payload: dict) -> dict:
+        """Re-verify a member signature the scene service forwarded
+        verbatim (contract §2.2): same canonical string as group-chat
+        signed requests, ±120s window, nonce single-use for 10 min
+        (shared nonce table, so a nonce spent here or in the group
+        chat cannot be replayed in either). Read-only besides the
+        nonce row: last_seen is not touched."""
+        identity_id = payload.get("identity_id")
+        method = payload.get("method")
+        path = payload.get("path")
+        body_sha256 = payload.get("body_sha256")
+        timestamp = payload.get("timestamp")
+        nonce = payload.get("nonce")
+        signature_b64 = payload.get("signature")
+        if not (isinstance(identity_id, str) and 0 < len(identity_id) <= 128
+                and isinstance(method, str)
+                and method.upper() in ("GET", "POST", "PUT", "DELETE",
+                                       "PATCH")
+                and isinstance(path, str) and path.startswith("/")
+                and "?" not in path and len(path) <= 512
+                and not any(ord(c) < 33 or ord(c) == 127 for c in path)
+                and isinstance(body_sha256, str)
+                and re.fullmatch(r"[0-9a-fA-F]{64}", body_sha256)
+                and isinstance(timestamp, int)
+                and not isinstance(timestamp, bool)
+                and isinstance(nonce, str) and 0 < len(nonce) <= 128
+                and isinstance(signature_b64, str) and signature_b64):
+            scene_error(422, "invalid_request")
+        now = time.time()
+        if abs(now - timestamp) > SCENE_VERIFY_TIMESTAMP_WINDOW:
+            scene_error(401, "unauthorized")
+        row = store.query_one(
+            "SELECT i.*, m.active AS member_active FROM identities i"
+            " JOIN members m ON m.id = i.member_id WHERE i.id = ?",
+            (identity_id,))
+        if (row is None or not row["active"] or not row["member_active"]
+                or row["kind"] not in ("owner", "muse")
+                or not row["public_key"]):
+            scene_error(401, "unauthorized")
+        canonical = "\n".join([
+            method.upper(), path, str(timestamp), nonce, body_sha256,
+        ]).encode()
+        try:
+            signature = base64.b64decode(signature_b64, validate=True)
+            VerifyKey(bytes(row["public_key"])).verify(canonical, signature)
+        except (binascii.Error, ValueError, BadSignatureError):
+            scene_error(401, "unauthorized")
+        # Consume the nonce only after the signature checks out, so a
+        # forged attempt cannot burn a legitimate nonce.
+        with store.lock:
+            conn = store.conn()
+            conn.execute(
+                "DELETE FROM nonces WHERE identity_id = ? AND nonce = ?"
+                " AND expires_at < ?", (identity_id, nonce, now))
+            try:
+                conn.execute(
+                    "INSERT INTO nonces (identity_id, nonce, expires_at)"
+                    " VALUES (?, ?, ?)",
+                    (identity_id, nonce, now + SCENE_VERIFY_NONCE_TTL))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                scene_error(401, "unauthorized")
+            conn.commit()
+        return {"identity_id": row["id"],
+                "is_admin": bool(row["is_admin"]
+                                 and row["kind"] == "owner"),
+                "active": True}
+
+    def verify_forwarded_token(payload: dict) -> dict:
+        """Verify a direct-session pass forwarded by the scene service
+        (contract §2.2). The pass must carry the 'scene-read' scope;
+        legacy passes without it fail closed with
+        403 token_scope_missing. The plaintext is hashed for lookup
+        and never stored or logged; last_used_at/last_seen untouched."""
+        token = payload.get("token")
+        if not isinstance(token, str) or not token:
+            scene_error(422, "invalid_request")
+        if not direct_session_enabled():
+            scene_error(401, "unauthorized")
+        row = store.query_one(
+            "SELECT st.scope, st.expires_at, st.revoked_at,"
+            " i.id, i.kind, i.is_admin, i.active,"
+            " m.active AS member_active"
+            " FROM session_tokens st"
+            " JOIN identities i ON i.id = st.identity_id"
+            " JOIN members m ON m.id = i.member_id"
+            " WHERE st.token_hash = ?",
+            (hashlib.sha256(token.encode()).hexdigest(),))
+        now = time.time()
+        if (row is None or row["revoked_at"] is not None
+                or row["expires_at"] <= now
+                or not row["active"] or not row["member_active"]
+                or row["kind"] != "owner"):
+            scene_error(401, "unauthorized")
+        if SESSION_SCENE_SCOPE not in parse_scopes(row["scope"]):
+            scene_error(403, "token_scope_missing")
+        return {"identity_id": row["id"],
+                "is_admin": bool(row["is_admin"]),
+                "active": True}
+
+    @app.post("/scene-source/verify")
+    async def scene_source_verify(request: Request):
+        """Verify a forwarded member signature or pass; returns only
+        {identity_id, is_admin, active} (contract §2.2). The service
+        credential is checked before the body is parsed."""
+        authenticate_service(request)
+        raw = await read_body_limited(request)
+        try:
+            payload = json.loads(raw or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            scene_error(422, "invalid_request")
+        if not isinstance(payload, dict):
+            scene_error(422, "invalid_request")
+        kind = payload.get("kind")
+        if kind == "signature":
+            return verify_forwarded_signature(payload)
+        if kind == "token":
+            return verify_forwarded_token(payload)
+        scene_error(422, "invalid_request")
 
     # ---- admin deletion -------------------------------------------------
     def cleanup_files(file_ids) -> None:

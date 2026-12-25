@@ -150,7 +150,7 @@ def test_issue_owner_only_shape_and_hash_storage(env):
     body = issue(env)
     token = body["token"]
     assert re.fullmatch(r"gc1_[A-Za-z0-9_-]{43}", token)
-    assert body["scope"] == "daily"
+    assert body["scope"] == "daily scene-read"
     assert body["identity_id"] == env["member"].id
     expires = parse_iso(body["expires_at"])
     assert 29 * 86400 < expires - before < 31 * 86400
@@ -161,7 +161,7 @@ def test_issue_owner_only_shape_and_hash_storage(env):
     assert len(rows) == 1
     row = rows[0]
     assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
-    assert row["scope"] == "daily" and row["revoked_at"] is None
+    assert row["scope"] == "daily scene-read" and row["revoked_at"] is None
     # Plaintext appears nowhere in the row or the audit log.
     assert token not in json.dumps(dict(row))
     audits = db(env).query(
