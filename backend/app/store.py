@@ -6,7 +6,10 @@ small private group, so simplicity beats concurrency here.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -119,9 +122,10 @@ CREATE TABLE IF NOT EXISTS nonces (
 -- Direct-session passes (plan direct-session v2 §2): the browser UI
 -- holds a revocable bearer token for daily endpoints only. Only the
 -- SHA-256 hash is stored; the plaintext is returned once at issuance
--- and never persisted or logged. scope is written as 'daily' for now
--- (no CHECK constraint: the auth layer rejects any other scope with
--- 403, leaving room for future tiers without a migration).
+-- and never persisted or logged. scope is a space-separated set
+-- (new passes: 'daily scene-read'; legacy passes carry only 'daily'
+-- and fail closed on the scene side). No CHECK constraint: each
+-- auth layer checks membership of the scope it requires.
 CREATE TABLE IF NOT EXISTS session_tokens (
     id TEXT PRIMARY KEY,
     identity_id TEXT NOT NULL REFERENCES identities(id),
@@ -134,6 +138,25 @@ CREATE TABLE IF NOT EXISTS session_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_session_tokens_identity
     ON session_tokens(identity_id, created_at);
+-- Service credentials (scene plan v3 §3.1): machine-to-machine bearer
+-- credentials for the read-only /scene-source/* endpoints. Only the
+-- SHA-256 hash is stored; the plaintext is shown once by the server
+-- CLI at creation and never persisted or logged. scope is a
+-- space-separated set ('scene-source:read' for the scene service);
+-- status is 'active' or 'revoked' (rotation = create new, switch the
+-- caller, revoke old; both may be active during the switch).
+CREATE TABLE IF NOT EXISTS service_credentials (
+    id TEXT PRIMARY KEY,
+    service_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'revoked')),
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_service_credentials_service
+    ON service_credentials(service_id, status);
 CREATE TABLE IF NOT EXISTS personas (
     room_id TEXT NOT NULL REFERENCES rooms(id),
     muse_identity_id TEXT NOT NULL REFERENCES identities(id),
@@ -590,3 +613,69 @@ def create_member(
         )
         conn.commit()
     return {"member_id": member_id, "owner_id": owner_id, "muse_id": muse_id}
+
+
+# ---- service credentials (scene plan v3 §3.1) ---------------------------
+SERVICE_CREDENTIAL_PREFIX = "svc_"     # log-redaction recognisable prefix
+SCENE_SOURCE_SCOPE = "scene-source:read"
+
+
+def create_service_credential(
+    store: Store,
+    service_id: str = "scene",
+    scope: str = SCENE_SOURCE_SCOPE,
+) -> tuple[str, str]:
+    """Register a new service credential; returns (credential_id,
+    plaintext). The plaintext (32 random bytes) is returned exactly
+    once for the operator to place in the calling service's env file
+    (mode 600); only its SHA-256 hash is stored, and the audit row
+    records credential_id/service/scope only -- never the plaintext
+    or its hash."""
+    credential_id = new_id()
+    plaintext = SERVICE_CREDENTIAL_PREFIX + base64.urlsafe_b64encode(
+        secrets.token_bytes(32)).decode().rstrip("=")
+    now = time.time()
+    with store.lock:
+        conn = store.conn()
+        conn.execute(
+            "INSERT INTO service_credentials (id, service_id, token_hash,"
+            " scope, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+            (credential_id, service_id,
+             hashlib.sha256(plaintext.encode()).hexdigest(), scope, now))
+        conn.execute(
+            "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+            " action, detail, created_at) VALUES ('server-cli', NULL,"
+            " 'service_credential_create', ?, ?)",
+            (f"credential_id={credential_id} service_id={service_id}"
+             f" scope={scope}", now))
+        conn.commit()
+    return credential_id, plaintext
+
+
+def revoke_service_credential(store: Store, credential_id: str) -> bool:
+    """Revoke one credential by id. Returns False if unknown or
+    already revoked. Audit records the credential_id only."""
+    now = time.time()
+    with store.lock:
+        conn = store.conn()
+        cur = conn.execute(
+            "UPDATE service_credentials SET status = 'revoked',"
+            " revoked_at = ? WHERE id = ? AND status = 'active'",
+            (now, credential_id))
+        if cur.rowcount == 0:
+            conn.rollback()
+            return False
+        conn.execute(
+            "INSERT INTO audit_log (actor_identity_id, target_identity_id,"
+            " action, detail, created_at) VALUES ('server-cli', NULL,"
+            " 'service_credential_revoke', ?, ?)",
+            (f"credential_id={credential_id}", now))
+        conn.commit()
+    return True
+
+
+def list_service_credentials(store: Store) -> list[sqlite3.Row]:
+    """Credential metadata for operators; never selects the hash."""
+    return store.query(
+        "SELECT id, service_id, scope, status, created_at, revoked_at"
+        " FROM service_credentials ORDER BY created_at, rowid")

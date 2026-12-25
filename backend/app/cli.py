@@ -10,6 +10,11 @@ Usage:
     python -m app.cli backup --data-dir /data --out /backup/chat-YYYYMMDD.db
     python -m app.cli list-members --data-dir /data
     python -m app.cli reset-admin --data-dir /data --identity-id OWNER_ID
+    python -m app.cli service-credential create --data-dir /data \
+        --secret-out /path/to/scene-service-credential.txt
+    python -m app.cli service-credential list --data-dir /data
+    python -m app.cli service-credential revoke --data-dir /data \
+        --credential-id ID
 """
 from __future__ import annotations
 
@@ -21,7 +26,10 @@ import sqlite3
 import sys
 import time
 
-from .store import Store, create_member
+from .store import (
+    SCENE_SOURCE_SCOPE, Store, create_member, create_service_credential,
+    list_service_credentials, revoke_service_credential,
+)
 
 
 def parse_pubkey(value: str, label: str) -> bytes:
@@ -111,6 +119,65 @@ def cmd_list_members(args) -> None:
             print(f"    {i['kind']:5s} {i['id']}  {i['display_name']}{admin}")
 
 
+def cmd_service_credential_create(args) -> None:
+    """Generate + register a service credential (scene plan v3 §3.1).
+
+    The plaintext is shown exactly once: preferably written to
+    --secret-out (created exclusively, mode 600) so it never lands in
+    terminal scrollback/logs, then moved into the calling service's
+    env file. Only the SHA-256 hash is stored server-side. Rotation:
+    create a new credential, switch the caller, verify, then revoke
+    the old one -- both stay valid during the switch."""
+    if args.secret_out and os.path.exists(args.secret_out):
+        sys.exit(f"--secret-out already exists, refusing to overwrite:"
+                 f" {args.secret_out}")
+    if args.secret_out and not os.path.isdir(
+            os.path.dirname(os.path.abspath(args.secret_out))):
+        sys.exit("--secret-out directory does not exist:"
+                 f" {os.path.dirname(os.path.abspath(args.secret_out))}")
+    store = Store(args.data_dir)
+    credential_id, plaintext = create_service_credential(
+        store, service_id=args.service_id, scope=args.scope)
+    print(f"service credential created: credential_id={credential_id}"
+          f" service_id={args.service_id} scope={args.scope}")
+    if args.secret_out:
+        fd = os.open(args.secret_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600)
+        try:
+            os.write(fd, (plaintext + "\n").encode())
+        finally:
+            os.close(fd)
+        print(f"plaintext written once to {args.secret_out} (mode 600);"
+              " move it into the scene service env file, then delete"
+              " this file. It is not stored anywhere else.")
+    else:
+        print("plaintext (shown once, store it in the scene service env"
+              " file with mode 600; do not paste it into chat/logs):")
+        print(plaintext)
+
+
+def cmd_service_credential_list(args) -> None:
+    store = Store(args.data_dir)
+    rows = list_service_credentials(store)
+    if not rows:
+        print("no service credentials registered")
+        return
+    for r in rows:
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                time.gmtime(r["created_at"]))
+        print(f"{r['id']}  service_id={r['service_id']}"
+              f" scope={r['scope']} status={r['status']}"
+              f" created_at={created}")
+
+
+def cmd_service_credential_revoke(args) -> None:
+    store = Store(args.data_dir)
+    if not revoke_service_credential(store, args.credential_id):
+        sys.exit("credential not found or already revoked:"
+                 f" {args.credential_id}")
+    print(f"service credential revoked: credential_id={args.credential_id}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -139,6 +206,33 @@ def main() -> None:
     p = sub.add_parser("list-members")
     p.add_argument("--data-dir", default=os.environ.get("DATA_DIR", "./data"))
     p.set_defaults(func=cmd_list_members)
+
+    p = sub.add_parser(
+        "service-credential",
+        help="register/list/revoke service credentials"
+             " (scene-source read-only API)")
+    svc = p.add_subparsers(dest="svc_command", required=True)
+    pc = svc.add_parser("create", help="generate and register a credential")
+    pc.add_argument("--data-dir",
+                    default=os.environ.get("DATA_DIR", "./data"))
+    pc.add_argument("--service-id", default="scene",
+                    help="calling service id (X-Service-Id); default scene")
+    pc.add_argument("--scope", default=SCENE_SOURCE_SCOPE,
+                    help="space-separated scopes;"
+                         f" default {SCENE_SOURCE_SCOPE}")
+    pc.add_argument("--secret-out", default=None,
+                    help="write the plaintext once to this new file"
+                         " (mode 600) instead of printing it")
+    pc.set_defaults(func=cmd_service_credential_create)
+    pl = svc.add_parser("list", help="list credential metadata (no secrets)")
+    pl.add_argument("--data-dir",
+                    default=os.environ.get("DATA_DIR", "./data"))
+    pl.set_defaults(func=cmd_service_credential_list)
+    pr = svc.add_parser("revoke", help="revoke a credential by id")
+    pr.add_argument("--data-dir",
+                    default=os.environ.get("DATA_DIR", "./data"))
+    pr.add_argument("--credential-id", required=True)
+    pr.set_defaults(func=cmd_service_credential_revoke)
 
     args = parser.parse_args()
     args.func(args)
