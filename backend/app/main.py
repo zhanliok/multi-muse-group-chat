@@ -1101,9 +1101,14 @@ def create_app(data_dir: str) -> FastAPI:
 
     def authenticate_service(request: Request) -> dict:
         """Verify the service credential: hash lookup, service binding,
-        scope and status. Any failure is an indistinguishable 401 and
-        is audited with credential_id (or 'unknown') + source IP only
-        -- never the credential value or its hash (plan §3.1)."""
+        scope and status. Any failure is a 401 with error code
+        'service_credential_invalid' -- distinguishable from a member
+        credential failure ('unauthorized' in the verify helpers
+        below) so the scene service can answer its member 503
+        auth_unavailable per contract §2.3 instead of blaming the
+        member; which specific check failed is not leaked. Failures
+        are audited with credential_id (or 'unknown') + source IP
+        only -- never the credential value or its hash (plan §3.1)."""
         service_id = request.headers.get("x-service-id", "")
         scheme, _, token = request.headers.get(
             "authorization", "").partition(" ")
@@ -1132,7 +1137,7 @@ def create_app(data_dir: str) -> FastAPI:
                 (f"credential_id={credential_id}"
                  f" source={client_ip(request)} reason={reason}",
                  time.time()))
-            scene_error(401, "unauthorized")
+            scene_error(401, "service_credential_invalid")
         return {"credential_id": row["id"], "service_id": row["service_id"]}
 
     @app.get("/scene-source/bootstrap")

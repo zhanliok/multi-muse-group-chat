@@ -195,22 +195,32 @@ def test_credential_errors_401_and_audit_without_secrets(env):
         {"Authorization": f"Bearer {env['credential']}"},  # missing header
         {"Authorization": "Basic abc", "X-Service-Id": "scene"},
     ]
+    # Service-credential failures carry their own error code (still
+    # 401) so the scene service can tell them apart from a member
+    # credential failure ('unauthorized') and answer the member 503
+    # auth_unavailable per contract §2.3.
     for headers in cases:
         resp = client.get("/scene-source/bootstrap", headers=headers)
         assert resp.status_code == 401, resp.text
-        assert resp.json() == {"error": "unauthorized"}
+        assert resp.json() == {"error": "service_credential_invalid"}
         resp = client.post("/scene-source/verify",
                            json={"kind": "token", "token": "x"},
                            headers=headers)
         assert resp.status_code == 401
+        assert resp.json() == {"error": "service_credential_invalid"}
 
-    # Wrong scope / revoked credential: also 401.
+    # Wrong scope / revoked credential: also 401, same code (which
+    # specific check failed is not leaked).
     _, weak = create_service_credential(db(env), scope="other:read")
-    assert bootstrap(env, credential=weak).status_code == 401
+    resp = bootstrap(env, credential=weak)
+    assert resp.status_code == 401
+    assert resp.json() == {"error": "service_credential_invalid"}
     db(env).execute(
         "UPDATE service_credentials SET status = 'revoked' WHERE id = ?",
         (env["credential_id"],))
-    assert bootstrap(env).status_code == 401
+    resp = bootstrap(env)
+    assert resp.status_code == 401
+    assert resp.json() == {"error": "service_credential_invalid"}
 
     audits = db(env).query(
         "SELECT detail FROM audit_log"
@@ -235,11 +245,13 @@ def test_member_credentials_cannot_call_scene_source(env):
         headers={"Authorization": f"Bearer {token}",
                  "X-Service-Id": "scene"})
     assert resp.status_code == 401
+    assert resp.json() == {"error": "service_credential_invalid"}
     # Neither is a member signature.
     resp = env["client"].get(
         "/scene-source/bootstrap",
         headers=env["admin"].headers("GET", "/scene-source/bootstrap", b""))
     assert resp.status_code == 401
+    assert resp.json() == {"error": "service_credential_invalid"}
 
 
 def test_credential_stored_as_hash_only(env):
@@ -302,7 +314,11 @@ def test_verify_signature_replay_window_and_forgery(env):
     assert verify(env, forged).status_code == 401
     forged = env["member"].forwarded()
     forged["signature"] = base64.b64encode(b"\x00" * 64).decode()
-    assert verify(env, forged).status_code == 401
+    resp = verify(env, forged)
+    assert resp.status_code == 401
+    # Member credential invalid stays 'unauthorized' -- only the
+    # service credential gets 'service_credential_invalid'.
+    assert resp.json() == {"error": "unauthorized"}
     # A failed forgery must not burn the nonce it carried.
     legit = env["member"].forwarded(nonce=forged["nonce"])
     assert verify(env, legit).status_code == 200
@@ -334,6 +350,7 @@ def test_verify_invalid_body_shapes(env):
                  "X-Service-Id": "scene",
                  "Content-Type": "application/json"})
     assert resp.status_code == 401
+    assert resp.json() == {"error": "service_credential_invalid"}
 
 
 # ---- forwarded pass verify + scope issuance ------------------------------
@@ -364,8 +381,10 @@ def test_legacy_pass_without_scene_scope_fails_closed(env):
 
 
 def test_token_verify_rejects_bad_expired_revoked_and_scene_only(env):
-    assert verify(env, {"kind": "token",
-                        "token": "gc1_nope"}).status_code == 401
+    resp = verify(env, {"kind": "token", "token": "gc1_nope"})
+    assert resp.status_code == 401
+    # Member pass invalid stays 'unauthorized', not the service code.
+    assert resp.json() == {"error": "unauthorized"}
     token = issue_pass(env)["token"]
     db(env).execute("UPDATE session_tokens SET expires_at = ?",
                     (time.time() - 1,))

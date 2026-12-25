@@ -144,8 +144,10 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
   环境文件后删除）；`list` 看登记（不含明文/哈希），
   `revoke --credential-id <id>` 吊销。轮换：先登记新凭证、场景侧
   切换验证、再吊销旧的，双凭证可并行。凭证错误/作用域不对/已
-  吊销一律 401 `{"error":"unauthorized"}` 并记审计（只记
-  credential_id 与来源）。
+  吊销一律 401 `{"error":"service_credential_invalid"}` 并记审计
+  （只记 credential_id 与来源）；与成员凭证无效的 401
+  `unauthorized` 可区分，场景服务据此按契约 §2.3 对成员回 503
+  `auth_unavailable`，不把服务侧凭证问题算到成员头上。
 - `GET /scene-source/bootstrap`：字段白名单写死——
   `{schema_version, generated_at, admin{identity_id,display_name},
   muses[{identity_id,owner_identity_id,display_name}],
