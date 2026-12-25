@@ -103,7 +103,7 @@ ALLOWED_MIME = {
     "application/pdf", "text/plain", "text/markdown", "application/zip",
 }
 ORPHAN_FILE_TTL = 24 * 3600           # uncompleted / unreferenced file TTL
-SOFTWARE_VERSION = "0.4.10"            # bump at release; env override below
+SOFTWARE_VERSION = "0.4.11"            # bump at release; env override below
 
 
 def image_magic_matches(mime: str, head: bytes) -> bool:
