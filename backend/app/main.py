@@ -38,6 +38,7 @@ from nacl.signing import VerifyKey
 from pydantic import BaseModel, Field, ValidationError
 
 from . import external as ext
+from . import real_state
 from . import tasks as task_ledger
 from .store import (
     Store, create_member, get_rules_version, new_id, set_rules_version,
@@ -1112,12 +1113,15 @@ def create_app(data_dir: str) -> FastAPI:
             conn.commit()
         return {"identity_id": identity_id, "revoked": revoked}
 
-    # ---- scene-source read-only API (contract-freeze-v1 §2) -------------
-    # Machine-to-machine only: the scene service calls with a service
-    # credential (Bearer + X-Service-Id: scene). Member signatures and
-    # direct-session passes are NOT accepted here. These endpoints
-    # never write group-chat data; the only writes are the nonce
-    # replay cache and failure audit rows (credential_id + source).
+    # ---- scene-source API (contract-freeze-v1 §2) -----------------------
+    # bootstrap/state/verify are machine-to-machine only: the scene
+    # service calls with a service credential (Bearer + X-Service-Id:
+    # scene); member signatures and direct-session passes are NOT
+    # accepted there, and they never write group-chat data (only the
+    # nonce replay cache, failure audit rows and the hourly state-pull
+    # counter). The two member-facing exceptions are real-state
+    # opt-in (owner signature) and self-state (Muse signature), which
+    # write only their own opt-in/enum rows plus audit.
     def scene_error(status: int, code: str):
         raise ApiError(status, code, error_code=code)
 
@@ -1219,6 +1223,152 @@ def create_app(data_dir: str) -> FastAPI:
                           "room_id": r["room_id"],
                           "nickname": r["nickname"]} for r in personas],
         }
+
+    @app.get("/scene-source/state")
+    async def scene_source_state(request: Request):
+        """Derived real-state snapshot (real-state plan v3 §5.1,
+        contract §2.3): same service credential as bootstrap, whose
+        scene-source:read scope now covers bootstrap+state. Auth
+        failures share bootstrap's per-IP bucket + audit (in
+        authenticate_service); successful pulls are counted hourly
+        per credential, snapshot content never recorded. A Muse
+        whose owner has not opted in reads as pure sim (§5.2)."""
+        service = authenticate_service(request)
+        snapshot = real_state.build_snapshot(store)
+        real_state.record_pull(store, service["credential_id"])
+        return snapshot
+
+    def audit_scene_reject(request: Request, action: str, reason: str,
+                           actor_id=None) -> None:
+        """Audit one rejected member-signed scene-source call
+        (opt-in/self-state): source + reason category only, never
+        body content. Unauthenticated floods are bounded by the
+        shared failure bucket -- past it the answer is 429 and the
+        caller writes no audit row, mirroring authenticate_service."""
+        store.execute(
+            "INSERT INTO audit_log (actor_identity_id,"
+            " target_identity_id, action, detail, created_at)"
+            " VALUES (?, NULL, ?, ?, ?)",
+            (actor_id, action,
+             f"source={client_ip(request)} reason={reason}",
+             time.time()))
+
+    async def authenticate_scene_member(request: Request,
+                                        action: str) -> dict:
+        """Signature auth for the two member-facing scene-source
+        endpoints, mapped onto the contract error shape. Bearer
+        passes and service credentials are never accepted here:
+        authenticate() judges a Bearer credential as a pass alone,
+        so a service credential fails as an invalid pass and a
+        valid pass as not-allowed; both surface as 401 unauthorized
+        (contract §2.3 opt-in / §2.4 self-state). An authenticated
+        signature of the wrong kind is judged by the caller (403
+        for opt-in, 401 for self-state)."""
+        try:
+            return await authenticate(request)
+        except ApiError as exc:
+            if exc.status == 429:
+                raise ApiError(
+                    429, "rate_limited", headers=exc.headers,
+                    error_code="rate_limited")
+            if exc.status not in (401, 403):
+                raise exc        # e.g. 413 oversize body, not an auth fail
+            audit_scene_reject(request, action, "auth_failed")
+            scene_error(401, "unauthorized")
+
+    def scene_strict_body(request: Request, action: str, actor_id,
+                          allowed_keys: set) -> dict:
+        """JSON object body with exactly the allowed keys (plan
+        §3.2 'body only {...}'): anything else is 422
+        invalid_request and audited without the content."""
+        try:
+            payload = json.loads(request.state.body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        if not isinstance(payload, dict) \
+                or set(payload) != allowed_keys:
+            audit_scene_reject(request, action, "invalid_body",
+                               actor_id)
+            scene_error(422, "invalid_request")
+        return payload
+
+    @app.put("/scene-source/real-state-opt-in")
+    async def scene_real_state_opt_in(request: Request):
+        """Owner self-service opt-in for derived real-state
+        disclosure (plan §5.2, contract §2.3): owner signature only,
+        body exactly {"muse_identity_id", "enabled"} naming the
+        target explicitly -- never inferred from member_id, so an
+        owner with several Muses flips exactly the one named.
+        The target must be an active Muse of the signing owner:
+        admin enabling for someone else and another owner both get
+        403 forbidden; a missing / non-Muse / deactivated target
+        gets 404 muse_not_found. Default off; every flip is
+        audited, rejects audit source + reason category only. The
+        same opt-in gates self-state reports entering the
+        snapshot."""
+        identity = await authenticate_scene_member(
+            request, "scene_opt_in_reject")
+        if identity["kind"] != "owner":
+            audit_scene_reject(request, "scene_opt_in_reject",
+                               "wrong_kind", identity["id"])
+            scene_error(403, "forbidden")
+        payload = scene_strict_body(
+            request, "scene_opt_in_reject", identity["id"],
+            {"muse_identity_id", "enabled"})
+        target_id = payload["muse_identity_id"]
+        if not isinstance(target_id, str) \
+                or not 0 < len(target_id) <= 128 \
+                or not isinstance(payload["enabled"], bool):
+            audit_scene_reject(request, "scene_opt_in_reject",
+                               "invalid_body", identity["id"])
+            scene_error(422, "invalid_request")
+        muse = store.query_one(
+            "SELECT i.id, i.member_id FROM identities i"
+            " JOIN members m ON m.id = i.member_id AND m.active = 1"
+            " WHERE i.id = ? AND i.kind = 'muse' AND i.active = 1",
+            (target_id,))
+        if muse is None:
+            audit_scene_reject(request, "scene_opt_in_reject",
+                               "muse_not_found", identity["id"])
+            scene_error(404, "muse_not_found")
+        if muse["member_id"] != identity["member_id"]:
+            audit_scene_reject(request, "scene_opt_in_reject",
+                               "not_own_muse", identity["id"])
+            scene_error(403, "forbidden")
+        real_state.set_opt_in(store, identity["id"], muse["id"],
+                              payload["enabled"])
+        return {"ok": True, "muse_identity_id": muse["id"],
+                "enabled": payload["enabled"]}
+
+    @app.post("/scene-source/self-state")
+    async def scene_self_state(request: Request):
+        """Owner-side self report (plan §3.2, contract §2.4): Muse
+        signature only -- a Muse can only report itself, since the
+        identity comes from the signature, never the body. Body is
+        exactly {"state": enum, "ttl_s": 1..900}; only the enum and
+        expiry are stored, expired reads idle. Reports from a Muse
+        whose owner has not opted in are stored but never enter the
+        snapshot (§5.2)."""
+        identity = await authenticate_scene_member(
+            request, "scene_self_state_reject")
+        if identity["kind"] != "muse":
+            audit_scene_reject(request, "scene_self_state_reject",
+                               "wrong_kind", identity["id"])
+            scene_error(401, "unauthorized")
+        payload = scene_strict_body(
+            request, "scene_self_state_reject", identity["id"],
+            {"state", "ttl_s"})
+        ttl_s = payload["ttl_s"]
+        if payload["state"] not in real_state.SELF_STATES \
+                or not isinstance(ttl_s, int) \
+                or isinstance(ttl_s, bool) \
+                or not 1 <= ttl_s <= real_state.SELF_STATE_TTL_MAX:
+            audit_scene_reject(request, "scene_self_state_reject",
+                               "invalid_body", identity["id"])
+            scene_error(422, "invalid_request")
+        real_state.set_self_state(store, identity["id"],
+                                  payload["state"], ttl_s)
+        return {"ok": True}
 
     def verify_forwarded_signature(payload: dict) -> dict:
         """Re-verify a member signature the scene service forwarded

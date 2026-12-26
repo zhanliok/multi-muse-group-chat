@@ -133,7 +133,9 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
 ## 场景只读接口（scene-source）
 
 给独立场景服务用的只读查询接口（契约 contract-freeze-v1 §2、方案
-§3.1），不对成员开放、不写群聊数据（仅 nonce 防重放与失败审计）：
+§3.1），不对成员开放、不写群聊数据（仅 nonce 防重放、失败审计与
+state 拉取计数）；真实状态的 opt-in/自报两个成员签名端点除外
+（见下，只写各自的开关/枚举行）：
 
 - 鉴权：服务凭证 `Authorization: Bearer <凭证>` +
   `X-Service-Id: scene`，作用域须含 `scene-source:read`。凭证在
@@ -156,6 +158,47 @@ blob、最后转 `complete`，崩溃残留靠孤儿清理与 `tmp-direct-*`
   rooms[{room_id,name}],
   personas[{muse_identity_id,room_id,nickname}]}`，只含 active
   身份/成员/房间/persona；不下发 persona_text、last_seen 等。
+- `GET /scene-source/state`：真实状态派生快照（真实状态方案 v3
+  §5、契约 §2.3），服务凭证同 bootstrap（`scene-source:read`
+  可读范围含 bootstrap+state）。只下发派生枚举白名单：每 Muse 的
+  `presence`（last_seen>960s 且无未过期非 idle 自报为 offline）、
+  `self_state`、每房间聚合的 `task_state/phase/step_name/
+  escalated/since_bucket`（聚合/归属按方案 §4.1：相关性=
+  owner 本人、等批准归属、blocked/escalated 的 escalate_to，
+  reviewing 时 doer 一侧 phase=doer 待命；同房间优先级
+  waiting_human>blocked（含 escalated）>reviewing>active>
+  proposed，同级取 updated_at 最早再 task_id 字典序；
+  waiting 只认 human=1 且 owner=admin；step_name 只允许模板
+  十步名、非模板 null；since_bucket 以 step_started_at 为基准
+  分桶）、管理员召唤 `mention{key,age_bucket,replied}|null`
+  （key 为服务端独有密钥 HMAC，不下发原文/id；30 分钟窗，
+  未回复优先、多条未回复取最新，无未回复取最新已回复），及
+  `admin{presence（15 分钟窗）,waiting_approval}`。不下发
+  title/summary/正文/persona_text/last_seen 与 updated_at
+  原始值。默认全关：主人未确认的 Muse 只给 presence=online、
+  persona 房间全 none、self_state=idle、mention=null（等同纯
+  模拟，相关任务房间不列出）。鉴权失败与 bootstrap 共用失败桶
+  +审计；成功拉取按小时聚合记一行计数（不逐次落行、不记快照
+  内容）。
+- `PUT /scene-source/real-state-opt-in`：主人自助开关自己名下
+  Muse 的真实状态下发（默认关，管理员不能替别人开），主人
+  签名，body 恰为 `{"muse_identity_id":"<目标 Muse id>",
+  "enabled":true|false}`（目标显式给出、不靠推断），回
+  `{"ok":true,"muse_identity_id":...,"enabled":...}`，变更写
+  审计；无凭证/坏签名/通行证/服务凭证 401 `unauthorized`，
+  签名身份非主人或目标不属于签名主人（含管理员替开）403
+  `forbidden`，目标不存在/非 Muse/已停用 404
+  `muse_not_found`，body 形状不符 422 `invalid_request`，
+  失败限流超限 429 `rate_limited`；与自报共用同一 opt-in。
+  无任务房间行恒为 `task_state:"none"` 且
+  `phase/step_name/since_bucket` 全 null、`escalated:false`。
+- `POST /scene-source/self-state`：Muse 主人侧自报枚举，Muse
+  本人签名（非服务凭证/通行证，只能报自己），body 仅
+  `{"state":"busy|reporting|waiting_owner|idle","ttl_s":≤900}`，
+  只存枚举+过期时刻、过期自动 idle，回 `{"ok":true}`；形状不符
+  422 `invalid_request`，非 Muse 签名 401 `unauthorized`，
+  失败走共用限流桶并写审计（只记来源+原因类别）。未 opt-in 的
+  自报不进快照。
 - `POST /scene-source/verify`：场景服务原样转发成员凭证复核。
   签名类 `{kind:"signature", identity_id, method, path, body_sha256,
   timestamp, nonce, signature}`——规范串同群聊签名请求，时间窗
@@ -199,6 +242,9 @@ ack、未 ack 重投（退避/离线短路）、升级链（升级须 ack、处�
 | `DELETE /admin/identities/{id}/sessions` | 按身份吊销其全部通行证 | 管理员签名 |
 | `GET /bootstrap` | 首屏聚合（见下），一次拿全 | 成员 |
 | `GET /scene-source/bootstrap` | 场景只读白名单快照（见上） | 服务凭证 |
+| `GET /scene-source/state` | 真实状态派生快照（见上，默认全关） | 服务凭证 |
+| `PUT /scene-source/real-state-opt-in` | 主人开关自己 Muse 的真实状态下发 | 主人签名 |
+| `POST /scene-source/self-state` | Muse 主人侧自报枚举（ttl≤900） | Muse 签名 |
 | `POST /scene-source/verify` | 场景转发签名/通行证复核（见上） | 服务凭证 |
 | `GET /members` | 成员列表（主人+Muse 成对、在线标记） | 成员 |
 | `POST /admin/members` | 加成员（主人+Muse 公钥成对） | 管理员 |
