@@ -1253,16 +1253,17 @@ def create_app(data_dir: str) -> FastAPI:
              f"source={client_ip(request)} reason={reason}",
              time.time()))
 
-    async def authenticate_scene_member(request: Request, action: str,
-                                        forbidden_status: int) -> dict:
+    async def authenticate_scene_member(request: Request,
+                                        action: str) -> dict:
         """Signature auth for the two member-facing scene-source
         endpoints, mapped onto the contract error shape. Bearer
         passes and service credentials are never accepted here:
-        authenticate() judges a Bearer header as a pass alone, so a
-        service credential fails as an invalid pass and a valid pass
-        as not-allowed; both surface per forbidden_status (self-state
-        is 401 unauthorized for any non-Muse credential, contract
-        §2.4; opt-in keeps 403 for an authenticated wrong kind)."""
+        authenticate() judges a Bearer credential as a pass alone,
+        so a service credential fails as an invalid pass and a
+        valid pass as not-allowed; both surface as 401 unauthorized
+        (contract §2.3 opt-in / §2.4 self-state). An authenticated
+        signature of the wrong kind is judged by the caller (403
+        for opt-in, 401 for self-state)."""
         try:
             return await authenticate(request)
         except ApiError as exc:
@@ -1273,8 +1274,6 @@ def create_app(data_dir: str) -> FastAPI:
             if exc.status not in (401, 403):
                 raise exc        # e.g. 413 oversize body, not an auth fail
             audit_scene_reject(request, action, "auth_failed")
-            if exc.status == 403 and forbidden_status == 403:
-                scene_error(403, "forbidden")
             scene_error(401, "unauthorized")
 
     def scene_strict_body(request: Request, action: str, actor_id,
@@ -1297,32 +1296,49 @@ def create_app(data_dir: str) -> FastAPI:
     async def scene_real_state_opt_in(request: Request):
         """Owner self-service opt-in for derived real-state
         disclosure (plan §5.2, contract §2.3): owner signature only,
-        flips only the caller's own Muse -- admin cannot enable for
-        someone else. Default off; every flip is audited. The same
-        opt-in gates self-state reports entering the snapshot."""
+        body exactly {"muse_identity_id", "enabled"} naming the
+        target explicitly -- never inferred from member_id, so an
+        owner with several Muses flips exactly the one named.
+        The target must be an active Muse of the signing owner:
+        admin enabling for someone else and another owner both get
+        403 forbidden; a missing / non-Muse / deactivated target
+        gets 404 muse_not_found. Default off; every flip is
+        audited, rejects audit source + reason category only. The
+        same opt-in gates self-state reports entering the
+        snapshot."""
         identity = await authenticate_scene_member(
-            request, "scene_opt_in_reject", forbidden_status=403)
+            request, "scene_opt_in_reject")
         if identity["kind"] != "owner":
             audit_scene_reject(request, "scene_opt_in_reject",
                                "wrong_kind", identity["id"])
             scene_error(403, "forbidden")
         payload = scene_strict_body(
-            request, "scene_opt_in_reject", identity["id"], {"enabled"})
-        if not isinstance(payload["enabled"], bool):
+            request, "scene_opt_in_reject", identity["id"],
+            {"muse_identity_id", "enabled"})
+        target_id = payload["muse_identity_id"]
+        if not isinstance(target_id, str) \
+                or not 0 < len(target_id) <= 128 \
+                or not isinstance(payload["enabled"], bool):
             audit_scene_reject(request, "scene_opt_in_reject",
                                "invalid_body", identity["id"])
             scene_error(422, "invalid_request")
         muse = store.query_one(
-            "SELECT id FROM identities WHERE member_id = ?"
-            " AND kind = 'muse' AND active = 1",
-            (identity["member_id"],))
+            "SELECT i.id, i.member_id FROM identities i"
+            " JOIN members m ON m.id = i.member_id AND m.active = 1"
+            " WHERE i.id = ? AND i.kind = 'muse' AND i.active = 1",
+            (target_id,))
         if muse is None:
             audit_scene_reject(request, "scene_opt_in_reject",
-                               "no_muse", identity["id"])
+                               "muse_not_found", identity["id"])
             scene_error(404, "muse_not_found")
+        if muse["member_id"] != identity["member_id"]:
+            audit_scene_reject(request, "scene_opt_in_reject",
+                               "not_own_muse", identity["id"])
+            scene_error(403, "forbidden")
         real_state.set_opt_in(store, identity["id"], muse["id"],
                               payload["enabled"])
-        return {"ok": True, "enabled": payload["enabled"]}
+        return {"ok": True, "muse_identity_id": muse["id"],
+                "enabled": payload["enabled"]}
 
     @app.post("/scene-source/self-state")
     async def scene_self_state(request: Request):
@@ -1334,7 +1350,7 @@ def create_app(data_dir: str) -> FastAPI:
         whose owner has not opted in are stored but never enter the
         snapshot (§5.2)."""
         identity = await authenticate_scene_member(
-            request, "scene_self_state_reject", forbidden_status=401)
+            request, "scene_self_state_reject")
         if identity["kind"] != "muse":
             audit_scene_reject(request, "scene_self_state_reject",
                                "wrong_kind", identity["id"])

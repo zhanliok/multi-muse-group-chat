@@ -171,7 +171,8 @@ state 拉取计数）；真实状态的 opt-in/自报两个成员签名端点除
   waiting 只认 human=1 且 owner=admin；step_name 只允许模板
   十步名、非模板 null；since_bucket 以 step_started_at 为基准
   分桶）、管理员召唤 `mention{key,age_bucket,replied}|null`
-  （key 为服务端独有密钥 HMAC，不下发原文/id；30 分钟窗），及
+  （key 为服务端独有密钥 HMAC，不下发原文/id；30 分钟窗，
+  未回复优先、多条未回复取最新，无未回复取最新已回复），及
   `admin{presence（15 分钟窗）,waiting_approval}`。不下发
   title/summary/正文/persona_text/last_seen 与 updated_at
   原始值。默认全关：主人未确认的 Muse 只给 presence=online、
@@ -181,9 +182,16 @@ state 拉取计数）；真实状态的 opt-in/自报两个成员签名端点除
   内容）。
 - `PUT /scene-source/real-state-opt-in`：主人自助开关自己名下
   Muse 的真实状态下发（默认关，管理员不能替别人开），主人
-  签名，body 仅 `{"enabled":true|false}`，回
-  `{"ok":true,"enabled":...}`，变更写审计；与自报共用同一
-  opt-in。
+  签名，body 恰为 `{"muse_identity_id":"<目标 Muse id>",
+  "enabled":true|false}`（目标显式给出、不靠推断），回
+  `{"ok":true,"muse_identity_id":...,"enabled":...}`，变更写
+  审计；无凭证/坏签名/通行证/服务凭证 401 `unauthorized`，
+  签名身份非主人或目标不属于签名主人（含管理员替开）403
+  `forbidden`，目标不存在/非 Muse/已停用 404
+  `muse_not_found`，body 形状不符 422 `invalid_request`，
+  失败限流超限 429 `rate_limited`；与自报共用同一 opt-in。
+  无任务房间行恒为 `task_state:"none"` 且
+  `phase/step_name/since_bucket` 全 null、`escalated:false`。
 - `POST /scene-source/self-state`：Muse 主人侧自报枚举，Muse
   本人签名（非服务凭证/通行证，只能报自己），body 仅
   `{"state":"busy|reporting|waiting_owner|idle","ttl_s":≤900}`，

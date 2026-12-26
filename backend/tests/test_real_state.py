@@ -130,12 +130,27 @@ def signed(env, identity, method, path, payload):
                  "Content-Type": "application/json"})
 
 
+def own_muse(env, owner):
+    for name in ("admin", "member", "other"):
+        if env[name] is owner:
+            return env[f"{name}_muse"]
+    raise AssertionError("unknown owner")
+
+
 def opt_in(env, owner, enabled=True):
+    muse = own_muse(env, owner)
     resp = signed(env, owner, "PUT", "/scene-source/real-state-opt-in",
-                  {"enabled": enabled})
+                  {"muse_identity_id": muse.id, "enabled": enabled})
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"ok": True, "enabled": enabled}
+    assert resp.json() == {"ok": True, "muse_identity_id": muse.id,
+                           "enabled": enabled}
     return resp
+
+
+def opt_in_rows(env):
+    return [(r["muse_identity_id"], r["enabled"]) for r in db(env).query(
+        "SELECT muse_identity_id, enabled FROM scene_real_state_opt_ins"
+        " ORDER BY muse_identity_id")]
 
 
 def self_state(env, muse, state="busy", ttl_s=900):
@@ -244,9 +259,12 @@ def test_unconfirmed_muse_masked_until_owner_opts_in(env):
     assert entry["self_state"] == "idle"
     assert entry["mention"] is None
     # Persona rooms only, all none; the relevant non-persona room is
-    # not even listed (its presence would leak relevance).
-    assert [r["room_id"] for r in entry["rooms"]] == ["room-dev"]
-    assert entry["rooms"][0]["task_state"] == "none"
+    # not even listed (its presence would leak relevance). The none
+    # row shape is frozen field by field (contract §2.3): phase,
+    # step_name and since_bucket all null, escalated false.
+    assert entry["rooms"] == [{
+        "room_id": "room-dev", "task_state": "none", "phase": None,
+        "step_name": None, "escalated": False, "since_bucket": None}]
 
     # Admin opting in enables only admin's own Muse.
     opt_in(env, env["admin"])
@@ -273,19 +291,50 @@ def test_unconfirmed_muse_masked_until_owner_opts_in(env):
 
 
 def test_opt_in_rejects_non_owner_and_bad_bodies(env):
-    # A Muse cannot enable itself; another owner enables only their own.
+    target = env["member_muse"].id
+    # A Muse cannot enable itself (authenticated, wrong kind): 403.
     resp = signed(env, env["member_muse"], "PUT",
-                  "/scene-source/real-state-opt-in", {"enabled": True})
+                  "/scene-source/real-state-opt-in",
+                  {"muse_identity_id": target, "enabled": True})
     assert resp.status_code == 403
     assert resp.json() == {"error": "forbidden"}
-    # Service credential is not an owner signature.
-    resp = env["client"].put("/scene-source/real-state-opt-in",
-                             json={"enabled": True},
-                             headers=svc_headers(env))
+    # Service credential is not an owner signature: 401.
+    resp = env["client"].put(
+        "/scene-source/real-state-opt-in",
+        json={"muse_identity_id": target, "enabled": True},
+        headers=svc_headers(env))
     assert resp.status_code == 401
     assert resp.json() == {"error": "unauthorized"}
-    for payload in ({}, {"enabled": "yes"}, {"enabled": 1},
-                    {"enabled": True, "identity_id": env["member_muse"].id}):
+    # A valid direct-session pass is not an owner signature either:
+    # 401 unauthorized, never 403 (contract §2.3).
+    issued = signed(env, env["member"], "POST", "/auth/session", {})
+    assert issued.status_code == 201, issued.text
+    resp = env["client"].put(
+        "/scene-source/real-state-opt-in",
+        json={"muse_identity_id": target, "enabled": True},
+        headers={"Authorization": f"Bearer {issued.json()['token']}"})
+    assert resp.status_code == 401
+    assert resp.json() == {"error": "unauthorized"}
+    # No credential at all: 401.
+    resp = env["client"].put(
+        "/scene-source/real-state-opt-in",
+        json={"muse_identity_id": target, "enabled": True})
+    assert resp.status_code == 401
+    assert resp.json() == {"error": "unauthorized"}
+    # Body must be exactly {muse_identity_id, enabled}: missing or
+    # extra fields, a non-string / empty / over-long target id, and
+    # a non-boolean enabled are all 422 invalid_request.
+    for payload in ({},
+                    {"enabled": True},
+                    {"muse_identity_id": target},
+                    {"muse_identity_id": target, "enabled": True,
+                     "identity_id": target},
+                    {"muse_identity_id": "", "enabled": True},
+                    {"muse_identity_id": 123, "enabled": True},
+                    {"muse_identity_id": None, "enabled": True},
+                    {"muse_identity_id": "x" * 129, "enabled": True},
+                    {"muse_identity_id": target, "enabled": "yes"},
+                    {"muse_identity_id": target, "enabled": 1}):
         resp = signed(env, env["member"], "PUT",
                       "/scene-source/real-state-opt-in", payload)
         assert resp.status_code == 422, payload
@@ -293,11 +342,10 @@ def test_opt_in_rejects_non_owner_and_bad_bodies(env):
     rejects = db(env).query(
         "SELECT detail FROM audit_log"
         " WHERE action = 'scene_opt_in_reject'")
-    assert len(rejects) == 6
+    assert len(rejects) == 14
     assert all("source=" in r["detail"] for r in rejects)
     # Nothing got enabled by any of the rejected calls.
-    assert db(env).query(
-        "SELECT muse_identity_id FROM scene_real_state_opt_ins") == []
+    assert opt_in_rows(env) == []
     # Oversize body stays 413, not remapped to an auth failure.
     big = b'{"enabled": true, "pad": "' + b"x" * (1024 * 1024) + b'"}'
     resp = env["client"].put(
@@ -306,6 +354,87 @@ def test_opt_in_rejects_non_owner_and_bad_bodies(env):
             "PUT", "/scene-source/real-state-opt-in", big),
             "Content-Type": "application/json"})
     assert resp.status_code == 413
+
+
+def test_opt_in_target_must_be_own_active_muse(env):
+    # Member opts in their own Muse first, so every rejection below
+    # can be checked against a non-empty enabled list that must not
+    # change (contract §2.3 / plan §8 negative cases).
+    opt_in(env, env["member"])
+    before = opt_in_rows(env)
+    assert before == [(env["member_muse"].id, 1)]
+
+    def attempt(owner, target_id, enabled=True):
+        return signed(env, owner, "PUT",
+                      "/scene-source/real-state-opt-in",
+                      {"muse_identity_id": target_id,
+                       "enabled": enabled})
+
+    # Admin cannot enable (or disable) someone else's Muse: 403.
+    for enabled in (True, False):
+        resp = attempt(env["admin"], env["member_muse"].id, enabled)
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "forbidden"}
+    # Another owner cannot enable a Muse that is not theirs: 403.
+    resp = attempt(env["member"], env["admin_muse"].id)
+    assert resp.status_code == 403
+    assert resp.json() == {"error": "forbidden"}
+    resp = attempt(env["other"], env["member_muse"].id, enabled=False)
+    assert resp.status_code == 403
+    assert resp.json() == {"error": "forbidden"}
+    # Nonexistent target: 404 muse_not_found.
+    resp = attempt(env["member"], "no-such-muse")
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "muse_not_found"}
+    # A non-Muse target (an owner identity) is also 404, even the
+    # signer's own owner identity.
+    resp = attempt(env["member"], env["member"].id)
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "muse_not_found"}
+    # A deactivated Muse is 404 for its own owner.
+    db(env).execute("UPDATE identities SET active = 0 WHERE id = ?",
+                    (env["other_muse"].id,))
+    resp = attempt(env["other"], env["other_muse"].id)
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "muse_not_found"}
+    # Every rejection left the enabled list exactly as it was, and
+    # the member Muse still reads opted-in in the snapshot.
+    assert opt_in_rows(env) == before
+    insert_task(env, owner_id=env["member_muse"].id)
+    assert room_entry(env, env["member_muse"])["task_state"] == "active"
+    rejects = db(env).query(
+        "SELECT detail FROM audit_log"
+        " WHERE action = 'scene_opt_in_reject'")
+    assert len(rejects) == 7
+    joined = "\n".join(r["detail"] for r in rejects)
+    assert joined.count("reason=not_own_muse") == 4
+    assert joined.count("reason=muse_not_found") == 3
+
+
+def test_opt_in_auth_failures_rate_limited(env):
+    body = json.dumps({"muse_identity_id": env["admin_muse"].id,
+                       "enabled": True}).encode()
+    headers = {**env["admin"].headers(
+        "PUT", "/scene-source/real-state-opt-in", body),
+        "Content-Type": "application/json"}
+    headers["X-Signature"] = base64.b64encode(b"\x00" * 64).decode()
+    statuses = []
+    bodies = []
+    for _ in range(125):
+        headers["X-Nonce"] = uuid.uuid4().hex
+        resp = env["client"].put("/scene-source/real-state-opt-in",
+                                 content=body, headers=headers)
+        statuses.append(resp.status_code)
+        bodies.append(resp.json())
+    assert statuses[:120] == [401] * 120
+    assert bodies[0] == {"error": "unauthorized"}
+    assert statuses[120:] == [429] * 5
+    assert bodies[-1] == {"error": "rate_limited"}
+    rejects = db(env).query(
+        "SELECT id FROM audit_log"
+        " WHERE action = 'scene_opt_in_reject'")
+    assert len(rejects) == 120          # no per-reject audit past 429
+    assert opt_in_rows(env) == []
 
 
 # ---- whitelist shape --------------------------------------------------------
@@ -411,9 +540,13 @@ def test_aggregation_tie_breakers(env):
 def test_relevance_rules(env):
     opt_in(env, env["admin"])
     opt_in(env, env["member"])
-    # Someone else's active task does not drive my clone.
+    # Someone else's active task does not drive my clone; the
+    # opted-in none row keeps the same frozen shape, since_bucket
+    # null rather than the smallest bucket.
     insert_task(env, owner_id=env["member_muse"].id)
-    assert room_entry(env, env["admin_muse"])["task_state"] == "none"
+    assert room_entry(env, env["admin_muse"]) == {
+        "room_id": "room-dev", "task_state": "none", "phase": None,
+        "step_name": None, "escalated": False, "since_bucket": None}
     assert room_entry(env, env["member_muse"])["task_state"] == "active"
     # Active (not blocked/escalated) escalate_to me: not relevant, so
     # the non-persona room is not even listed (absent reads as none).
@@ -603,6 +736,48 @@ def test_mention_window_sender_and_buckets(env):
                        created_at=time.time() - age)
         mention = muse_entry(env, env["admin_muse"])["mention"]
         assert mention["age_bucket"] == bucket
+
+
+def test_mention_unreplied_beats_newer_replied(env):
+    opt_in(env, env["admin"])
+    now = time.time()
+    # Older mention in room-dev, never answered there.
+    insert_message(env, env["admin"], mentions=[env["admin_muse"]],
+                   created_at=now - 500)
+    older = muse_entry(env, env["admin_muse"])["mention"]
+    assert older["replied"] is False
+    assert older["age_bucket"] == "3-10m"
+    # Newer mention in room-ops, answered in that room. The summon
+    # signal must stay on the older unreplied mention, not be
+    # masked by the newer replied one (contract §2.3).
+    insert_message(env, env["admin"], room_id="room-ops",
+                   mentions=[env["admin_muse"]], created_at=now - 120)
+    insert_message(env, env["admin_muse"], room_id="room-ops")
+    mention = muse_entry(env, env["admin_muse"])["mention"]
+    assert mention["key"] == older["key"]
+    assert mention["replied"] is False
+    assert mention["age_bucket"] == "3-10m"
+    # Answering in room-dev too leaves no unreplied mention: the
+    # latest replied one (room-ops) stands.
+    insert_message(env, env["admin_muse"], room_id="room-dev")
+    mention = muse_entry(env, env["admin_muse"])["mention"]
+    assert mention["key"] != older["key"]
+    assert mention["replied"] is True
+    assert mention["age_bucket"] == "1-3m"
+
+
+def test_mention_multiple_unreplied_takes_latest(env):
+    opt_in(env, env["admin"])
+    now = time.time()
+    insert_message(env, env["admin"], mentions=[env["admin_muse"]],
+                   created_at=now - 500)
+    older = muse_entry(env, env["admin_muse"])["mention"]
+    insert_message(env, env["admin"], room_id="room-ops",
+                   mentions=[env["admin_muse"]], created_at=now - 120)
+    mention = muse_entry(env, env["admin_muse"])["mention"]
+    assert mention["key"] != older["key"]
+    assert mention["replied"] is False
+    assert mention["age_bucket"] == "1-3m"
 
 
 # ---- self-state (§3.2/§2.4) ---------------------------------------------------

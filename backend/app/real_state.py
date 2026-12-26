@@ -3,8 +3,9 @@ contract-freeze-v1 §2.3/§2.4).
 
 GET /scene-source/state returns only the whitelisted derived enums:
 presence, self_state, per-room aggregated task_state/phase/step_name/
-escalated/since_bucket, the latest admin mention (HMAC key + age
-bucket + replied), and admin presence/waiting_approval. Task titles,
+escalated/since_bucket, the admin mention picked unreplied-first
+(HMAC key + age bucket + replied), and admin
+presence/waiting_approval. Task titles,
 summaries, message text, persona_text, raw last_seen/updated_at and
 mention ids/text are never selected into the snapshot.
 
@@ -163,11 +164,12 @@ def _relevant(task, identities: dict, admin_id) -> dict:
 
 
 def _none_room(room_id: str) -> dict:
-    # since_bucket has no null in the frozen enum; a none row carries
-    # the smallest bucket and task_state=none dominates its meaning.
+    # Contract §2.3 frozen none-row shape: phase/step_name/
+    # since_bucket all null, escalated false -- the smallest bucket
+    # must not impersonate a task.
     return {"room_id": room_id, "task_state": "none", "phase": None,
             "step_name": None, "escalated": False,
-            "since_bucket": "<10m"}
+            "since_bucket": None}
 
 
 def _mention_secret(conn) -> bytes:
@@ -281,7 +283,13 @@ def build_snapshot(store, now: float | None = None) -> dict:
                         "since_bucket": _since_bucket(task, now),
                     })
 
-        # Latest admin mention per opted-in Muse inside the window.
+        # Admin mention per opted-in Muse inside the window,
+        # unreplied first (contract §2.3): the latest unreplied
+        # mention wins over any newer replied one, so a summon the
+        # Muse has not answered yet is never masked by a later
+        # answered mention; with none unreplied, the latest replied
+        # one stands. replied = the Muse has spoken in the same
+        # room after the mention.
         mentions: dict[str, dict] = {}
         enabled_ids = [r["muse_id"] for r in muse_rows
                        if opt_ins.get(r["muse_id"])]
@@ -289,30 +297,38 @@ def build_snapshot(store, now: float | None = None) -> dict:
             placeholders = ",".join("?" * len(enabled_ids))
             rows = conn.execute(
                 "SELECT mt.identity_id AS muse_id, msg.id AS message_id,"
-                " msg.room_id, msg.created_at FROM mentions mt"
+                " msg.created_at,"
+                " EXISTS (SELECT 1 FROM messages reply"
+                "  WHERE reply.room_id = msg.room_id"
+                "  AND reply.sender_id = mt.identity_id"
+                "  AND reply.id > msg.id) AS replied"
+                " FROM mentions mt"
                 " JOIN messages msg ON msg.id = mt.message_id"
                 f" WHERE mt.identity_id IN ({placeholders})"
                 " AND msg.sender_id = ? AND msg.created_at > ?"
                 " ORDER BY msg.created_at DESC, msg.id DESC",
                 (*enabled_ids, admin_id,
                  now - MENTION_WINDOW_SECONDS)).fetchall()
-            latest: dict[str, object] = {}
+            picked: dict[str, object] = {}
             for r in rows:
-                latest.setdefault(r["muse_id"], r)
-            if latest:
+                # Rows arrive newest first: the first row per Muse
+                # is the latest overall (the replied fallback); a
+                # later unreplied row replaces a replied pick, and
+                # the first unreplied row met is the latest
+                # unreplied, after which nothing replaces it.
+                current = picked.get(r["muse_id"])
+                if current is None or (current["replied"]
+                                       and not r["replied"]):
+                    picked[r["muse_id"]] = r
+            if picked:
                 secret = _mention_secret(conn)
-                for muse_id, r in latest.items():
-                    replied = conn.execute(
-                        "SELECT 1 FROM messages WHERE room_id = ?"
-                        " AND sender_id = ? AND id > ? LIMIT 1",
-                        (r["room_id"], muse_id,
-                         r["message_id"])).fetchone() is not None
+                for muse_id, r in picked.items():
                     mentions[muse_id] = {
                         "key": hmac.new(
                             secret, str(r["message_id"]).encode(),
                             hashlib.sha256).hexdigest(),
                         "age_bucket": _age_bucket(now - r["created_at"]),
-                        "replied": replied,
+                        "replied": bool(r["replied"]),
                     }
 
     muses = []
