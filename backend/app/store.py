@@ -157,6 +157,37 @@ CREATE TABLE IF NOT EXISTS service_credentials (
 );
 CREATE INDEX IF NOT EXISTS idx_service_credentials_service
     ON service_credentials(service_id, status);
+-- Real-state opt-in (real-state plan v3 §5.2, contract §2.3): one row
+-- per Muse whose owner has confirmed derived-state disclosure to the
+-- scene. No row = disabled (default for everyone); only the owner can
+-- flip their own Muse via PUT /scene-source/real-state-opt-in, and
+-- every flip is audited. The same opt-in gates self-state reports.
+CREATE TABLE IF NOT EXISTS scene_real_state_opt_ins (
+    muse_identity_id TEXT PRIMARY KEY REFERENCES identities(id),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT,
+    updated_at REAL NOT NULL
+);
+-- Owner-side self reports (plan §3.2, contract §2.4): enum + expiry
+-- only, never content/step/title. Expired rows read as idle.
+CREATE TABLE IF NOT EXISTS scene_self_states (
+    identity_id TEXT PRIMARY KEY REFERENCES identities(id),
+    state TEXT NOT NULL
+        CHECK (state IN ('busy','reporting','waiting_owner','idle')),
+    expires_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+-- Successful GET /scene-source/state pulls, aggregated per hour per
+-- credential (contract §2.3): one counter row per hour instead of an
+-- audit row per pull (the scene polls every few seconds); snapshot
+-- content is never recorded.
+CREATE TABLE IF NOT EXISTS scene_state_pull_audit (
+    hour_start REAL NOT NULL,
+    credential_id TEXT NOT NULL,
+    pulls INTEGER NOT NULL DEFAULT 0,
+    last_pull_at REAL NOT NULL,
+    PRIMARY KEY (hour_start, credential_id)
+);
 CREATE TABLE IF NOT EXISTS personas (
     room_id TEXT NOT NULL REFERENCES rooms(id),
     muse_identity_id TEXT NOT NULL REFERENCES identities(id),
