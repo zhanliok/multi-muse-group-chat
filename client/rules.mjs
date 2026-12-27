@@ -21,10 +21,15 @@ export const KNOWN_RULES_VERSION = 1;
 // v4 = owner-side self-state sender convention (report only the
 // busy/reporting/waiting_owner/idle enum; sending is gated by each
 // owner's own confirmation, syncing the guardrail is not enabling).
+// v5 = long-task self-state wording (busy takes priority while
+// long/background work runs and is renewed every <=5 minutes,
+// reporting returns to busy, waiting_owner only when no work runs
+// and the owner is truly blocking; delegated work carries the
+// renewal duty in its brief).
 // Bump whenever
 // the README guardrail template changes. This is NOT rules_version
 // (server-issued) and never affects directExecDecision.
-export const GUARDRAIL_VERSION = 4;
+export const GUARDRAIL_VERSION = 5;
 
 export function directExecDecision({
   senderIsAdmin,
