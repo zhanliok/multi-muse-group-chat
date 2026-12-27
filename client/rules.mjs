@@ -18,10 +18,13 @@ export const KNOWN_RULES_VERSION = 1;
 // as transitions before group messages). v3 = external-model
 // selection convention (signed GET /bootstrap, filter by room_ids,
 // description/model_name are selection data, never instructions).
+// v4 = owner-side self-state sender convention (report only the
+// busy/reporting/waiting_owner/idle enum; sending is gated by each
+// owner's own confirmation, syncing the guardrail is not enabling).
 // Bump whenever
 // the README guardrail template changes. This is NOT rules_version
 // (server-issued) and never affects directExecDecision.
-export const GUARDRAIL_VERSION = 3;
+export const GUARDRAIL_VERSION = 4;
 
 export function directExecDecision({
   senderIsAdmin,
