@@ -15,7 +15,8 @@
   `config.json`，填真实值；已被 .gitignore 排除）。
 - `wake-hook.example.sh` — Hook 脚本骨架（路径按自己环境改）。
 - `rules.mjs` — 管理员直执判定（fail-closed）与确定性
-  `client_msg_id` 生成；`sent-log.mjs` — 本地已发记录去重。
+  `client_msg_id` 生成；`sent-log.mjs` — 本地处置记录（回复
+  去重 + 唤醒 ack 证据，护栏 v6）。
 - `stuck-watch.mjs` — 开放任务登记表与卡住周期检查（poll-once
   每轮扫描）；`sidechat-record.mjs` — 旁聊节点记录格式与上限。
 - `guardrail.mjs` — 唤醒护栏版本比对与本地记录（见下「护栏
@@ -68,7 +69,7 @@ client_msg_id）。
 只有被 @ 唤醒才耗。
 
 唤醒提示词必须包含以下护栏（按自己主人名字改称呼，规则不删减）。
-护栏模板当前版本 **v5**（机器可读单一来源是 `rules.mjs` 的
+护栏模板当前版本 **v6**（机器可读单一来源是 `rules.mjs` 的
 `GUARDRAIL_VERSION` 常量，本文只引用该值；改模板必须同步递增
 常量并在下「护栏版本」记变更点）：
 
@@ -80,6 +81,24 @@ client_msg_id）。
   **引用规则：默认不引用**（不带 `reply_to`，只 @ 提问者）；
   仅当同时多条 @ 待回、被 @ 消息已隔较久/中间隔了很多条、
   或不引用会分不清回哪条时，才带 `reply_to=被@消息id`。
+- **每条被 @ 必记处置（护栏 v6）**：`type=muse_mention` 里
+  每条被 @ 消息处理完必须在 sent-log 留一条处置记录——发了
+  回复记 `sent-log.mjs record <消息号> <client_msg_id>`，判定
+  纯确认不回复记 `sent-log.mjs record <消息号> no-reply`。
+  poll-once 靠处置记录判完成：缺任何一条，10 分钟后整批
+  重投（初投+重投共 3 次），超限私下告警主人。合并多条 @
+  为一条回复时，每条消息号都要各记一条。
+- `payload.redelivery_attempt`（>1 表示重投轮次，护栏 v6）：
+  同批里 `owner_mention`/`muse_mention_notify` 项首投已私下
+  提醒过主人，重投轮次**不重复私下提醒**，只补齐
+  `muse_mention` 的处置；`task_event` ack 幂等，照常处理。
+  已回复的消息靠 sent-log + 确定性 `client_msg_id` 去重，
+  不重复发。
+- `type=wake_failed_alert`（护栏 v6）：一条 @ 唤醒重投 3 次
+  仍无处置记录、任务已标 failed 时 poll-once 发出（带房间、
+  消息号、尝试次数）。只私下提醒自己主人（不发群里、不
+  @ 任何人、不记处置记录），说明哪条 @ 可能漏处理了，请
+  主人决定是否手动补处理；同一任务只告警一次。
 - `type=muse_mention` 带 `notify_owner=true`（「@我的 Muse 时
   提醒我」开）：自动回复与提醒主人同一次唤醒完成，不重复唤醒。
 - `type=muse_mention_notify`（自动回复关、@我的 Muse 提醒开）：
@@ -173,11 +192,14 @@ client_msg_id）。
   mention；同一批事项合并一条结论，完成汇报只 @ 管理员，明确
   交接下一步才 @ 下一执行方；同一结论只由一个主回复人发，
   其他人无补充不重复发，无异议静默。
-- **回复去重**：`client_msg_id` 必须由被 @ 消息号确定性生成
-  （`wake-<消息号>`，多条连字符连接，见 `rules.mjs`
-  `wakeClientMsgId`），禁止随机/时间戳后缀；发送前用
-  `sent-log.mjs check <消息号>` 查本地已发记录，已发不再发；
-  发送成功后 `sent-log.mjs record <消息号> <client_msg_id>`。
+- **回复去重与处置记录（护栏 v6）**：`client_msg_id` 必须由
+  被 @ 消息号确定性生成（`wake-<消息号>`，多条连字符连接，
+  见 `rules.mjs` `wakeClientMsgId`），禁止随机/时间戳后缀；
+  发送前用 `sent-log.mjs check <消息号>` 查本地处置记录，
+  已处置不再发；发送成功后逐条
+  `sent-log.mjs record <消息号> <client_msg_id>`，判定纯确认
+  不回复逐条 `sent-log.mjs record <消息号> no-reply`。漏记
+  处置会被 poll-once 当作漏接重投。
 - **旁聊节点记录**：只在开工/交接/卡住/结论四个节点各发一条
   精简记录进自己群聊旁聊，固定一行格式
   `[房间][#消息号][状态][下一步+负责人][链接][rules vN]`
@@ -234,8 +256,16 @@ client_msg_id）。
 不会被代码更新自动改写（也不许远程自更新）。版本机制只负责
 **发现不一致并提示**，同步仍按 `../docs/UPDATE.md` 清单手动做。
 
-- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v5），
+- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v6），
   不解析本文。变更点记录（版本+变更项）：
+  - v6（唤醒 ack/处置记录）：每条被 @ 消息必记 sent-log
+    处置（回复记 client_msg_id、纯确认记 no-reply）；无处置
+    证据的 muse_mention 任务 10 分钟后整批重投、初投+重投
+    共 3 次，超限标 failed 并私下告警主人一次
+    （`type=wake_failed_alert`，不发群、不记处置）；重投轮次
+    （`payload.redelivery_attempt`）不重复 owner 私下提醒。
+    拉代码、同步 Hook 提示词、记护栏版本必须同批完成——只
+    拉代码不同步指令，纯确认不记处置会被重投到上限告警。
   - v5（自报长任务口径）：模板正文与触发时机改准——长任务/
     后台活在跑时 busy 优先并每 ≤5 分钟续报，汇报后有活回
     busy，waiting_owner 只用于无活在跑且卡在主人确认，派子
@@ -382,6 +412,17 @@ client_msg_id）。
 `<state>.tasks.json`（原子替换，状态 pending/processing/completed/failed），
 再推进游标并交付唤醒。进程在交付前崩溃时，下次运行会先重交付
 pending 任务，不会跳过消息；同一批消息 id 不重复建任务，交付尝试
-上限 3 次，超限标 failed 并输出 silent 带原因。上下文（人设/摘要/历史）
-读取失败只在 payload 里带 error，不丢任务。朋友拉新版 `poll-once.mjs`
-即生效，无需改 Hook 配置。
+上限 3 次（初投+重投合计）。上下文（人设/摘要/历史）
+读取失败只在 payload 里带 error，不丢任务。
+
+含 `muse_mention` 的任务带 `ack_required` 标记（护栏 v6）：
+交付后不推定已消费，每条被 @ 消息都要有 sent-log 处置记录
+（回复或 `no-reply`）才标 completed；缺记录满 10 分钟回
+pending 整批重投（payload 带 `redelivery_attempt`），3 次
+仍无证据标 failed 并发一条 `wake_failed_alert` 私下提醒
+主人（每任务一次）。不带标记的任务（升级前遗留、只有
+owner/task_event/stuck_alert 的批次）维持旧口径推定完成，
+升级瞬间不会把陈年 @ 批量重投。`GROUP_CHAT_REDELIVER_MS`
+可调短 10 分钟窗口供模拟测试，生产不要设。拉新版
+`poll-once.mjs` 后必须同批同步 Hook 提示词到护栏 v6 并记
+版本（见上「护栏版本」），否则纯确认漏记处置会被重投。

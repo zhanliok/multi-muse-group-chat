@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { api, loadConfig } from './signed-client.mjs';
 import { buildWakeItems } from './wake-items.mjs';
+import { hasDisposition, loadSentLog, sentLogPath } from './sent-log.mjs';
 import { effectiveAutoReply } from './rules.mjs';
 import { attachGuardrail } from './guardrail.mjs';
 import {
@@ -71,11 +72,59 @@ const dry = process.env.HATCH_HOOK_DRY_RUN === '1';
 // Mentions are persisted as a task BEFORE cursors advance and before
 // delivery. If this process crashes after persisting, the next run
 // redelivers the pending task instead of skipping those messages.
-// States: pending -> processing (handed to executor) -> completed
-// (next cycle start: previous handoff is presumed consumed) / failed
-// (attempts exhausted). Same message ids never create a second task.
+// States: pending -> processing (handed to executor) -> completed /
+// failed (attempts exhausted). Same message ids never create a
+// second task.
+//
+// Ack evidence (wake-miss fix plan §4, guardrail v6): a task whose
+// payload contains muse_mention items is created ack_required and
+// only completes once EVERY @-ed message has a sent-log disposition
+// record (reply sent, or 'no-reply' for a deliberate pure-
+// confirmation skip). Without evidence it stays processing for
+// REDELIVER_MS, then returns to pending for redelivery; attempts
+// cap at MAX_TASK_ATTEMPTS total (initial + redeliveries), after
+// which it fails and the owner gets one private wake_failed_alert.
+// Tasks without ack_required (pre-upgrade leftovers, owner/stuck/
+// task-event-only batches) keep the old presumed-consumed rule, so
+// an upgrade never bulk-redelivers stale mentions.
 const tasksPath = process.env.GROUP_CHAT_TASKS || (statePath ? statePath + '.tasks.json' : null);
 const MAX_TASK_ATTEMPTS = 3;
+// GROUP_CHAT_REDELIVER_MS shortens the ack window for simulation
+// tests (three-party acceptance); production default is 10 minutes.
+const REDELIVER_MS = (() => {
+  const raw = Number(process.env.GROUP_CHAT_REDELIVER_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 10 * 60 * 1000;
+})();
+
+function ackMessageIds(task) {
+  const ids = [];
+  for (const item of task.payload?.items || []) {
+    if (item.type !== 'muse_mention') continue;
+    for (const m of item.messages || []) ids.push(m.id);
+  }
+  return [...new Set(ids)];
+}
+
+function taskAcked(task, sentLog) {
+  const ids = ackMessageIds(task);
+  return ids.length > 0 && ids.every(id => hasDisposition(sentLog, id));
+}
+
+function wakeFailedAlertItem(task) {
+  const rooms = new Set();
+  for (const item of task.payload?.items || []) {
+    for (const m of item.messages || []) {
+      if (m.room_id) rooms.add(m.room_id);
+    }
+  }
+  return {
+    type: 'wake_failed_alert',
+    task_id: task.id,
+    attempts: task.attempts || 0,
+    message_ids: ackMessageIds(task),
+    room_ids: [...rooms],
+  };
+}
 function atomicWrite(file, text) {
   const tmp = file + '.tmp-' + process.pid;
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -111,23 +160,69 @@ function poll(who, after, signal) {
 
 try {
   // Recover unfinished tasks first: pending = persisted but never
-  // delivered (crash) -> redeliver now. processing = delivered last
-  // cycle -> presumed consumed, mark completed.
+  // delivered (crash) -> redeliver now. processing = delivered in
+  // an earlier cycle: ack_required tasks complete only with a
+  // disposition record for every @-ed message, redeliver after
+  // REDELIVER_MS without evidence, and fail with one private owner
+  // alert once attempts are exhausted; other processing tasks keep
+  // the presumed-consumed rule.
   if (!dry && tasksPath) {
     const store = loadTasks();
+    const sentLog = loadSentLog(sentLogPath());
+    const now = Date.now();
     let changed = false;
-    for (const t of store.tasks) if (t.status === 'processing') { t.status = 'completed'; t.updated_at = Date.now(); changed = true; }
+    const failedAlerts = [];
+    const failTask = t => {
+      t.status = 'failed'; t.updated_at = now; changed = true;
+      if (t.ack_required && !t.owner_alerted) {
+        // Marked (and persisted below) BEFORE the alert wake is
+        // delivered, so it can never alert twice.
+        t.owner_alerted = true;
+        failedAlerts.push(wakeFailedAlertItem(t));
+      }
+    };
+    for (const t of store.tasks) {
+      if (t.status !== 'processing') continue;
+      if (!t.ack_required || taskAcked(t, sentLog)) {
+        t.status = 'completed'; t.updated_at = now; changed = true;
+      } else if (now - (t.updated_at || t.created_at || 0) >= REDELIVER_MS) {
+        if ((t.attempts || 0) >= MAX_TASK_ATTEMPTS) failTask(t);
+        else { t.status = 'pending'; changed = true; }
+      }
+      // else: still inside the ack window, stays processing.
+    }
+    if (failedAlerts.length) {
+      saveTasks(store);
+      const payload = attachGuardrail(
+        { items: failedAlerts, settings: state.settings || null });
+      console.log(JSON.stringify(
+        { decision: 'wake', reason: 'wake task failed, owner alert', payload }));
+      process.exit(0);
+    }
     const pendingTask = store.tasks.find(t => t.status === 'pending');
     if (pendingTask) {
       pendingTask.attempts = (pendingTask.attempts || 0) + 1;
       if (pendingTask.attempts > MAX_TASK_ATTEMPTS) {
-        pendingTask.status = 'failed'; pendingTask.updated_at = Date.now(); saveTasks(store);
-        console.log(JSON.stringify({ decision: 'silent', reason: 'wake task failed after retries: ' + pendingTask.id }));
+        failTask(pendingTask);
+        saveTasks(store);
+        if (failedAlerts.length) {
+          const payload = attachGuardrail(
+            { items: failedAlerts, settings: state.settings || null });
+          console.log(JSON.stringify(
+            { decision: 'wake', reason: 'wake task failed, owner alert', payload }));
+        } else {
+          console.log(JSON.stringify({ decision: 'silent', reason: 'wake task failed after retries: ' + pendingTask.id }));
+        }
         process.exit(0);
       }
       pendingTask.status = 'processing'; pendingTask.updated_at = Date.now(); saveTasks(store);
       // Guardrail status is re-injected as of redelivery time, not
-      // the stale value persisted with the task.
+      // the stale value persisted with the task. redelivery_attempt
+      // tells the executor this is a repeat round (guardrail v6:
+      // do not repeat owner private reminders for non-muse_mention
+      // items in a mixed batch; only finish the muse_mention
+      // dispositions).
+      pendingTask.payload.redelivery_attempt = pendingTask.attempts;
       attachGuardrail(pendingTask.payload);
       console.log(JSON.stringify({ decision: 'wake', reason: 'group chat mention (recovered)', payload: pendingTask.payload }));
       process.exit(0);
@@ -177,7 +272,10 @@ try {
           const store = loadTasks();
           const key = alerts.map(a => 'stuck_alert:' + a.dedup_key).join('|');
           if (!store.tasks.some(t => t.id === key)) {
+            // stuck_alert never needs ack evidence: the registry
+            // reminded flag already guarantees exactly-once.
             store.tasks.push({ id: key, status: 'processing', attempts: 1,
+              ack_required: false,
               created_at: Date.now(), updated_at: Date.now(), payload });
             saveTasks(store);
           }
@@ -335,7 +433,11 @@ try {
         process.exit(0);
       }
       if (!existing) {
-        store.tasks.push({ id: key, status: 'pending', attempts: 0, created_at: Date.now(), updated_at: Date.now(), payload });
+        store.tasks.push({ id: key, status: 'pending', attempts: 0,
+          // Only muse_mention batches owe disposition evidence;
+          // owner/task-event-only batches complete as before.
+          ack_required: items.some(i => i.type === 'muse_mention'),
+          created_at: Date.now(), updated_at: Date.now(), payload });
         saveTasks(store); // persisted BEFORE cursor advance / delivery
       }
       if (process.env.GROUP_CHAT_SIMULATE_CRASH === 'after-persist') process.exit(70);

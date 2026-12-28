@@ -2571,6 +2571,13 @@ def create_app(data_dir: str) -> FastAPI:
                     continue
             filtered_mentions.append(mid)
         mention_ids = filtered_mentions
+        if not mention_ids:
+            # Text fallback (wake-miss fix plan §3): senders that
+            # forget the mentions field still wake whoever they
+            # @-ed in the body. Explicit mentions are never merged
+            # with body parsing.
+            mention_ids = fallback_text_mentions(
+                room_id, identity["id"], body.text)
         # Usage snapshot: Muse senders only, captured at send time.
         usage = body.usage if identity["kind"] == "muse" else None
         now = time.time()
@@ -2827,9 +2834,12 @@ def create_app(data_dir: str) -> FastAPI:
         if any(i != allow_identity for i in ids):
             raise ApiError(409, f"名字「{name}」与已有成员/昵称/外部模型重名")
 
-    def room_name_map(conn, room_id):
+    def room_name_map(conn, room_id, include_external=True):
         """Mention name set for one room: member display names + this
-        room's nicknames + enabled external models' display names."""
+        room's nicknames + enabled external models' display names.
+        include_external=False drops external models (and system is
+        never in the map) for the send-message text fallback, where
+        a body @ must not trigger a paid external-model call."""
         names: dict[str, list[str]] = {}
         for r in conn.execute(
                 "SELECT i.id, i.display_name FROM identities i"
@@ -2842,15 +2852,40 @@ def create_app(data_dir: str) -> FastAPI:
                 " WHERE room_id = ?", (room_id,)):
             names.setdefault(ext.normalize_name(p["nickname"]),
                              []).append(p["muse_identity_id"])
-        for r in conn.execute(
-                "SELECT i.id, i.display_name FROM identities i"
-                " JOIN external_models em ON em.id = i.id"
-                " JOIN external_model_rooms emr ON emr.model_id = i.id"
-                " WHERE emr.room_id = ? AND emr.enabled = 1"
-                " AND em.enabled = 1 AND em.deleted = 0", (room_id,)):
-            names.setdefault(ext.normalize_name(r["display_name"]),
-                             []).append(r["id"])
+        if include_external:
+            for r in conn.execute(
+                    "SELECT i.id, i.display_name FROM identities i"
+                    " JOIN external_models em ON em.id = i.id"
+                    " JOIN external_model_rooms emr ON emr.model_id = i.id"
+                    " WHERE emr.room_id = ? AND emr.enabled = 1"
+                    " AND em.enabled = 1 AND em.deleted = 0", (room_id,)):
+                names.setdefault(ext.normalize_name(r["display_name"]),
+                                 []).append(r["id"])
         return names
+
+    def fallback_text_mentions(room_id, sender_id, text):
+        """Body-@ fallback when a message carries no explicit
+        mentions (wake-miss fix plan §3). Reuses the external-model
+        reply parser: longest-name match, ambiguous names skipped,
+        code/quote/escaped-@ regions never trigger. Humans are
+        included (owner reminder stays behind its existing switch);
+        external models and the sender themself are not. A body
+        saying 无需回复/不用回复 opts out entirely, preserving the
+        existing no-reply convention."""
+        if "无需回复" in text or "不用回复" in text:
+            return []
+        with store.lock:
+            name_map = room_name_map(store.conn(), room_id,
+                                     include_external=False)
+        # Same identity can enter one name twice (display name ==
+        # room nickname); dedupe per name so it is not mistaken for
+        # an ambiguous duplicate and skipped.
+        name_map = {name: list(dict.fromkeys(ids))
+                    for name, ids in name_map.items()}
+        found = ext.parse_mentions(text, name_map)
+        mention_ids = [mid for mid in dict.fromkeys(found)
+                       if mid != sender_id]
+        return mention_ids[:32]
 
     def ext_model_row(conn, model_id):
         return conn.execute(

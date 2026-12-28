@@ -1530,3 +1530,114 @@ def test_chunk_rate_limit_separate_with_retry_after(env):
     # General budget is separate: ordinary endpoints still work.
     assert call(env["client"], env["member"], "GET",
                 "/members").status_code == 200
+
+
+# ---- wake-miss fix: body-@ fallback when mentions is empty ----
+
+def _send_fallback(env, who, text, cid, mentions=None):
+    payload = {"client_msg_id": cid, "text": text}
+    if mentions is not None:
+        payload["mentions"] = mentions
+    resp = call(env["client"], who, "POST", "/rooms/lobby/messages", payload)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def test_fallback_mention_by_display_name_and_nickname_wakes(env):
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/rooms/lobby/personas/{env['member_muse'].id}",
+                {"nickname": "小友"})
+    assert resp.status_code == 200, resp.text
+    by_nick = _send_fallback(env, env["admin"], "@小友 看一下", "fb-1")
+    assert by_nick["mentions"] == [env["member_muse"].id]
+    by_name = _send_fallback(env, env["admin"], "@Friend Muse 看一下", "fb-2")
+    assert by_name["mentions"] == [env["member_muse"].id]
+    # The fallback rows drive /events wake-up like explicit mentions.
+    events = call(env["client"], env["member_muse"], "GET",
+                  "/events?after_id=0&timeout=1&scope=mentions")
+    assert events.status_code == 200
+    assert [m["id"] for m in events.json()["messages"]] == [
+        by_nick["id"], by_name["id"]]
+
+
+def test_fallback_skipped_when_explicit_mentions_present(env):
+    sent = _send_fallback(env, env["admin"], "@Friend Muse @Admin Muse 看一下",
+                 "fb-3", mentions=[env["admin_muse"].id])
+    assert sent["mentions"] == [env["admin_muse"].id]
+
+
+def test_fallback_ignores_code_quote_and_escaped(env):
+    for cid, text in [
+            ("fb-4", "```\n@Friend Muse\n```"),
+            ("fb-5", "`@Friend Muse` 示例"),
+            ("fb-6", "> @Friend Muse 转发引用"),
+            ("fb-7", r"\@Friend Muse 转义")]:
+        assert _send_fallback(env, env["admin"], text, cid)["mentions"] == [], text
+
+
+def test_fallback_self_mention_removed_human_included(env):
+    sent = _send_fallback(env, env["admin_muse"], "@Admin Muse @Friend 看一下",
+                 "fb-8")
+    assert sent["mentions"] == [env["member"].id]
+
+
+def test_fallback_no_reply_wording_opts_out(env):
+    for cid, text in [("fb-9", "@Friend Muse 无需回复"),
+                      ("fb-10", "@Friend Muse 不用回复")]:
+        assert _send_fallback(env, env["admin"], text, cid)["mentions"] == [], text
+
+
+def test_fallback_multi_mention_dedupes(env):
+    sent = _send_fallback(env, env["admin"],
+                 "@Friend Muse @Friend @Friend Muse 一起看", "fb-11")
+    # mentions order in responses is not contractual; compare as set.
+    assert set(sent["mentions"]) == {env["member_muse"].id,
+                                      env["member"].id}
+    assert len(sent["mentions"]) == 2
+
+
+def test_fallback_same_identity_display_and_nickname_not_ambiguous(env):
+    # Nickname equal to the Muse's own display name puts the same
+    # identity in the name map twice; it must still resolve.
+    resp = call(env["client"], env["admin"], "PUT",
+                f"/admin/rooms/lobby/personas/{env['member_muse'].id}",
+                {"nickname": "Friend Muse"})
+    assert resp.status_code == 200, resp.text
+    sent = _send_fallback(env, env["admin"], "@Friend Muse 看一下", "fb-12")
+    assert sent["mentions"] == [env["member_muse"].id]
+
+
+def test_fallback_ambiguous_name_skipped(env):
+    store = Store(env["data_dir"])
+    for _ in range(2):
+        key = SigningKey.generate()
+        create_member(store, "Twin", bytes(key.verify_key),
+                      "Twin Muse " + uuid.uuid4().hex[:6],
+                      bytes(SigningKey.generate().verify_key))
+    sent = _send_fallback(env, env["admin"], "@Twin @Friend Muse 看一下", "fb-13")
+    assert sent["mentions"] == [env["member_muse"].id]
+
+
+def test_fallback_caps_at_32(env):
+    store = Store(env["data_dir"])
+    names = []
+    for i in range(17):
+        create_member(store, f"Owner{i}",
+                      bytes(SigningKey.generate().verify_key),
+                      f"Muse{i}",
+                      bytes(SigningKey.generate().verify_key))
+        names += [f"@Owner{i}", f"@Muse{i}"]
+    sent = _send_fallback(env, env["admin"], " ".join(names), "fb-14")
+    assert len(sent["mentions"]) == 32
+    assert len(set(sent["mentions"])) == 32
+
+
+def test_fallback_idempotent_resend_no_duplicate_mentions(env):
+    payload = {"client_msg_id": "fb-15", "text": "@Friend Muse 看一下"}
+    r1 = call(env["client"], env["admin"], "POST",
+              "/rooms/lobby/messages", payload)
+    r2 = call(env["client"], env["admin"], "POST",
+              "/rooms/lobby/messages", payload)
+    assert r1.status_code == 201 and r2.status_code == 200
+    assert r2.json()["id"] == r1.json()["id"]
+    assert r2.json()["mentions"] == [env["member_muse"].id]

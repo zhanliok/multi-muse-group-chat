@@ -732,3 +732,18 @@ def test_description_roundtrip_and_visibility(ext_env):
     assert row["description"] == ""
     boot = call(env["client"], env["member"], "GET", "/bootstrap").json()
     assert all(m["id"] != model["id"] for m in boot["external_models"])
+
+
+def test_body_fallback_never_mentions_external_model(ext_env):
+    # Wake-miss fix plan §3.5: with mentions empty, a body @ of an
+    # external model must not resolve (no paid call); a body @ of a
+    # Muse in the same message still resolves via the fallback.
+    env = ext_env
+    model = create_model(env)
+    sent = send(env, env["admin"], "@外部甲 你好", [], "fb-ext-1")
+    assert sent["mentions"] == []
+    sent = send(env, env["admin"], "@外部甲 @Friend Muse 看一下",
+                [], "fb-ext-2")
+    assert sent["mentions"] == [env["member_muse"].id]
+    time.sleep(0.3)
+    assert env["mock"].requests == []
