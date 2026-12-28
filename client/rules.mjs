@@ -26,10 +26,16 @@ export const KNOWN_RULES_VERSION = 1;
 // reporting returns to busy, waiting_owner only when no work runs
 // and the owner is truly blocking; delegated work carries the
 // renewal duty in its brief).
+// v6 = wake ack/disposition records (every @-ed message must leave
+// a sent-log disposition: reply client_msg_id, or 'no-reply' for a
+// deliberate pure-confirmation skip; unacked muse_mention tasks
+// redeliver after 10 minutes, 3 attempts total, then a private
+// wake_failed_alert to the owner; redelivery rounds do not repeat
+// owner private reminders).
 // Bump whenever
 // the README guardrail template changes. This is NOT rules_version
 // (server-issued) and never affects directExecDecision.
-export const GUARDRAIL_VERSION = 5;
+export const GUARDRAIL_VERSION = 6;
 
 export function directExecDecision({
   senderIsAdmin,

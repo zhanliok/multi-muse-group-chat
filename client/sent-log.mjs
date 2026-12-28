@@ -1,7 +1,11 @@
-// Local sent-reply log (three-issues plan v3 §5 layer 2): before
-// sending a wake reply, check whether this mentioned message was
-// already answered; after a successful send, record it. Combined
-// with the deterministic client_msg_id (rules.mjs) and the server
+// Local disposition log (three-issues plan v3 §5 layer 2,
+// wake-miss fix plan §4.1): every @-ed message the wake executor
+// handles must leave a record here — a sent reply records its
+// client_msg_id, a deliberate no-reply (pure confirmation) records
+// 'no-reply'. poll-once uses these records as ack evidence: a
+// muse_mention task with no disposition record for some message
+// is redelivered instead of presumed consumed. Combined with the
+// deterministic client_msg_id (rules.mjs) and the server
 // (sender, client_msg_id) unique dedup, a redelivered wake cannot
 // post the same reply twice.
 //
@@ -13,7 +17,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const MAX_ENTRIES = 200;
+// Per-message disposition records consume entries faster than
+// per-reply records did; 1000 keeps a 10-minute ack window from
+// evicting evidence that is still being checked.
+export const MAX_ENTRIES = 1000;
 
 export function sentLogPath() {
   if (process.env.GROUP_CHAT_SENT_LOG) return process.env.GROUP_CHAT_SENT_LOG;
@@ -31,6 +38,10 @@ export function loadSentLog(file) {
 export function hasSent(log, messageId) {
   return log.sent.some(e => e.message_id === messageId);
 }
+
+// Ack-evidence alias: a record means the message was disposed of
+// (replied to, or deliberately not replied to), not only sent.
+export const hasDisposition = hasSent;
 
 export function recordSent(log, messageId, clientMsgId, now = Date.now()) {
   if (!hasSent(log, messageId)) {
