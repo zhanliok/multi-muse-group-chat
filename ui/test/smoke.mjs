@@ -72,7 +72,7 @@ let html = window.document.getElementById('gc-root').innerHTML;
 assert(html.includes('大厅'), '首页渲染房间列表');
 assert(html.includes('[有人@我]'), '首页显示 @我 标记');
 assert(html.includes('gc-badge'), '首页显示未读角标');
-assert(html.includes('界面 v21'), '首页显示界面版本 v21');
+assert(html.includes('界面 v22'), '首页显示界面版本 v22');
 assert(window.document.getElementById('gc-root').classList.contains('gc-android'), '安卓 UA 标记 gc-android');
 const cssText = window.document.querySelector('style').textContent;
 assert(cssText.includes('--gc-vvh'), 'visualViewport 高度变量');
@@ -146,10 +146,17 @@ assert(cssText.includes('width:44px;height:44px'), '触控目标 44px');
   assert(T.compressionPlan('image/png',6*1048576,4000,3000).action === 'resize-png', '压缩：PNG >5MB 只缩尺寸');
   assert(T.compressionPlan('image/jpeg',3*1048576,4000,3000).quality === 0.85, '压缩：照片 JPEG 0.85');
   assert(T.compressionPlan('image/webp',3*1048576,4000,3000,true).action === 'none', '压缩：动画 WebP 不转码');
+  { const F = T.fmtMsgTime, nowL = new Date(2026, 11, 29, 21, 30);
+    assert(F(new Date(2026, 11, 29, 9, 5), nowL) === '09:05', '消息时间：当天 HH:mm 零填充');
+    assert(F(new Date(2026, 11, 28, 23, 59), nowL) === '12-28 23:59', '消息时间：非当天 MM-DD HH:mm');
+    assert(F(new Date(2026, 0, 3, 8, 0), nowL) === '01-03 08:00', '消息时间：同年跨月零填充');
+    assert(F(new Date(2025, 11, 31, 23, 59), nowL) === '2025-12-31 23:59', '消息时间：跨年加年份');
+    assert(F('', nowL) === '' && F(null, nowL) === '' && F('not-a-date', nowL) === '', '消息时间：无时间/解析失败返回空串');
+  }
   assert(T.sha256Pure(new TextEncoder().encode('abc').buffer) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '纯 JS SHA-256 已知向量');
 }
 assert(calls[0] === 'getcachedbootstrap', '启动先读缓存 bootstrap');
-assert(window.__GC_BUNDLE_VERSION__ === 21, '__GC_BUNDLE_VERSION__ = 21');
+assert(window.__GC_BUNDLE_VERSION__ === 22, '__GC_BUNDLE_VERSION__ = 22');
 
 window.document.querySelector('[data-room="lobby"]').click();
 await sleep(120); // getmessages 增量尚在途（400ms），recent 缓存应已秒显
@@ -161,6 +168,8 @@ assert(html.includes('阿詹的 Muse'), '房间显示人设昵称');
 assert(html.includes('· 50% · 额外 0%'), 'Muse 回复昵称旁显示当时用量快照');
 assert(html.includes('at me'), '@我 高亮');
 assert(html.includes('gc-quote'), '引用消息渲染');
+assert((html.match(/gc-msgtime/g) || []).length >= 3, '每条消息名字旁显示时间 gc-msgtime');
+assert(cssText.includes('.gc-msgtime{font-size:11px;color:#999'), '消息时间小字灰色样式（可读性 #999）');
 assert(html.includes('…') && !html.includes('占满聊天记录</div>'), '引用条截断约 30 字不贴全文');
 assert(window.document.querySelector('#gc-text'), '输入框存在');
 window.document.querySelector('#gc-at').click();
@@ -2220,7 +2229,7 @@ async function openTasksPage(h) {
   assert(h.doc.querySelector('.gc-task.gc-blocked') &&
     h.doc.querySelector('.gc-blocked-reason').textContent.includes('等审查'),
     'blocked 任务整卡标红带原因');
-  assert(rootHtml.includes('软件 v0.4.9 · 界面 v21 · 台账已开'), '抽屉底部小字三项齐全');
+  assert(rootHtml.includes('软件 v0.4.9 · 界面 v22 · 台账已开'), '抽屉底部小字三项齐全');
   assert([...h.doc.querySelectorAll('.gc-task')].every((r) => !r.querySelector('button')),
     '抽屉任务纯只读无状态按钮');
   // history 失败重试
@@ -2285,7 +2294,7 @@ async function openTasksPage(h) {
   await sleep(300);
   h.doc.querySelector('#gc-drawer').click();
   await until18(() => h.doc.querySelector('#gc-dec-more'), '决定 20 条显示加载更多');
-  assert(h.doc.getElementById('gc-root').innerHTML.includes('界面 v21') &&
+  assert(h.doc.getElementById('gc-root').innerHTML.includes('界面 v22') &&
     !h.doc.getElementById('gc-root').innerHTML.includes('台账已开'),
     'diagnostics 失败小字只显界面版本');
   h.doc.querySelector('#gc-dec-more').click();
