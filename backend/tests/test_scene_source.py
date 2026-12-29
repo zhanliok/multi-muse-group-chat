@@ -386,7 +386,12 @@ def test_verify_signature_route_whitelist_no_nonce_burn(env):
             ("GET", "/scene/assignments/boss"),    # wrong method
             ("PUT", "/scene/assignments/swap"),    # swap is POST only
             ("GET", "/scene/models/m1"),           # missing file|thumb
-            ("GET", "/scene/bootstrap/extra")):
+            ("GET", "/scene/bootstrap/extra"),
+            ("GET", "/scene/command"),             # wrong method
+            ("POST", "/scene/command/x"),          # extra segment
+            ("DELETE", "/scene/command/a/b/c"),    # extra segment
+            ("POST", "/scene/command/"),           # trailing slash
+            ("POST", "/scene/unknown")):           # unregistered write
         payload = env["member"].forwarded(method=method, path=path)
         resp = verify(env, payload)
         assert resp.status_code == 422, (method, path, resp.text)
@@ -396,7 +401,9 @@ def test_verify_signature_route_whitelist_no_nonce_burn(env):
         legit = env["member"].forwarded(nonce=payload["nonce"])
         assert verify(env, legit).status_code == 200, (method, path)
 
-    # Every frozen scene route shape verifies.
+    # Every registered scene route shape verifies (the frozen set
+    # plus the post-freeze write routes; DELETE carries
+    # a colon character_key).
     for method, path in (
             ("GET", "/scene/bootstrap"), ("GET", "/scene/state"),
             ("GET", "/scene/manifest"),
@@ -404,7 +411,12 @@ def test_verify_signature_route_whitelist_no_nonce_burn(env):
             ("PUT", "/scene/assignments/clone:m:r"),
             ("POST", "/scene/assignments/swap"),
             ("GET", "/scene/models/m1/file"),
-            ("GET", "/scene/models/m1/thumb")):
+            ("GET", "/scene/models/m1/thumb"),
+            ("POST", "/scene/command"),
+            ("DELETE", "/scene/command/manager:x/cmd-1"),
+            ("POST", "/scene/report/listen"),
+            ("POST", "/scene/inventory/expedite"),
+            ("PUT", "/scene/npc-profiles/npc-1")):
         resp = verify(env, env["member"].forwarded(method=method,
                                                    path=path))
         assert resp.status_code == 200, (method, path, resp.text)

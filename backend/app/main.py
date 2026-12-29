@@ -144,6 +144,15 @@ _SCENE_ROUTE_PATTERNS = (
     ("PUT", re.compile(r"/scene/assignments/(?!swap$)[^/]+")),
     ("POST", re.compile(r"/scene/assignments/swap")),
     ("GET", re.compile(r"/scene/models/[^/]+/(file|thumb)")),
+    # Write routes added after the freeze (boss commands, report
+    # listen, inventory expedite, NPC profiles); character_key may
+    # contain ':' which [^/]+ covers. New scene signed routes must
+    # be registered here in the same PR that adds them.
+    ("POST", re.compile(r"/scene/command")),
+    ("DELETE", re.compile(r"/scene/command/[^/]+/[^/]+")),
+    ("POST", re.compile(r"/scene/report/listen")),
+    ("POST", re.compile(r"/scene/inventory/expedite")),
+    ("PUT", re.compile(r"/scene/npc-profiles/[^/]+")),
 )
 
 
