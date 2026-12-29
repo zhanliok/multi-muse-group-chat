@@ -1,13 +1,14 @@
-/* 多 Muse 群聊界面 bundle v21 — 由薄壳空间加载。
+/* 多 Muse 群聊界面 bundle v22 — 由薄壳空间加载。
    日常操作凭薄壳签发的通行证直连服务器（方案 docs/direct-session-plan-v2.md
    §3 白名单）；敏感/管理员操作只走 bridge.confirmSensitive / bridge 签名，
    本文件不直接调用敏感 action。通行证只放内存变量，不落盘、不进日志/toast。
    数据 stale-while-revalidate：先用薄壳缓存的 bootstrap 秒显，后台拉新数据。
    v20：房间抽屉页（重要决定+本房间任务，读直连、写经薄壳三非敏感 action）。
-   v21：外部模型配置增强（拉模型列表+介绍，probe 为敏感 action）。 */
+   v21：外部模型配置增强（拉模型列表+介绍，probe 为敏感 action）。
+   v22：每条消息名字旁显示时间（当天 HH:mm/非当天 MM-DD HH:mm/跨年加年份）。 */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = 21;
+  var BUNDLE_VERSION = 22;
   var SENSITIVE = { addmember: 1, removemember: 1, transferadmin: 1, clearconfig: 1, setconfig: 1, saveexternalmodel: 1, deleteexternalmodel: 1, probeexternalmodels: 1, revokedirectsession: 1, revokeidentitysessions: 1 };
   var bridge = window.__GC_BRIDGE__;
   var root = document.getElementById('gc-root') || document.body;
@@ -389,6 +390,18 @@
     if (d.toDateString() === y.toDateString()) return '昨天 ' + hm;
     return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
   }
+  /* 每条消息时间（名字旁）：当天 HH:mm / 非当天 MM-DD HH:mm / 跨年加年份，
+     本地时区；now 可注入便于单测；无时间/解析失败返回空串不渲染。 */
+  function fmtMsgTime(t, now) {
+    if (!t) return '';
+    var d = new Date(t); if (isNaN(d)) return '';
+    var n = now ? new Date(now) : new Date(); if (isNaN(n)) n = new Date();
+    var p2 = function (x) { return ('0' + x).slice(-2); };
+    var hm = p2(d.getHours()) + ':' + p2(d.getMinutes());
+    if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) return hm;
+    var md = p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + hm;
+    return d.getFullYear() === n.getFullYear() ? md : d.getFullYear() + '-' + md;
+  }
   function fmtSize(n) { n = +n || 0; if (n < 1024) return n + ' B'; if (n < 1048576) return (n / 1024).toFixed(1) + ' KB'; return (n / 1048576).toFixed(1) + ' MB'; }
   function uid() { return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
   function toast(msg) {
@@ -657,7 +670,7 @@
     codePointLen: codePointLen, isoToEpoch: isoToEpoch, isoToLocalInput: isoToLocalInput,
     validateDecisionInput: validateDecisionInput, decisionCardHtml: decisionCardHtml,
     roomTaskRowHtml: roomTaskRowHtml, memberDisplayName: memberDisplayName,
-    parseRetryAfter: parseRetryAfter, callAction: call,
+    parseRetryAfter: parseRetryAfter, callAction: call, fmtMsgTime: fmtMsgTime,
     cacheFile: cacheFile, dropCachedFile: dropCachedFile,
     fileCacheSize: function () { return fileCacheOrder.length; },
     hasAlphaData: hasAlphaData, chooseCompressed: chooseCompressed, validDraftMentions: validDraftMentions,
@@ -883,6 +896,7 @@
     '.gc-bubblewrap{max-width:72%;min-width:0}',
     '.gc-sender{font-size:12px;color:#888;margin:0 2px 3px}.gc-msg.me .gc-sender{text-align:right}',
     '.gc-usage{color:#aaa;margin-left:6px}',
+    '.gc-msgtime{font-size:11px;color:#999;margin-left:6px;white-space:nowrap}',
     '.gc-bubble{background:#fff;border-radius:8px;padding:9px 12px;line-height:1.5;word-break:break-word;white-space:pre-wrap;user-select:text;-webkit-touch-callout:none}',
     '.gc-msg.me .gc-bubble{background:#95ec69}',
     '.gc-bubble .at{color:#576b95;font-weight:600}.gc-bubble .at.me{color:#fa5151}',
@@ -2471,7 +2485,7 @@
     });
     return text;
   }
-  var lastRenderIds = [], lastRenderSelecting = false, lastRenderRoom = null;
+  var lastRenderIds = [], lastRenderSelecting = false, lastRenderRoom = null, lastRenderDay = null;
   function renderMessages(scrollBottom) {
     var box = root.querySelector('#gc-msgs'); if (!box) return;
     var prevH = box.scrollHeight, prevTop = box.scrollTop;
@@ -2479,7 +2493,9 @@
        进/切房间、删除、多选进出、引用变化等走全量重建（调用方改 S.messages 后
        前缀不匹配自然全量）。 */
     var ids = S.messages.map(function (m) { return m.id; });
-    var canAppend = lastRenderRoom === S.roomId && lastRenderSelecting === S.selecting && lastRenderIds.length &&
+    /* 跨午夜后旧节点时间档位变化（HH:mm→MM-DD HH:mm），强制全量重建防滞留 */
+    var todayStr = new Date().toDateString();
+    var canAppend = lastRenderDay === todayStr && lastRenderRoom === S.roomId && lastRenderSelecting === S.selecting && lastRenderIds.length &&
       ids.length > lastRenderIds.length && lastRenderIds.every(function (id, i) { return ids[i] === id; }) &&
       box.querySelector('[data-mid="' + lastRenderIds[lastRenderIds.length - 1] + '"]');
     var renderList = canAppend ? S.messages.slice(lastRenderIds.length) : S.messages;
@@ -2500,10 +2516,12 @@
       var isSys = m.sender_kind === 'system';
       var auto = m.auto_reply || m.autoReply || m.is_auto_reply;
       var name = displayName(senderId, m.sender_display_name || m.senderDisplayName);
+      var msgTime = fmtMsgTime(m.created_at || m.createdAt);
       html += '<div class="gc-msg' + (me ? ' me' : '') + '" data-mid="' + m.id + '">' +
         (S.selecting ? '<div class="gc-check' + (S.selected[m.id] ? ' on' : '') + '" data-check="' + m.id + '">' + (S.selected[m.id] ? '✓' : '') + '</div>' : '') +
         '<div class="gc-ava ' + (isMuse ? 'muse' : 'owner') + '" data-ava="' + esc(senderId) + '" data-name="' + esc(name) + '">' + esc(String(name).slice(0, 1)) + '</div>' +
         '<div class="gc-bubblewrap"><div class="gc-sender">' + esc(name) +
+        (msgTime ? '<span class="gc-msgtime">' + esc(msgTime) + '</span>' : '') +
         (isMuse ? '<span class="gc-tag">Muse</span>' : '') + (isExt ? '<span class="gc-tag">外部模型</span>' : '') + (isSys ? '<span class="gc-tag auto">系统</span>' : '') + (auto ? '<span class="gc-tag auto">自动回复</span>' : '') +
         (usageSnapshotText(m.usage) ? '<span class="gc-usage">· ' + esc(usageSnapshotText(m.usage)) + '</span>' : '') + '</div>' +
         '<div class="gc-bubble" data-bubble="' + m.id + '">';
@@ -2520,7 +2538,7 @@
       html += '</div></div></div>';
     });
     if (canAppend) box.insertAdjacentHTML('beforeend', html); else box.innerHTML = html;
-    lastRenderIds = ids; lastRenderSelecting = S.selecting; lastRenderRoom = S.roomId;
+    lastRenderIds = ids; lastRenderSelecting = S.selecting; lastRenderRoom = S.roomId; lastRenderDay = todayStr;
     box.querySelectorAll('[data-ava]').forEach(function (el) {
       if (!el.dataset.bound) { el.dataset.bound = 1; bindAvatarPress(el); }
     });
