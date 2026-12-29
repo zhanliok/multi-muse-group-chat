@@ -32,10 +32,16 @@ export const KNOWN_RULES_VERSION = 1;
 // redeliver after 10 minutes, 3 attempts total, then a private
 // wake_failed_alert to the owner; redelivery rounds do not repeat
 // owner private reminders).
+// v7 = guardrail sync self-check (on mismatch, first check the
+// running prompt contains the new key sections named in
+// guardrail.mjs; missing = runtime prompt not synced: never record
+// a version or edit the ~/hooks/definitions/*.json disk mirror,
+// hand off to a chat side to hooks.update + hooks.view read-back
+// verify before recording/reporting char counts).
 // Bump whenever
 // the README guardrail template changes. This is NOT rules_version
 // (server-issued) and never affects directExecDecision.
-export const GUARDRAIL_VERSION = 6;
+export const GUARDRAIL_VERSION = 7;
 
 export function directExecDecision({
   senderIsAdmin,

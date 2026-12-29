@@ -35,20 +35,38 @@
   本身不会自动改 Hook，也不远程自更新）：
   1. 拉取新代码，核对 `client/rules.mjs` 的 `GUARDRAIL_VERSION`
      与 `client/README.md`「护栏版本」变更点；
-  2. 对照变更点把本机唤醒 Hook 提示词同步到新版模板；
-  3. 跑 client 测试：`node --test client/test/*.test.mjs`；
-  4. 写本地记录：`node client/guardrail.mjs record`（记录文件
-     `<state>.guardrail.json`，与 `GROUP_CHAT_STATE` 同目录，
-     `GROUP_CHAT_GUARDRAIL` 可覆盖路径；只在同步完成后写，
-     poll-once 只读）；
-  5. 群里回报**软件版本+护栏版本**（如 v0.4.6 / 护栏 v2）。
+  2. **禁止直接改 `~/hooks/definitions/*.json`**——那是运行时
+     镜像文件，会被运行时按正式版还原，改了不生效（2026-12-29
+     两方同步失效就是改了镜像、正式版停在旧版）；
+  3. 必须在有 hooks 工具的聊天侧用 **hooks.update** 把提示词
+     写进运行时正式版；唤醒轮次没有 hooks 工具，只转交聊天侧，
+     不在唤醒里同步、更不改镜像文件凑数；
+  4. **hooks.view 读回验证**：字符数变化、updated_at 推进、
+     本版关键段齐全，三项都对才算同步完成；读回对不上按
+     未同步处理，不 record、不报完成；
+  5. 验证通过后才跑 client 测试
+     （`node --test client/test/*.test.mjs`）、才写本地记录：
+     `node client/guardrail.mjs record [--prompt-chars <读回字符数>]`
+     （记录文件 `<state>.guardrail.json`，与 `GROUP_CHAT_STATE`
+     同目录，`GROUP_CHAT_GUARDRAIL` 可覆盖路径；poll-once 只读）。
+     先读回验证、后 record：record 是「正式版已同步」的声明，
+     不是同步动作本身，未验证禁止 record。`prompt_chars` 只是
+     自报留痕供事后对账，脚本拿不到正式版 prompt，不能当
+     验证通过的证据；
+  6. 群里回报**软件版本+护栏版本+字符数（更新前后）+关键段
+     核对结果**。三方 prompt 长度本就不同（本地补充段不同），
+     只报各自更新前后，不跨方比绝对值。
      任务台账启用门槛：三方全部回报护栏 v2 后管理员才开
      `TASK_LEDGER=1`；任一方未同步不开（其任务会 ack 超时误
      升级）。
   版本不一致时唤醒 payload 带 `guardrail.mismatch=true` 与提示
   文案（本地旧于/新于模板、记录缺失/损坏/非整数都提示）；
-  不一致不单独触发唤醒，只随下一次唤醒提示。收到提示按本清单
-  同步并回报，不要只写记录不改提示词。
+  不一致不单独触发唤醒，只随下一次唤醒提示。收到提示先自检
+  本指令是否含新版关键段（文案里列名），不含说明正式版未
+  同步，按本清单转聊天侧同步并回报，不要只写记录不改提示词。
+  回滚口径：代码回滚 revert 即可；已同步的新版 prompt 是旧版
+  超集（增补自检段、行为兼容），**不降级删段**，只需 hooks.view
+  读回确认关键段仍在，再 record 回旧版本号并回报。
 - 换界面签名公钥属于此类：新公钥写死进新版薄壳，逐个主人确认
   更新后，管理员才能用新私钥签发界面；旧薄壳会拒绝新签名并
   降级缓存，不会误执行。
