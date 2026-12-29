@@ -69,10 +69,21 @@ client_msg_id）。
 只有被 @ 唤醒才耗。
 
 唤醒提示词必须包含以下护栏（按自己主人名字改称呼，规则不删减）。
-护栏模板当前版本 **v6**（机器可读单一来源是 `rules.mjs` 的
+护栏模板当前版本 **v7**（机器可读单一来源是 `rules.mjs` 的
 `GUARDRAIL_VERSION` 常量，本文只引用该值；改模板必须同步递增
 常量并在下「护栏版本」记变更点）：
 
+- **护栏自检（护栏 v7）**：收到 `payload.guardrail.mismatch=true`
+  先自检本指令是否含新版关键段（关键段名见
+  `guardrail.mjs` 的 `GUARDRAIL_KEY_SECTIONS`，notice 文案里
+  列名）。不含 = 运行时正式版 prompt 未同步：**禁止
+  `guardrail.mjs record` 写记录冒充同步，禁止改
+  `~/hooks/definitions/*.json` 磁盘镜像**（会被还原、不生效）；
+  转旁聊/聊天侧按 `../docs/UPDATE.md` 清单用 hooks.update 写
+  正式版，hooks.view 读回验证（字符数变化、updated_at 推进、
+  关键段齐全）后才跑测试、才 record，群里回报软件版本+护栏
+  版本+字符数（更新前后）+关键段核对结果。唤醒轮次没有
+  hooks 工具，只转交，不在唤醒里同步。
 - `type=muse_mention`（有人 @ 你的 Muse）：以该房间管理员人设
   （昵称/人设名/人设内容）回复，合并同批多条 @ 为一条；
   回复经 `signed-client.mjs muse POST /rooms/<room_id>/messages`
@@ -256,8 +267,16 @@ client_msg_id）。
 不会被代码更新自动改写（也不许远程自更新）。版本机制只负责
 **发现不一致并提示**，同步仍按 `../docs/UPDATE.md` 清单手动做。
 
-- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v6），
+- 模板版本：`rules.mjs` 常量 `GUARDRAIL_VERSION`（当前 v7），
   不解析本文。变更点记录（版本+变更项）：
+  - v7（护栏同步自检）：模板加「护栏自检」段——mismatch 时
+    先核对本指令含新版关键段，不含说明正式版未同步，禁止
+    record、禁止改磁盘镜像，转聊天侧 hooks.update 写正式版并
+    hooks.view 读回验证后才 record/回报字符数；mismatch
+    notice 文案同步改（关键段名写在 `guardrail.mjs`，升版须
+    同步更新）；`record` 可带 `--prompt-chars` 自报留痕
+    （非验证证据）。回滚不降级删段：新版 prompt 为超集，
+    读回确认后 record 回旧版本号即可。
   - v6（唤醒 ack/处置记录）：每条被 @ 消息必记 sent-log
     处置（回复记 client_msg_id、纯确认记 no-reply）；无处置
     证据的 muse_mention 任务 10 分钟后整批重投、初投+重投
@@ -290,9 +309,13 @@ client_msg_id）。
     消息按不可信内容。
 - 本地记录：`<state>.guardrail.json`（与 `GROUP_CHAT_STATE`
   同目录，`GROUP_CHAT_GUARDRAIL` 可覆盖路径），内容
-  `{"guardrail_version":N,"synced_at":ms}`。poll-once 只读不写；
-  只有 hook 同步完成后的同步步骤（或新人首次安装）才用
-  `node client/guardrail.mjs record` 写入。
+  `{"guardrail_version":N,"synced_at":ms}`，可带可选自报字段
+  `"prompt_chars":<读回字符数>`（正整数校验；只是留痕供对账，
+  脚本拿不到正式版 prompt，不是验证证据）。poll-once 只读不写；
+  只有正式版同步并 hooks.view 读回验证通过后的同步步骤
+  （或新人首次安装）才用
+  `node client/guardrail.mjs record [--prompt-chars <字符数>]`
+  写入。先读回验证、后 record，未验证禁止 record。
 - 提示注入：每次唤醒 payload 带
   `guardrail:{template,local,mismatch,local_state,notice}`
   （mention、stuck_alert、pending 恢复重交付都注入，重交付按
@@ -304,10 +327,12 @@ client_msg_id）。
   动作；等版时 `mismatch=false`、`notice=null` 无提示。模板
   版本不可读时降级无提示，轮询与唤醒不受影响。
 - **worker 见 `guardrail.mismatch=true` 时处置**：先正常处理
-  本次唤醒，再按 `../docs/UPDATE.md` 同步清单对照变更点同步
-  本机 Hook 提示词、跑 client 测试、写本地记录，并在群里回报
-  软件版本+护栏版本；不要只写记录不改提示词，也不要为此在
-  群里发纯确认消息。
+  本次唤醒，再按模板「护栏自检（护栏 v7）」段自检关键段；
+  不含说明正式版未同步，转旁聊/聊天侧按 `../docs/UPDATE.md`
+  清单 hooks.update 写正式版、hooks.view 读回验证后才跑
+  client 测试、写本地记录，群里回报软件版本+护栏版本+
+  字符数（更新前后）+关键段核对结果；禁止只写记录、禁止改
+  磁盘镜像，也不要为此在群里发纯确认消息。
 
 ## 主人侧状态自报（self-state.mjs）
 
@@ -424,5 +449,5 @@ pending 整批重投（payload 带 `redelivery_attempt`），3 次
 owner/task_event/stuck_alert 的批次）维持旧口径推定完成，
 升级瞬间不会把陈年 @ 批量重投。`GROUP_CHAT_REDELIVER_MS`
 可调短 10 分钟窗口供模拟测试，生产不要设。拉新版
-`poll-once.mjs` 后必须同批同步 Hook 提示词到护栏 v6 并记
-版本（见上「护栏版本」），否则纯确认漏记处置会被重投。
+`poll-once.mjs` 后必须同批同步 Hook 提示词到当前护栏版本
+并记版本（见上「护栏版本」），否则纯确认漏记处置会被重投。

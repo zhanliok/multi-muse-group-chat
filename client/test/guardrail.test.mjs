@@ -10,8 +10,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { GUARDRAIL_VERSION } from '../rules.mjs';
 import {
-  attachGuardrail, currentGuardrailStatus, guardrailPath,
-  guardrailStatus, readLocalGuardrail, recordGuardrail,
+  attachGuardrail, currentGuardrailStatus, GUARDRAIL_KEY_SECTIONS,
+  guardrailPath, guardrailStatus, readLocalGuardrail,
+  recordGuardrail,
 } from '../guardrail.mjs';
 
 function tmpFile() {
@@ -41,6 +42,16 @@ test('local older / newer: mismatch, notice names both versions', () => {
     assert.match(s.notice, new RegExp(`本地护栏 v${local}`));
     assert.match(s.notice, /docs\/UPDATE\.md/);
     assert.match(s.notice, /guardrail\.mjs record/);
+    // v7 self-check notice: key sections named, no record / no
+    // disk-mirror edit, hooks.update + hooks.view read-back first.
+    for (const name of GUARDRAIL_KEY_SECTIONS) {
+      assert.ok(s.notice.includes(name), name);
+    }
+    assert.match(s.notice, /禁止 record/);
+    assert.match(s.notice, /禁止改 ~\/hooks\/definitions\/\*\.json/);
+    assert.match(s.notice, /hooks\.update/);
+    assert.match(s.notice, /hooks\.view 读回验证/);
+    assert.match(s.notice, /字符数（更新前后）/);
   }
 });
 
@@ -131,4 +142,31 @@ test('path: GROUP_CHAT_GUARDRAIL overrides, else state suffix', () => {
     if (prevS === undefined) delete process.env.GROUP_CHAT_STATE;
     else process.env.GROUP_CHAT_STATE = prevS;
   }
+});
+
+test('record prompt_chars: stored when given (trace only)', () => {
+  const file = tmpFile();
+  const rec = recordGuardrail(file, GUARDRAIL_VERSION, 6197);
+  assert.equal(rec.prompt_chars, 6197);
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(raw.prompt_chars, 6197);
+  assert.equal(raw.guardrail_version, GUARDRAIL_VERSION);
+});
+
+test('record prompt_chars: omitted stays absent (old format)', () => {
+  const file = tmpFile();
+  const rec = recordGuardrail(file);
+  assert.equal('prompt_chars' in rec, false);
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal('prompt_chars' in raw, false);
+});
+
+test('record prompt_chars: non-positive-integer rejected', () => {
+  const file = tmpFile();
+  for (const bad of [0, -1, 1.5, NaN, '6197', null]) {
+    assert.throws(
+      () => recordGuardrail(file, GUARDRAIL_VERSION, bad),
+      /prompt_chars must be a positive integer/, String(bad));
+  }
+  assert.equal(fs.existsSync(file), false);
 });
